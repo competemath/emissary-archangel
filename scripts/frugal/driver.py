@@ -859,7 +859,9 @@ def answer(db, state, load_mb, project=None):
 
 
 def main(argv):
-    frugal, args = argv[0], argv[1:]
+    frugal_path, args = os.path.abspath(argv[0]), list(argv[1:])
+    if os.path.basename(frugal_path) != "frugal" or not os.path.isfile(frugal_path):
+        raise SystemExit(f"frugal driver: expected executable named 'frugal', got {frugal_path}")
     state = state_of(args)
     prune = os.environ.get("FRUGAL_PRUNE") == "1" and os.environ.get("FRUGAL_ROLL") == "1"
     max_mb = int(os.environ.get("FRUGAL_MAX_MB", "3000"))
@@ -869,6 +871,7 @@ def main(argv):
     out = args[args.index("-o") + 1] if "-o" in args else None
     src_file = next((a for a in args if a.endswith(".lean")), None)
     env = dict(os.environ)
+    env["PATH"] = os.path.dirname(frugal_path) + os.pathsep + env.get("PATH", "")
     plan_bytes = int(os.environ.get("FRUGAL_PLAN_BYTES", str(8 << 20)))
     windows = prune and src_file is not None and os.environ.get("FRUGAL_WINDOWED", "1") == "1"
     if windows:
@@ -918,7 +921,7 @@ def main(argv):
             prior = {r[0] for r in db.execute("select n from quot")} | set(read_nums(state + ".quot"))
             write_nums(state + ".quot", sorted(prior))
         t = time.time()
-        p = subprocess.Popen([frugal] + args, env=env)
+        p = subprocess.Popen(["frugal", *args], env=env)
         _, status, ru = os.wait4(p.pid, 0)
         rc = os.waitstatus_to_exitcode(status)
         procs += 1

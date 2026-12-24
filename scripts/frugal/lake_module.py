@@ -177,6 +177,12 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     frugal_bin = os.path.abspath(args.frugal_bin)
+    if os.path.basename(frugal_bin) != "frugal" or not os.path.isfile(frugal_bin):
+        print(f"frugal: expected executable named 'frugal', got {frugal_bin}", file=sys.stderr)
+        return 2
+    if not re.fullmatch(r"[A-Za-z0-9_.'«»-]+", args.module_name):
+        print(f"frugal: invalid module name {args.module_name!r}", file=sys.stderr)
+        return 2
     repo_dir = os.path.abspath(args.repo_dir)
     target_olean = os.path.abspath(args.target_olean)
     src_file = os.path.join(repo_dir, args.src_file) if args.src_file else ""
@@ -186,7 +192,9 @@ def main(argv: list[str]) -> int:
     clean_partial_outputs(target_olean)
     try:
         if os.environ.get("EMISSARY_FAKE_FRUGAL") == "1":
-            rc = subprocess.call([frugal_bin, args.module_name, target_olean, src_file], cwd=repo_dir)
+            fake_env = dict(os.environ)
+            fake_env["PATH"] = os.path.dirname(frugal_bin) + os.pathsep + fake_env.get("PATH", "")
+            rc = subprocess.call(["frugal", args.module_name, target_olean, src_file], cwd=repo_dir, env=fake_env)
             if rc == 0 and os.path.isfile(target_olean):
                 succeeded = True
                 return 0
@@ -206,6 +214,7 @@ def main(argv: list[str]) -> int:
         shim = make_shim(real_prefix, frugal_bin, target_norm)
 
         base_env = dict(os.environ)
+        base_env["PATH"] = os.path.join(real_prefix, "bin") + os.pathsep + base_env.get("PATH", "")
         base_env["LAKE_OVERRIDE_LEAN"] = "true"
         base_env["LEAN_SYSROOT"] = shim
         base_env.setdefault("FRUGAL_MAX_MB", "2500")
@@ -215,7 +224,7 @@ def main(argv: list[str]) -> int:
         base_env.setdefault("FRUGAL_TERM_BYTES", "2000")
         base_env.setdefault("FRUGAL_LAZY_BYTES", "2000")
 
-        rc = subprocess.call([real_lake, "build", args.module_name], cwd=repo_dir, env=base_env)
+        rc = subprocess.call(["lake", "build", args.module_name], cwd=repo_dir, env=base_env)
         if rc == 0 and os.path.isfile(target_olean):
             succeeded = True
             return 0
@@ -234,7 +243,7 @@ def main(argv: list[str]) -> int:
             chain_env["FRUGAL_PRUNE"] = "0"
             chain_env["FRUGAL_SPLIT"] = "1"
             chain_env.setdefault("FRUGAL_STMT_BYTES", "2000")
-            rc = subprocess.call([real_lake, "build", args.module_name], cwd=repo_dir, env=chain_env)
+            rc = subprocess.call(["lake", "build", args.module_name], cwd=repo_dir, env=chain_env)
             if rc == 0 and os.path.isfile(target_olean):
                 succeeded = True
                 return 0
