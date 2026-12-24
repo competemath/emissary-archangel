@@ -1,7 +1,7 @@
 """Modules too big for a runner's RAM, in the bump (flt-anthropic, 5 Nov 2026: 86 modules, the top of the proof, were left out of its setup because the P2M.Sol proofs they import
 needed more than 14 GB; the bump rebuilds the library on the tree's Mathlib and judges it in one Lean process, on the same 16 GB runners).
 
-  1. gate2_guard counts swap when the job added it: the limit is a share of RAM + swap, and what a process holds is VmRSS + VmSwap. Checked on a grid of machines and on the real
+  1. gate2_guard counts swap when the job added it: the limit is a share of RAM + swap, and a process's own footprint is RssAnon + VmSwap (falling back to VmRSS if RssAnon is missing). Checked on a grid of machines and on the real
      /proc of the machine the test runs on (Linux; skipped elsewhere), and with broken versions that must be caught.
   2. only_modules (plan_shards.restrict_wanted): judge the named modules only. Checked on the REAL module names of every library set up so far (scripts/fixtures/real-module-lists.json,
      110 libraries, 14,913 modules) with import graphs laid over them, through the real planner: the targets of the plan are exactly the named modules that have entries, every shard builds
@@ -61,17 +61,33 @@ class GuardCountsSwap(unittest.TestCase):
         self.assertIsNone(gg.limit_from_meminfo("", 0.8, False))
 
     def test_footprint_from_status(self):
-        for rss in (0, 1, 123456, 15 * self.GB):
+        for anon in (0, 1, 123456, 15 * self.GB):
             for swap in (0, 1, 98765, 40 * self.GB):
-                text = f"Name:\tlean\nVmPeak:\t{rss + swap + 5} kB\nVmRSS:\t{rss} kB\nRssAnon:\t{rss // 2} kB\nVmSwap:\t{swap} kB\nThreads:\t4\n"
-                self.assertEqual(gg.footprint_from_status(text), rss + swap)
+                rss = anon + 7 * self.GB
+                text = f"Name:\tlean\nVmPeak:\t{rss + swap + 5} kB\nVmRSS:\t{rss} kB\nRssAnon:\t{anon} kB\nRssFile:\t{7 * self.GB} kB\nVmSwap:\t{swap} kB\nThreads:\t4\n"
+                self.assertEqual(gg.footprint_from_status(text), anon + swap)
+                self.assertEqual(gg.footprint_from_status(text, count_swap=False), anon)
+        self.assertEqual(gg.footprint_from_status("VmRSS:\t100 kB\nVmSwap:\t900 kB\n"), 1000)
         self.assertEqual(gg.footprint_from_status("Name:\tx\nThreads:\t1\n"), 0)
+
+    def test_a_process_that_maps_the_library_is_not_charged_for_it(self):
+        # flt-anthropic and grh-compact workers map ~7-8 GB of .olean files (RssFile) with 0.5-2.75 GB of private RssAnon;
+        # VmRSS hits 7.1-9.8 GB while own memory stays well under a 10 GB limit.
+        text = "Name:\tlean\nVmRSS:\t9800000 kB\nRssAnon:\t2750000 kB\nRssFile:\t7050000 kB\nVmSwap:\t0 kB\n"
+        self.assertEqual(gg.footprint_from_status(text), 2750000)
+        self.assertLess(gg.footprint_from_status(text), 10 * 1024 * 1024)
 
     @unittest.skipUnless(Path("/proc/self/status").exists() and Path("/proc/meminfo").exists(), "needs a Linux /proc")
     def test_real_proc(self):
         real = Path("/proc/self/status").read_text()
-        want = sum(int(m.group(1)) for m in re.finditer(r"^(?:VmRSS|VmSwap):\s+(\d+) kB", real, re.M))
+        anon = re.search(r"^RssAnon:\s+(\d+) kB", real, re.M)
+        rss = re.search(r"^VmRSS:\s+(\d+) kB", real, re.M)
+        swap = re.search(r"^VmSwap:\s+(\d+) kB", real, re.M)
+        want_rss = int(anon.group(1)) if anon else (int(rss.group(1)) if rss else 0)
+        want_swap = int(swap.group(1)) if swap else 0
+        want = want_rss + want_swap
         self.assertEqual(gg.footprint_from_status(real), want)
+        self.assertEqual(gg.footprint_from_status(real, count_swap=False), want_rss)
         self.assertGreater(want, 0)
         info = Path("/proc/meminfo").read_text()
         mem = int(re.search(r"^MemTotal:\s+(\d+) kB", info, re.M).group(1))
@@ -110,8 +126,10 @@ class GuardCountsSwap(unittest.TestCase):
         text = meminfo(16 * self.GB, 48 * self.GB)
         self.assertNotEqual(broken_always(text, 0.8, False), gg.limit_from_meminfo(text, 0.8, False))
         self.assertNotEqual(broken_never(text, 0.8, True), gg.limit_from_meminfo(text, 0.8, True))
-        status = "VmRSS:\t100 kB\nVmSwap:\t900 kB\n"
+        status = "VmRSS:\t100 kB\nRssAnon:\t40 kB\nVmSwap:\t900 kB\n"
         self.assertNotEqual(broken_status(status), gg.footprint_from_status(status))
+        broken_rss_plus_swap = lambda s: sum(int(m.group(1)) for m in re.finditer(r"^(?:VmRSS|VmSwap):\s+(\d+)", s, re.M))
+        self.assertNotEqual(broken_rss_plus_swap(status), gg.footprint_from_status(status))
 
     def test_the_driver_and_the_shard_pass_it_on(self):
         drv = (HERE / "gate2_driver.py").read_text()
