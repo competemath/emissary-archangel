@@ -299,9 +299,9 @@ for f in "$TESTS"/term_cases/*.lean; do
 
     case "$c" in
       01_unknown_expected_type)
-        if ! grep -q '^ex1: theorem; type identical: true; value identical: true$' "$d/$mode.inspect.log" \
-          || ! grep -q '^ex2: theorem; type identical: true; value identical: false$' "$d/$mode.inspect.log" \
-          || ! grep -Eq 'pieces: [1-9][0-9]*,' "$d/$mode.inspect.log"; then
+        if [ "$(grep -c '^ex1\._term_' "$d/$mode.ax")" -ne 1 ] \
+          || [ "$(grep -c '^ex2\._term_' "$d/$mode.ax")" -lt 2 ] \
+          || ! grep -q '^ex2: theorem; type identical: true; value identical: false$' "$d/$mode.inspect.log"; then
           fail_case "[term_cases/$c/$mode]: unknown-expected-type guard assertion failed"
           cat "$d/$mode.inspect.log"
           mode_failed=1
@@ -324,7 +324,7 @@ for f in "$TESTS"/term_cases/*.lean; do
         if [ "$mode" = "scopes" ]; then
           if ! grep -Eq '[1-9][0-9]* term scopes \([1-9][0-9]* auxiliary theorems' "$d/scopes.log" \
             || ! grep -q '^bs1: theorem; type identical: true; value identical: true$' "$d/scopes.inspect.log" \
-            || ! grep -q '^bs3: theorem; type identical: true; value identical: false$' "$d/scopes.inspect.log"; then
+            || ! grep -q '^bs2: theorem; type identical: true; value identical: false$' "$d/scopes.inspect.log"; then
             fail_case "[term_cases/$c/scopes]: expected statement splicing + proof auxiliary theorems"
             cat "$d/scopes.log" "$d/scopes.inspect.log"
             mode_failed=1
