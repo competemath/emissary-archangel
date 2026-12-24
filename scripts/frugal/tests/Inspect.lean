@@ -62,4 +62,4 @@ def main (args : List String) : IO UInt32 := do
     match amap[n]?, bmap[n]? with
     | some x, some y => IO.println s!"{n}: {kind x}; type identical: {x.type == y.type}; value identical: {valueOf x == valueOf y}"
     | _, _ => IO.println s!"{n}: not in both"
-  return if bad == 0 && cutAxioms.isEmpty then 0 else 1
+  return if bad == 0 && cutThms.size == cuts.size && cutAxioms.isEmpty then 0 else 1

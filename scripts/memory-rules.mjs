@@ -121,7 +121,7 @@ export function ownKB(status) {
 // and only after buildAlone(m) was killed by the memory watchdog.
 export const FRUGAL_MAX_MB_DEFAULT = 2500
 export function frugalSupportedToolchain(tc) {
-  return typeof tc === "string" && /^leanprover\/lean4:v4\.(?:33|34)\.\d+(?:-[0-9A-Za-z.]+)?$/.test(tc.trim())
+  return typeof tc === "string" && /^leanprover\/lean4:v4\.(?:33|34)\.\d+(?:-rc\d+)?$/.test(tc.trim())
 }
 export function frugalFallbackEnabled(env = process.env) {
   if (typeof env?.EMISSARY_FRUGAL_FALLBACK !== "string") return false

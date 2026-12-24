@@ -16,7 +16,6 @@ on:
       spec: { description: "a repository that is NOT registered yet, as JSON: {repo (URL), commit, toolchain (its own), roots [..], headlines [{name, module}]}; leave empty for a registered library", required: false, default: "" }
       mathlib: { description: "Mathlib tag the Tengoku tree is seeded from", default: "v4.34.0-rc2" }
       toolchain: { description: "the tree's Lean toolchain", default: "leanprover/lean4:v4.34.0-rc2" }
-      frugal_fallback: { description: "'true': enable frugal rolling-parts OOM fallback on Lean v4.33-v4.34", required: false, default: "false" }
 permissions: {}
 defaults:
   run:
@@ -30,7 +29,6 @@ jobs:
       KEY: ${{ inputs.key }}
       MATHLIB: ${{ inputs.mathlib }}
       TOOLCHAIN: ${{ inputs.toolchain }}
-      EMISSARY_FRUGAL_FALLBACK: ${{ inputs.frugal_fallback == 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

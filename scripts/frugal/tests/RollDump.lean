@@ -16,6 +16,12 @@ def valueOf : ConstantInfo → Option Expr
 
 def ours (m : Name) (n : Name) : Bool := n == m || m.isPrefixOf n && (n.components.drop m.components.length).head? == some `_frugal
 
+/-- Declaration- and attribute-level extension tables (excludes per-file bookkeeping tables that grow with part count). -/
+def checkedExts : Std.HashSet String := Std.HashSet.ofList [
+  "Lean.declRangeExt", "Lean.protectedExt", "Lean.noncomputableExt", "Lean.docStringExt",
+  "reducibilityCore", "Lean.classExtension", "Lean.Meta.instanceExtension", "Lean.Meta.simpExtension",
+  "_private.Lean.Structure.0.Lean.structureExt"]
+
 unsafe def main (args : List String) : IO Unit := do
   let [dir, mod] := args | throw <| IO.userError "usage: RollDump <dir> <Module>"
   let m := mod.toName
@@ -38,7 +44,9 @@ unsafe def main (args : List String) : IO Unit := do
       let printed := mixHash (hash (toString c.type)) (hash ((valueOf c).map toString))
       lines := lines.push s!"{c.name} {kind c} {c.levelParams} {c.type.hash} {v} {printed}{r}"
     for (ext, es) in md.entries do
-      entries := entries.insert ext.toString (entries.getD ext.toString 0 + es.size)
+      let k := ext.toString
+      if checkedExts.contains k then
+        entries := entries.insert k (entries.getD k 0 + es.size)
   for (k, v) in entries.toArray.qsort (·.1 < ·.1) do
     lines := lines.push s!"entries {k} {v}"
   for l in lines.qsort (· < ·) do

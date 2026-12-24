@@ -62,7 +62,11 @@ extern "C" LEAN_EXPORT lean_obj_res frugal_map_text(b_lean_obj_arg path, lean_ob
     // past the file's end, its last page reads as zeros, and a whole extra page of zeros follows when it ends on
     // a page boundary
     size_t body = ((len + 1 + pg - 1) / pg) * pg;
-    char * base = (char *)mmap(nullptr, pg + body, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    int reserve_flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+    reserve_flags |= MAP_NORESERVE;
+#endif
+    char * base = (char *)mmap(nullptr, pg + body, PROT_READ | PROT_WRITE, reserve_flags, -1, 0);
     if (base == MAP_FAILED) { int e = errno; close(fd); return fail("reserve", e); }
     if (len > 0 && mmap(base + pg, len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
         int e = errno; munmap(base, pg + body); close(fd); return fail("map", e);
@@ -70,6 +74,9 @@ extern "C" LEAN_EXPORT lean_obj_res frugal_map_text(b_lean_obj_arg path, lean_ob
     close(fd);
     size_t chars = 0;
     if (!utf8_count((const unsigned char *)(base + pg), len, &chars)) { munmap(base, pg + body); return fail("read", 0); }
+#ifdef MADV_DONTNEED
+    if (len > 0) (void)madvise(base + pg, len, MADV_DONTNEED);
+#endif
     lean_string_object * o = (lean_string_object *)(base + pg - sizeof(lean_string_object));
     memset(o, 0, sizeof(lean_string_object));
     o->m_header.m_rc = 0;              // persistent: never counted, never freed, never changed in place
@@ -101,7 +108,8 @@ extern "C" LEAN_EXPORT lean_obj_res frugal_patch_file(b_lean_obj_arg path, size_
     if (fd < 0) return patch_fail("open", errno);
     struct stat st;
     size_t n = lean_string_size(s) - 1;
-    if (fstat(fd, &st) != 0 || off + n > (size_t)st.st_size) { close(fd); return patch_fail("the bytes would pass the end of the file", 0); }
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); return patch_fail("stat", e); }
+    if (off + n > (size_t)st.st_size) { close(fd); return patch_fail("the bytes would pass the end of the file", 0); }
     const char * p = lean_string_cstr(s);
     size_t done = 0;
     while (done < n) {

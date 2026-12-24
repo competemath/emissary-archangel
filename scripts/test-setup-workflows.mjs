@@ -390,6 +390,7 @@ const auto = jobsOf("setup-auto.yml")
 const planBlock = auto.plan || ""
 check("setup-auto has one job, which dispatches and only reads contents", /actions:\s*write/.test(permissionsOf(planBlock) || "") && /contents:\s*read/.test(permissionsOf(planBlock) || "") && !/contents:\s*write/.test(permissionsOf(planBlock) || ""), permissionsOf(planBlock))
 check("setup-auto reads the records from tengoku_ref and hands it to both routes", /origin\/\$TENGOKU_REF/.test(planBlock) && (planBlock.match(/-f tengoku_ref="\$TENGOKU_REF"/g) || []).length === 2, (planBlock.match(/-f tengoku_ref/g) || []).length)
+check("setup-auto validates frugal_fallback and forwards it to both routes", /FRUGAL_FALLBACK: \$\{\{ inputs\.frugal_fallback \}\}/.test(planBlock) && /\^\\?\(true\|false\)\\?\$/.test(planBlock) && (planBlock.match(/-f frugal_fallback="\$FRUGAL_FALLBACK"/g) || []).length === 2, (planBlock.match(/-f frugal_fallback/g) || []).length)
 check("setup-auto never builds or runs the library", !/\blake\b|elan|setup-source\.mjs/.test(planBlock.replace(/#.*$/gm, "")), "")
 check("setup-auto checks the key before using it", /\^\[a-z0-9\]\[a-z0-9-\]\*\$/.test(planBlock), "")
 const runBodies = [...planBlock.matchAll(/run: \|\n((?: {10}.*\n?|\n)+)/g)].map((m) => m[1]).join("\n")
@@ -496,10 +497,12 @@ for (const job of ["shard", "finish"]) {
   {
     const gTrue = runGate(gateScript, { round: 2, prev: "1", built: "2", min: 1, escalate: "false", frugalFallback: "true" })
     const gEscTrue = runGate(gateScript, { round: 2, prev: "1", built: "1", min: 1, escalate: "true", toobig: "2", frugalFallback: "true" })
-    check("build-gate forwards frugal_fallback=true on both ordinary and escalated dispatches", gTrue.code === 0 && gTrue.calls.includes("frugal_fallback=true") && gEscTrue.code === 0 && gEscTrue.calls.includes("frugal_fallback=true"), `${gTrue.calls}\n${gEscTrue.calls}`)
+    const gSlicedTrue = runGate(gateScript, { round: 1, prev: "", built: "95", modules: "800", min: 1, maxRounds: 6, frugalFallback: "true" })
+    check("build-gate forwards frugal_fallback=true on ordinary, escalated, and sliced dispatches", gTrue.code === 0 && gTrue.calls.includes("frugal_fallback=true") && gEscTrue.code === 0 && gEscTrue.calls.includes("frugal_fallback=true") && gSlicedTrue.code === 0 && gSlicedTrue.calls.includes("prime_minutes=0") && gSlicedTrue.calls.includes("frugal_fallback=true"), `${gTrue.calls}\n${gEscTrue.calls}\n${gSlicedTrue.calls}`)
     const dropped = gateScript.replaceAll(' -f frugal_fallback="$FRUGAL_FALLBACK"', "")
     const rDropped = runGate(dropped, { round: 2, prev: "1", built: "2", min: 1, escalate: "false", frugalFallback: "true" })
-    check("mutant: dropping frugal_fallback forwarding in build-gate is noticed", dropped !== gateScript && !rDropped.calls.includes("frugal_fallback=true"), "")
+    const rSlicedDropped = runGate(dropped, { round: 1, prev: "", built: "95", modules: "800", min: 1, maxRounds: 6, frugalFallback: "true" })
+    check("mutant: dropping frugal_fallback forwarding in build-gate is noticed", dropped !== gateScript && gTrue.calls.includes("frugal_fallback=true") && rDropped.code === gTrue.code && rDropped.calls !== gTrue.calls && !rDropped.calls.includes("frugal_fallback=true") && rSlicedDropped.calls !== gSlicedTrue.calls, `${gTrue.calls}\n${rDropped.calls}`)
   }
 }
 process.exit(bad ? 1 : 0)

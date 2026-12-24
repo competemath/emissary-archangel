@@ -10,9 +10,14 @@
 import Lean
 open Lean
 
+def isFrugalPartSeg (s : String) : Bool :=
+  match s.toList with
+  | 'p' :: digits => !digits.isEmpty && digits.all Char.isDigit
+  | _ => false
+
 /-- Rolling-part modules `<M>._frugal.p000001` belong to their logical source module `<M>`. -/
 def logicalModule : Name → Name
-  | .str (.str parent "_frugal") s => if s.startsWith "p" then parent else .str (.str parent "_frugal") s
+  | .str (.str parent "_frugal") s => if isFrugalPartSeg s then parent else .str (.str parent "_frugal") s
   | m => m
 
 def main (args : List String) : IO Unit := do

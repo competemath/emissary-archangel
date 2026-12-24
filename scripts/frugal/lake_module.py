@@ -75,21 +75,41 @@ def norm_nonexistent(p: str) -> str:
 def largest_command_bytes(lean_file: str) -> int:
     if not lean_file or not os.path.isfile(lean_file):
         return 0
-    best, last, pos, tail = 0, 0, 0, b""
+    best, last, pos, bol_pos = 0, 0, 0, 0
+    bol_buf = bytearray()
+    bol_checked = False
     with open(lean_file, "rb") as h:
         while True:
-            block = h.read(8 << 20)
+            block = h.read(65536)
             if not block:
                 break
-            text = tail + block
-            lines = text.split(b"\n")
-            tail = lines.pop()
-            for line in lines:
-                if DECL_START.match(line):
-                    best = max(best, pos - last)
-                    last = pos
-                pos += len(line) + 1
-    return max(best, pos + len(tail) - last)
+            i = 0
+            n = len(block)
+            while i < n:
+                nl = block.find(b"\n", i)
+                end = n if nl == -1 else nl
+                if not bol_checked:
+                    take = min(end - i, 16 - len(bol_buf))
+                    if take > 0:
+                        bol_buf.extend(block[i : i + take])
+                    if nl != -1 or len(bol_buf) >= 16:
+                        if DECL_START.match(bol_buf):
+                            best = max(best, bol_pos - last)
+                            last = bol_pos
+                        bol_checked = True
+                        bol_buf.clear()
+                if nl == -1:
+                    pos += n - i
+                    break
+                pos += (nl - i) + 1
+                i = nl + 1
+                bol_pos = pos
+                bol_buf.clear()
+                bol_checked = False
+    if not bol_checked and bol_buf and DECL_START.match(bol_buf):
+        best = max(best, bol_pos - last)
+        last = bol_pos
+    return max(best, pos - last)
 
 
 def clean_state(target_olean: str) -> None:
@@ -113,7 +133,7 @@ def clean_partial_outputs(target_olean: str) -> None:
     clean_state(target_olean)
     shutil.rmtree(parts_dir_of(target_olean), ignore_errors=True)
     base = os.path.splitext(target_olean)[0]
-    for ext in (".olean", ".olean.server", ".olean.private", ".olean.hash", ".ilean", ".ilean.hash", ".trace"):
+    for ext in (".olean", ".olean.server", ".olean.private", ".olean.hash", ".ilean", ".ilean.hash", ".trace", ".hash"):
         p = base + ext
         if os.path.lexists(p):
             try:
@@ -162,10 +182,15 @@ def main(argv: list[str]) -> int:
     src_file = os.path.join(repo_dir, args.src_file) if args.src_file else ""
 
     shim = None
+    succeeded = False
     clean_partial_outputs(target_olean)
     try:
         if os.environ.get("EMISSARY_FAKE_FRUGAL") == "1":
-            return subprocess.call([frugal_bin, args.module_name, target_olean, src_file], cwd=repo_dir)
+            rc = subprocess.call([frugal_bin, args.module_name, target_olean, src_file], cwd=repo_dir)
+            if rc == 0 and os.path.isfile(target_olean):
+                succeeded = True
+                return 0
+            return rc if rc != 0 else 1
 
         pr = subprocess.run(["lean", "--print-prefix"], cwd=repo_dir, capture_output=True, text=True)
         if pr.returncode != 0 or not pr.stdout.strip():
@@ -192,6 +217,7 @@ def main(argv: list[str]) -> int:
 
         rc = subprocess.call([real_lake, "build", args.module_name], cwd=repo_dir, env=base_env)
         if rc == 0 and os.path.isfile(target_olean):
+            succeeded = True
             return 0
 
         # Chain rung for a single command >= 1 MB (e.g. giant auto-generated proof terms):
@@ -210,13 +236,15 @@ def main(argv: list[str]) -> int:
             chain_env.setdefault("FRUGAL_STMT_BYTES", "2000")
             rc = subprocess.call([real_lake, "build", args.module_name], cwd=repo_dir, env=chain_env)
             if rc == 0 and os.path.isfile(target_olean):
+                succeeded = True
                 return 0
 
         return rc if rc != 0 else 1
     finally:
-        clean_state(target_olean)
-        if not os.path.isfile(target_olean):
-            shutil.rmtree(parts_dir_of(target_olean), ignore_errors=True)
+        if succeeded:
+            clean_state(target_olean)
+        else:
+            clean_partial_outputs(target_olean)
         if shim and os.path.isdir(shim):
             shutil.rmtree(shim, ignore_errors=True)
 

@@ -49,10 +49,9 @@ writeFileSync(
 set -euo pipefail
 TC="\${1:-}"
 DEST="\${2:-}"
-case "$TC" in
-  leanprover/lean4:v4.33.*|leanprover/lean4:v4.34.*) ;;
-  *) exit 2 ;;
-esac
+if [[ ! "$TC" =~ ^leanprover/lean4:v4\.(33|34)\.[0-9]+(-rc[0-9]+)?$ ]]; then
+  exit 2
+fi
 mkdir -p "$DEST/.lake/build/bin"
 cat > "$DEST/.lake/build/bin/frugal" <<'EOF'
 #!/usr/bin/env node
@@ -60,7 +59,7 @@ const fs = require("node:fs")
 const path = require("node:path")
 const { spawnSync } = require("node:child_process")
 const [mod, olean, srcFile] = process.argv.slice(2)
-fs.appendFileSync(${JSON.stringify(join(tmp, "frugal-calls"))}, mod + " " + (process.env.FRUGAL_MAX_MB || "") + "\\n")
+fs.appendFileSync(${JSON.stringify(join(tmp, "frugal-calls"))}, mod + " " + (process.env.FRUGAL_MAX_MB || "") + String.fromCharCode(10))
 const hungry = JSON.parse(process.env.FAKE_FRUGAL_HUNGRY || "{}")
 if (hungry[mod]) {
   const stem = path.basename(olean, ".olean")
@@ -333,10 +332,10 @@ check("so is one that names no commit", statusOf().broken.length === 0, JSON.str
   // 11d. watchdog kill in chunk AND watchdog kill in buildAlone on v4.33.0 (flt-anthropic) and v4.34.0-rc2 (tengoku): frugal rescues Lib.C and unblocks downstream importer Lib.D
   for (const tc of ["leanprover/lean4:v4.33.0", "leanprover/lean4:v4.34.0-rc2"]) {
     freshFrugal(tc)
-    r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700 }), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
-    check(`frugal rescues OOM-killed Lib.C on ${tc} and downstream importer Lib.D builds cleanly`, r.status === 0 && names.every((m) => existsSync(olean(m))) && existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "C", "_frugal", "p000001.olean")), out(r))
-    check(`frugal ran once for Lib.C on ${tc} with FRUGAL_MAX_MB=125 (500 / 4)`, frugalCalls().join(",") === "Lib.C 125" && /trying frugal rolling-parts fallback/.test(r.stdout) && /Lib\.C compiled via frugal fallback/.test(r.stdout), `${frugalCalls().join(", ")}\n${r.stdout}`)
-    check(`rescued module on ${tc} is not recorded in emissary-oom.json and build-status is complete with 0 toobig`, (!existsSync(memo) || Object.keys(JSON.parse(readFileSync(memo, "utf8")).toobig).length === 0) && /^complete=true$/m.test(setup(["--phase", "build-status"]).stdout) && /^toobig=0$/m.test(setup(["--phase", "build-status"]).stdout), "")
+    r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700, "Lib.E": 700 }), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
+    check(`frugal rescues OOM-killed Lib.C and Lib.E on ${tc} and downstream importer Lib.D builds cleanly`, r.status === 0 && names.every((m) => existsSync(olean(m))) && existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "C", "_frugal", "p000001.olean")) && existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "E", "_frugal", "p000001.olean")), out(r))
+    check(`frugal ran once per OOM module on ${tc} with FRUGAL_MAX_MB=125 (500 / 4)`, frugalCalls().length === 2 && frugalCalls().slice().sort().join(",") === "Lib.C 125,Lib.E 125" && /trying frugal rolling-parts fallback/.test(r.stdout) && /Lib\.C compiled via frugal fallback/.test(r.stdout), `${frugalCalls().join(", ")}\n${r.stdout}`)
+    check(`rescued modules on ${tc} are not recorded in emissary-oom.json and build-status is complete with 0 toobig`, (!existsSync(memo) || Object.keys(JSON.parse(readFileSync(memo, "utf8")).toobig).length === 0) && /^complete=true$/m.test(setup(["--phase", "build-status"]).stdout) && /^toobig=0$/m.test(setup(["--phase", "build-status"]).stdout), "")
   }
 
   // 11e. watchdog kill inside frugal too: partial _frugal parts and .state files are cleaned up, and Lib.C falls through to toobig

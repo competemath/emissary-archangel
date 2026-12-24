@@ -1,4 +1,5 @@
 -- ENV: FRUGAL_CUT_STEPS=3 FRUGAL_CUT_MIN_REST=1
+-- CHECK: bb1 bb2
 -- EXPECT: tactic blocks inside a large term run inside its scope; the script cut inside them still works
 theorem bb1 (p q : Prop) (hp : p) (hq : q) : (p ∧ q) ∧ ((q ∧ p) ∧ (p ∧ (q ∧ True))) :=
   ⟨⟨hp, by exact hq⟩, ⟨by

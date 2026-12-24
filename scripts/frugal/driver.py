@@ -78,6 +78,114 @@ def utf8_cut(data, eof):
     return data
 
 
+def source_digest(src_file):
+    """Normalized SHA-256 of `src_file` with CRLF turned into LF, matching `prepare_source`."""
+    import hashlib
+    h = hashlib.sha256()
+    with open(src_file, "rb") as f:
+        carry = b""
+        while True:
+            block = f.read(1 << 22)
+            if not block:
+                if carry:
+                    h.update(carry)
+                break
+            block = carry + block
+            carry = b"\r" if block.endswith(b"\r") else b""
+            if carry:
+                block = block[:-1]
+            h.update(block.replace(b"\r\n", b"\n"))
+    return h.hexdigest()
+
+
+_HEADER_WORDS = {b"module", b"prelude", b"public", b"meta", b"all", b"import"}
+
+
+def header_snapshot_bytes(norm_src_path):
+    """Upper bound on the Lean header (comments, `module`, `prelude`, `import`s), at least HEAD_BYTES."""
+    size = os.path.getsize(norm_src_path)
+    if size <= HEAD_BYTES:
+        return size
+    pos = 0
+    depth = 0
+    in_line_comment = False
+    in_guillemet = False
+    expect_mod_ident = False
+    buf = b""
+    with open(norm_src_path, "rb") as f:
+        while True:
+            chunk = f.read(262144)
+            if not chunk:
+                return size
+            data = buf + chunk
+            limit = len(data) - (0 if len(chunk) < 262144 else 64)
+            i = 0
+            while i < limit:
+                b = data[i]
+                if in_line_comment:
+                    if b == 10:
+                        in_line_comment = False
+                    i += 1
+                    continue
+                if depth > 0:
+                    if b == 47 and i + 1 < len(data) and data[i + 1] == 45:
+                        depth += 1
+                        i += 2
+                    elif b == 45 and i + 1 < len(data) and data[i + 1] == 47:
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if in_guillemet:
+                    if data[i : i + 2] == "»".encode("utf-8"):
+                        in_guillemet = False
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if b in (9, 10, 11, 12, 13, 32):
+                    i += 1
+                    continue
+                if b == 45 and i + 1 < len(data) and data[i + 1] == 45:
+                    in_line_comment = True
+                    i += 2
+                    continue
+                if b == 47 and i + 1 < len(data) and data[i + 1] == 45:
+                    depth = 1
+                    i += 2
+                    continue
+                if data[i : i + 2] == "«".encode("utf-8") and expect_mod_ident:
+                    in_guillemet = True
+                    i += 2
+                    continue
+                if b == 46 and expect_mod_ident:
+                    i += 1
+                    continue
+                j = i
+                while j < len(data) and (
+                    (48 <= data[j] <= 57) or (65 <= data[j] <= 90) or (97 <= data[j] <= 122)
+                    or data[j] in (95, 39) or data[j] >= 128
+                ):
+                    j += 1
+                if j == i:
+                    return min(size, max(HEAD_BYTES, pos + i + 65536))
+                tok = data[i:j]
+                if tok in _HEADER_WORDS:
+                    expect_mod_ident = tok == b"import"
+                    i = j
+                    continue
+                if expect_mod_ident:
+                    i = j
+                    if j < len(data) and data[j] == 46:
+                        continue
+                    expect_mod_ident = False
+                    continue
+                return min(size, max(HEAD_BYTES, pos + i + 65536))
+            pos += i
+            buf = data[i:]
+
+
 def prepare_source(src_file, state):
     """The text the front end reads, line endings as Lean makes them, written once; and the file's digest."""
     import hashlib
@@ -87,20 +195,25 @@ def prepare_source(src_file, state):
         carry = b""
         while True:
             block = f.read(1 << 22)
-            h.update(block)
             if not block:
-                out.write(carry)
+                if carry:
+                    h.update(carry)
+                    out.write(carry)
                 break
             block = carry + block
             carry = b"\r" if block.endswith(b"\r") else b""
             if carry:
                 block = block[:-1]
-            out.write(block.replace(b"\r\n", b"\n"))
+            norm = block.replace(b"\r\n", b"\n")
+            h.update(norm)
+            out.write(norm)
     os.replace(tmp, state + ".src")
+    src_size = os.path.getsize(state + ".src")
+    head_len = header_snapshot_bytes(state + ".src")
     with open(state + ".src", "rb") as f:
-        head = f.read(HEAD_BYTES)
+        head = f.read(head_len)
     with open(state + ".head", "wb") as out:
-        out.write(utf8_cut(head, os.path.getsize(state + ".src") <= HEAD_BYTES))
+        out.write(utf8_cut(head, src_size <= head_len))
     with open(state + ".srcid", "w") as out:
         out.write(h.hexdigest())
 
@@ -246,7 +359,10 @@ PLAIN_REACH = int(os.environ.get("FRUGAL_PLAIN_REACH", "20000"))
 
 
 def plain_start(db, state, project):
-    """Why this file, not begun yet, should be compiled in one go; None if it should be windowed."""
+    """Why this file, not begun yet (or already selected for plain mode), should be compiled with `.load = whole`; None if windowed."""
+    plain_f = state + ".plain"
+    if os.path.exists(plain_f):
+        return None if os.path.exists(state + ".load") else open(plain_f, encoding="utf-8").read().strip()
     if project is None or os.path.exists(state + ".load") or os.path.exists(state + ".cursor"):
         return None
     if not os.path.exists(state + ".src") or os.path.getsize(state + ".src") > PLAIN_BYTES:
@@ -254,7 +370,12 @@ def plain_start(db, state, project):
     if db.execute("select 1 from parts limit 1").fetchone():
         return None
     n = project.left_out(PLAIN_BELOW)
-    return None if n is None or n > PLAIN_BELOW else f"a short file, and slicing would leave out {n} modules"
+    if n is None or n > PLAIN_BELOW:
+        return None
+    why = f"a short file, and slicing would leave out {n} modules"
+    with open(plain_f, "w", encoding="utf-8") as h:
+        h.write(why)
+    return why
 
 
 def ingest(db, state):
@@ -290,10 +411,18 @@ def part_mod(m, k):
     return f"{m}\x1fs_frugal\x1fsp{k:06d}"
 
 
-def split_part(enc):
-    """(module, part) for an encoded part name, else None."""
+def split_part(enc, pdb=None):
+    """(module, part) for an encoded generated part name, else None."""
     head, sep, tail = enc.rpartition("\x1fs_frugal\x1fsp")
-    return (head, int(tail)) if sep and tail.isdigit() else None
+    if not (sep and len(tail) >= 6 and tail.isdigit()):
+        return None
+    k = int(tail)
+    if pdb is not None:
+        if pdb.execute("select 1 from modules where name = ?", (enc,)).fetchone():
+            return None
+        if not pdb.execute("select 1 from mparts where module = ? and part = ?", (head, k)).fetchone():
+            return None
+    return (head, k)
 
 
 def open_project(path):
@@ -375,7 +504,7 @@ class Project:
                 self._closure = None
                 return None
             stack.extend(r[0] for r in self.pdb.execute("select imp from mimports where mod = ?", (m,)))
-        parts, todo = set(), [split_part(m) for m in self.base_mods]
+        parts, todo = set(), [split_part(m, self.pdb) for m in self.base_mods]
         todo = [p for p in todo if p is not None]
         while todo:
             m, k = todo.pop()
@@ -638,7 +767,7 @@ class Project:
         loaded_mods, loaded_parts = closure if closure else (self.base_mods, set())
         out = set()
         for src in self.nsb_below().values():
-            sp = split_part(src)
+            sp = split_part(src, self.pdb)
             if sp and (sp[0] in loaded_mods or sp in loaded_parts):
                 continue
             out.add(src)
@@ -738,18 +867,24 @@ def main(argv):
     max_procs = int(os.environ.get("FRUGAL_MAX_PROCS", "0"))
     log = os.environ.get("FRUGAL_PROCS_LOG")
     out = args[args.index("-o") + 1] if "-o" in args else None
-    db = open_index(state) if prune else None
-    pdb_path = os.environ.get("FRUGAL_PROJECT_DB")
-    pdb = open_project(pdb_path) if prune and pdb_path else None
-    project = None
     src_file = next((a for a in args if a.endswith(".lean")), None)
     env = dict(os.environ)
     plan_bytes = int(os.environ.get("FRUGAL_PLAN_BYTES", str(8 << 20)))
     windows = prune and src_file is not None and os.environ.get("FRUGAL_WINDOWED", "1") == "1"
     if windows:
-        if not (os.path.exists(state + ".src") and os.path.exists(state + ".srcid")):
+        have_snapshot = os.path.exists(state + ".src") and os.path.exists(state + ".srcid")
+        if have_snapshot and open(state + ".srcid").read().strip() != source_digest(src_file):
+            for f in [state] + glob.glob(glob.escape(state) + ".*"):
+                if os.path.isfile(f) or os.path.islink(f):
+                    os.remove(f)
+            have_snapshot = False
+        if not have_snapshot:
             prepare_source(src_file, state)
         env["FRUGAL_SOURCE_ID"] = open(state + ".srcid").read().strip()
+    db = open_index(state) if prune else None
+    pdb_path = os.environ.get("FRUGAL_PROJECT_DB")
+    pdb = open_project(pdb_path) if prune and pdb_path else None
+    project = None
     if prune:
         # a commit that never happened (the driver stopped between a process and its check): run that window again
         for f in glob.glob(glob.escape(state) + ".next.*") + glob.glob(glob.escape(state) + ".quot.new"):
@@ -778,9 +913,10 @@ def main(argv):
                 with open(state + ".slice", "w", encoding="utf-8") as h:
                     h.write("".join(f"#ns\t{m}\n" for m in ns))
         given = open(state + ".load").read().strip() if db is not None and os.path.exists(state + ".load") else None
-        if given == "whole":
-            # plain rolling (the fallback): the process must know every quotation context taken so far
-            write_nums(state + ".quot", [r[0] for r in db.execute("select n from quot order by n")])
+        if given in ("whole", "all"):
+            # plain rolling or full-part fallback: seed every quotation context already taken by earlier parts
+            prior = {r[0] for r in db.execute("select n from quot")} | set(read_nums(state + ".quot"))
+            write_nums(state + ".quot", sorted(prior))
         t = time.time()
         p = subprocess.Popen([frugal] + args, env=env)
         _, status, ru = os.wait4(p.pid, 0)

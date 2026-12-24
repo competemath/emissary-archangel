@@ -8,13 +8,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEST=${2:-$ROOT/infra/frugal}
 SRC="$ROOT/scripts/frugal"
 
-case "$TC" in
-  leanprover/lean4:v4.33.*|leanprover/lean4:v4.34.*) ;;
-  *)
-    echo "frugal: unsupported toolchain $TC (verified for Lean v4.33-v4.34)" >&2
-    exit 2
-    ;;
-esac
+if [[ ! "$TC" =~ ^leanprover/lean4:v4\.(33|34)\.[0-9]+(-rc[0-9]+)?$ ]]; then
+  echo "frugal: unsupported toolchain $TC (verified for Lean v4.33-v4.34 releases and RCs)" >&2
+  exit 2
+fi
 
 mkdir -p "$DEST"
 for f in Frugal.lean frugal_text.cpp lakefile.lean; do
