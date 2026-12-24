@@ -1,0 +1,40 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "files": {
+    "includes": ["app/**", "components/**", "lib/**", "public/*.mjs", "scripts/**/*.mjs"]
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "a11y": {
+        "noLabelWithoutControl": "off",
+        "useButtonType": "off"
+      },
+      "complexity": {
+        "noUselessEscapeInRegex": "off",
+        "useOptionalChain": "off"
+      },
+      "correctness": {
+        "noEmptyCharacterClassInRegex": "off",
+        "useExhaustiveDependencies": "off"
+      },
+      "style": {
+        "noNonNullAssertion": "off",
+        "useImportType": "off",
+        "useTemplate": "off"
+      },
+      "suspicious": {
+        "noArrayIndexKey": "off",
+        "noAssignInExpressions": "off",
+        "noExplicitAny": "off",
+        "noSparseArray": "off",
+        "useIterableCallbackReturn": "off"
+      }
+    }
+  }
+}
