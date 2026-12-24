@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """UNTRUSTED. Runs the frugal front end on one file, one fresh process after another.
 
-    driver.py <frugal binary> <frugal's own arguments...>
+    FRUGAL_DRIVER_BIN=<frugal binary> FRUGAL_DRIVER_ARGS=<JSON argv> driver.py
 
 The front end exits 75 to be started again (a pause), 76 to ask which earlier parts its next stretch of the file
 needs (FRUGAL_PRUNE=1; see "Pruned imports" in Frugal.lean), anything else to end. This program:
@@ -58,7 +58,9 @@ def state_of(args):
     s = os.environ.get("FRUGAL_STATE")
     if s:
         return s
-    return args[args.index("-o") + 1] + ".state"
+    if "-o" in args and args.index("-o") + 1 < len(args):
+        return args[args.index("-o") + 1] + ".state"
+    raise SystemExit("frugal driver: missing -o <olean> or FRUGAL_STATE")
 
 
 HEAD_BYTES = 1 << 20
@@ -287,11 +289,10 @@ def settle(db, state, rc, out, project=None):
     if not (staged or final):
         return rc, None
     taken = read_nums(new_f)
-    clash = (
-        {r[0] for r in db.execute("select n from quot where n in (select value from json_each(?))", (json.dumps(taken),))}
-        if taken
-        else set()
-    )
+    clash = set()
+    for i in range(0, len(taken), 500):
+        chunk = taken[i : i + 500]
+        clash.update(r[0] for r in db.execute("select n from quot where n in (%s)" % ",".join("?" * len(chunk)), chunk))
     if clash:
         for f in (glob.glob(glob.escape(state) + ".next.*") + glob.glob(glob.escape(state) + ".keys.*") +
                   glob.glob(glob.escape(state) + ".consts.*") + glob.glob(glob.escape(state) + ".final.*") +
@@ -642,7 +643,10 @@ class Project:
     def start(self):
         """A fresh compile of this file: whatever the index held of it goes."""
         with self.pdb:
-            self.pdb.execute("delete from crefs where name in (select name from consts where module = ?)", (self.self_mod,))
+            names = [r[0] for r in self.pdb.execute("select name from consts where module = ?", (self.self_mod,))]
+            for i in range(0, len(names), 500):
+                chunk = names[i : i + 500]
+                self.pdb.execute("delete from crefs where name in (%s)" % ",".join("?" * len(chunk)), chunk)
             self.pdb.execute("delete from consts where module = ?", (self.self_mod,))
             self.pdb.execute("delete from modules where name = ?", (self.self_mod,))
             self.pdb.execute("delete from mimports where mod = ?", (self.self_mod,))
@@ -698,11 +702,10 @@ class Project:
         """The project constants a window naming `words` needs copied, and the earlier parts of this file their
         statements mention. None: could not be decided (have everything loaded)."""
         q = self.pdb
-        found = (
-            list(q.execute("select name, module, part from consts where word in (select value from json_each(?))", (json.dumps(words),)))
-            if words
-            else []
-        )
+        found = []
+        for i in range(0, len(words), 500):
+            chunk = words[i : i + 500]
+            found.extend(q.execute("select name, module, part from consts where word in (%s)" % ",".join("?" * len(chunk)), chunk))
         spec, parts, todo, seen = {}, set(), [], set()
         closure = self.base_closure()
         loaded_mods, loaded_parts = closure if closure else (self.base_mods, set())
@@ -810,11 +813,11 @@ def answer(db, state, load_mb, project=None):
         with open(state + ".load", "w") as h:
             h.write("all")
         return {"load": "all"}
-    parts = (
-        {r[0] for r in db.execute("select distinct part from names where word in (select value from json_each(?))", (json.dumps(words),))}
-        if words
-        else set()
-    )
+    parts = set()
+    for i in range(0, len(words), 500):
+        chunk = words[i : i + 500]
+        q = "select distinct part from names where word in (%s)" % ",".join("?" * len(chunk))
+        parts.update(r[0] for r in db.execute(q, chunk))
     sl = None
     if project is not None and not project.module_system:
         sl = project.slice_for(words)
@@ -837,16 +840,11 @@ def answer(db, state, load_mb, project=None):
         with open(state + ".slice", "w", encoding="utf-8") as h:
             h.write(("#exact\n" if sl.get("exact") else "") + "".join(f"{m}\t{n}\n" for n, m in sl["spec"].items()) +
                     "".join(f"#ns\t{m}\n" for m in sl.get("ns", [])))
-    mb = (
-        float(
-            db.execute(
-                "select coalesce(sum(mb), 0) from parts where part in (select value from json_each(?)) and global = 0",
-                (json.dumps(sorted(parts)),),
-            ).fetchone()[0]
-        )
-        if parts
-        else 0.0
-    )
+    mb = 0.0
+    for i in range(0, len(parts), 500):
+        chunk = sorted(parts)[i : i + 500]
+        q = "select coalesce(sum(mb), 0) from parts where part in (%s) and global = 0" % ",".join("?" * len(chunk))
+        mb += db.execute(q, chunk).fetchone()[0]
     with open(state + ".window") as h:
         window = int(h.read().split()[1])
     if mb > load_mb and window > 1:
@@ -862,8 +860,18 @@ def answer(db, state, load_mb, project=None):
     return note
 
 
-def main(argv):
-    frugal_path, args = os.path.abspath(argv[0]), list(argv[1:])
+def main():
+    raw_bin = os.environ.get("FRUGAL_DRIVER_BIN", "")
+    raw_args = os.environ.get("FRUGAL_DRIVER_ARGS", "")
+    if not raw_bin or not raw_args:
+        raise SystemExit("frugal driver: FRUGAL_DRIVER_BIN and FRUGAL_DRIVER_ARGS are required")
+    try:
+        parsed = json.loads(raw_args)
+    except ValueError as e:
+        raise SystemExit(f"frugal driver: invalid FRUGAL_DRIVER_ARGS: {e}") from e
+    if not isinstance(parsed, list) or not all(isinstance(a, str) for a in parsed):
+        raise SystemExit("frugal driver: FRUGAL_DRIVER_ARGS must be a JSON list of strings")
+    frugal_path, args = os.path.abspath(raw_bin), list(parsed)
     if os.path.basename(frugal_path) != "frugal" or not os.path.isfile(frugal_path):
         raise SystemExit(f"frugal driver: expected executable named 'frugal', got {frugal_path}")
     state = state_of(args)
@@ -872,9 +880,11 @@ def main(argv):
     load_mb = float(os.environ.get("FRUGAL_LOAD_MB", str(max_mb / 2)))
     max_procs = int(os.environ.get("FRUGAL_MAX_PROCS", "0"))
     log = os.environ.get("FRUGAL_PROCS_LOG")
-    out = args[args.index("-o") + 1] if "-o" in args else None
+    out = args[args.index("-o") + 1] if ("-o" in args and args.index("-o") + 1 < len(args)) else None
     src_file = next((a for a in args if a.endswith(".lean")), None)
     env = dict(os.environ)
+    env.pop("FRUGAL_DRIVER_BIN", None)
+    env.pop("FRUGAL_DRIVER_ARGS", None)
     env["PATH"] = os.path.dirname(frugal_path) + os.pathsep + env.get("PATH", "")
     env["FRUGAL_ARGS_JSON"] = json.dumps(args)
     plan_bytes = int(os.environ.get("FRUGAL_PLAN_BYTES", str(8 << 20)))
@@ -984,4 +994,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    raise SystemExit(main())

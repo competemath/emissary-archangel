@@ -825,23 +825,24 @@ async function ensureFrugal() {
   return bin
 }
 
+const FRUGAL_JOB_FILE = join(REPO, ".lake", "build", "emissary-frugal-job.json")
+
 async function buildWithFrugal(m) {
   const bin = await ensureFrugal()
   if (!bin) return false
   const olean = oleanOf(m)
   const srcRel = [...SRCDIRS.map((d) => `${d}/${pathOfModule(m)}`), pathOfModule(m)].find((p) => sourceInside(REPO, p, existsSync)) || pathOfModule(m)
   const maxMB = frugalMaxMB(RETRY_FOOTPRINT_MB)
+  mkdirSync(dirname(FRUGAL_JOB_FILE), { recursive: true })
+  writeAtomic(FRUGAL_JOB_FILE, JSON.stringify({ frugal_bin: bin, module: m, olean, src_file: srcRel, max_mb: maxMB }))
   footprintLimit = RETRY_FOOTPRINT_MB
   try {
-    const r = await run(
-      "python3",
-      [join(APP_ROOT, "scripts", "frugal", "lake_module.py"), bin, REPO, m, olean, "--src-file", srcRel, "--max-mb", String(maxMB)],
-      { cwd: REPO, timeoutMs: SOLO_BUILD_MS },
-    )
+    const r = await run("python3", [join(APP_ROOT, "scripts", "frugal", "lake_module.py")], { cwd: REPO, timeoutMs: SOLO_BUILD_MS })
     if (r.code !== 0) log(`WARNING: frugal build of ${m} exited ${r.code}`)
     return r.code === 0 && existsSync(olean)
   } finally {
     footprintLimit = baseFootprint
+    rmSync(FRUGAL_JOB_FILE, { force: true })
   }
 }
 

@@ -366,8 +366,9 @@ for f in "$TESTS"/cases/*.lean; do
   # shellcheck disable=SC2086
   (cd "$d/ref" && env FRUGAL_CUT_STEPS=3 FRUGAL_CUT_MIN_REST=1 $extra "$FR" ../Case.lean -o Case.olean --module Case > log 2>&1)
   ref_rc=$?
+  drv_args=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' ../Case.lean -o Case.olean --module Case)
   # shellcheck disable=SC2086
-  (cd "$d/roll" && env FRUGAL_CUT_STEPS=3 FRUGAL_CUT_MIN_REST=1 $extra FRUGAL_ROLL=1 FRUGAL_PRUNE=1 FRUGAL_WINDOW=3 FRUGAL_MAX_COMMANDS=2 FRUGAL_MAX_PIECES=1 FRUGAL_STATE=st FRUGAL_PROCS_LOG=procs.jsonl FRUGAL_MAX_PROCS=400 python3 "$DRIVER" "$FR" ../Case.lean -o Case.olean --module Case > log 2>&1)
+  (cd "$d/roll" && env FRUGAL_CUT_STEPS=3 FRUGAL_CUT_MIN_REST=1 $extra FRUGAL_ROLL=1 FRUGAL_PRUNE=1 FRUGAL_WINDOW=3 FRUGAL_MAX_COMMANDS=2 FRUGAL_MAX_PIECES=1 FRUGAL_STATE=st FRUGAL_PROCS_LOG=procs.jsonl FRUGAL_MAX_PROCS=400 FRUGAL_DRIVER_BIN="$FR" FRUGAL_DRIVER_ARGS="$drv_args" python3 "$DRIVER" > log 2>&1)
   roll_rc=$?
   set -e
 
@@ -468,7 +469,17 @@ EOF
 sha_a_before=$(sha256sum "$PROJ/.lake/build/lib/lean/Lib/A.olean" | cut -d' ' -f1)
 
 # Force rolling parts on Lib.B (1 command per process, plain rolling enabled even on tiny file)
-FRUGAL_PLAIN_BYTES=0 FRUGAL_MAX_COMMANDS=1 python3 "$LAKE_MOD" "$FR" "$PROJ" Lib.B "$PROJ/.lake/build/lib/lean/Lib/B.olean" --src-file "Lib/B.lean"
+python3 - "$PROJ" "$FR" <<'JOBPY'
+import json, os, sys
+proj, fr = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.join(proj, ".lake", "build"), exist_ok=True)
+with open(os.path.join(proj, ".lake", "build", "emissary-frugal-job.json"), "w", encoding="utf-8") as h:
+    json.dump({"frugal_bin": fr, "module": "Lib.B", "olean": ".lake/build/lib/lean/Lib/B.olean", "src_file": "Lib/B.lean"}, h)
+JOBPY
+(cd "$PROJ" && FRUGAL_PLAIN_BYTES=0 FRUGAL_MAX_COMMANDS=1 python3 "$LAKE_MOD")
+if [ -e "$PROJ/.lake/build/emissary-frugal-job.json" ]; then
+  fail_case "[lake-int]: leftover emissary-frugal-job.json found"
+fi
 
 sha_a_after=$(sha256sum "$PROJ/.lake/build/lib/lean/Lib/A.olean" | cut -d' ' -f1)
 if [ "$sha_a_before" != "$sha_a_after" ]; then

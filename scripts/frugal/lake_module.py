@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """UNTRUSTED fallback helper: compile a single Lake module via frugal + driver.py.
 
-Usage:
-    lake_module.py <frugal_bin> <repo_dir> <module_name> <target_olean_path> [--src-file <rel_lean_path>]
+Usage (run with the Lake repository as the working directory, after writing
+`.lake/build/emissary-frugal-job.json`):
+    lake_module.py
 
 Runs `<real>/bin/lake build <module_name>` inside `<repo_dir>` with a temporary
 LEAN_SYSROOT shim (`LAKE_OVERRIDE_LEAN=true`). The shim intercepts ONLY the
@@ -28,8 +29,10 @@ DECL_START = re.compile(
     rb"^(?:@\[|private |protected |noncomputable |theorem |lemma |def |abbrev |example |instance |structure |class |inductive |opaque |axiom |namespace |section |end |open |variable |set_option |#)"
 )
 
+JOB_REL = os.path.join(".lake", "build", "emissary-frugal-job.json")
+
 SHIM_TEMPLATE = """#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 
 REAL = %(real_lean)r
 DRIVER = %(driver)r
@@ -54,7 +57,9 @@ args = sys.argv[1:]
 if "-o" in args and any(a.endswith(".lean") for a in args):
     idx = args.index("-o")
     if idx + 1 < len(args) and norm_nonexistent(args[idx + 1]) == TARGET:
-        os.execv(sys.executable, [sys.executable, DRIVER, FRUGAL] + args)
+        os.environ["FRUGAL_DRIVER_BIN"] = FRUGAL
+        os.environ["FRUGAL_DRIVER_ARGS"] = json.dumps(args)
+        os.execv(sys.executable, [sys.executable, DRIVER])
 os.execv(REAL, [REAL] + args)
 """
 
@@ -198,29 +203,48 @@ def is_valid_module_name(name: str) -> bool:
     return True
 
 
-def parse_argv(argv: list[str]) -> tuple[str, str, str, str, str, str]:
-    pos: list[str] = []
-    src_rel = ""
-    max_mb = ""
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a == "--src-file" and i + 1 < len(argv):
-            src_rel = argv[i + 1]
-            i += 2
-        elif a == "--max-mb" and i + 1 < len(argv):
-            max_mb = argv[i + 1]
-            i += 2
-        else:
-            pos.append(a)
-            i += 1
-    if len(pos) != 4:
-        raise SystemExit("usage: lake_module.py <frugal_bin> <repo_dir> <module_name> <target_olean> [--src-file <rel>] [--max-mb <mb>]")
-    return pos[0], pos[1], pos[2], pos[3], src_rel, max_mb
+def read_job(repo_dir: str) -> tuple[str, str, str, str, str] | None:
+    job_path = os.path.join(repo_dir, JOB_REL)
+    if not os.path.isfile(job_path):
+        print(f"frugal: missing job file {job_path}", file=sys.stderr)
+        return None
+    try:
+        with open(job_path, encoding="utf-8") as h:
+            job = json.load(h)
+    except (OSError, ValueError) as e:
+        print(f"frugal: unreadable job file {job_path}: {e}", file=sys.stderr)
+        return None
+    finally:
+        try:
+            os.remove(job_path)
+        except OSError:
+            pass
+    if not isinstance(job, dict):
+        print("frugal: job file must contain a JSON object", file=sys.stderr)
+        return None
+    raw_bin = job.get("frugal_bin")
+    module_name = job.get("module")
+    raw_olean = job.get("olean")
+    src_rel = job.get("src_file", "")
+    raw_max = job.get("max_mb", "")
+    if not (
+        isinstance(raw_bin, str)
+        and isinstance(module_name, str)
+        and isinstance(raw_olean, str)
+        and isinstance(src_rel, str)
+    ):
+        print("frugal: invalid job file fields", file=sys.stderr)
+        return None
+    max_mb = str(raw_max) if isinstance(raw_max, int) and raw_max > 0 else (raw_max if isinstance(raw_max, str) else "")
+    return raw_bin, module_name, raw_olean, src_rel, max_mb
 
 
-def main(argv: list[str]) -> int:
-    raw_bin, raw_repo, module_name, raw_olean, src_rel, max_mb = parse_argv(argv)
+def main() -> int:
+    repo_dir = os.path.realpath(os.getcwd())
+    loaded = read_job(repo_dir)
+    if loaded is None:
+        return 2
+    raw_bin, module_name, raw_olean, src_rel, max_mb = loaded
 
     frugal_bin = os.path.abspath(raw_bin)
     if os.path.basename(frugal_bin) != "frugal" or not os.path.isfile(frugal_bin):
@@ -229,8 +253,7 @@ def main(argv: list[str]) -> int:
     if not is_valid_module_name(module_name):
         print(f"frugal: invalid module name {module_name!r}", file=sys.stderr)
         return 2
-    repo_dir = os.path.realpath(raw_repo)
-    target_olean = norm_nonexistent(raw_olean)
+    target_olean = norm_nonexistent(os.path.join(repo_dir, raw_olean))
     if not target_olean.startswith(repo_dir + os.sep):
         print(f"frugal: target olean {target_olean} is outside {repo_dir}", file=sys.stderr)
         return 2
@@ -315,4 +338,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    raise SystemExit(main())
