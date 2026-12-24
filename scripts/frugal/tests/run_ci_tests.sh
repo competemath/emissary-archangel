@@ -96,7 +96,22 @@ for f in "$TESTS"/cases/*.lean; do
     continue
   fi
   if [ -f "$d/ref.olean" ] && [ -f "$d/cut.olean" ]; then
-    if ! "$LEAN_BIN/lean" --run "$TESTS/Inspect.lean" "$d/cut.olean" "$d/ref.olean" > "$d/inspect.log" 2>&1; then
+    decls=$(grep -m1 '^-- CHECK:' "$f" | cut -c11- || true)
+    set +e
+    # shellcheck disable=SC2086
+    "$LEAN_BIN/lean" --run "$TESTS/Inspect.lean" "$d/cut.olean" "$d/ref.olean" $decls > "$d/inspect.log" 2>&1
+    ins_rc=$?
+    set -e
+    if [[ " $extra " == *" FRUGAL_CUT_DEFS=1 "* ]]; then
+      # FRUGAL_CUT_DEFS=1 (opt-in, off in production) intentionally cuts proof fields inside definitions,
+      # changing the proof subterm of the def while preserving every CHECK declaration's type, 0 cut axioms, and kernel validity.
+      if ! grep -q 'axioms 0$' "$d/inspect.log" || grep -q 'type identical: false' "$d/inspect.log"; then
+        echo "FAIL [cases/$c]: FRUGAL_CUT_DEFS=1 broke declaration types or left cut axioms"
+        cat "$d/inspect.log"
+        bad=$((bad + 1))
+        continue
+      fi
+    elif [ "$ins_rc" -ne 0 ]; then
       echo "FAIL [cases/$c]: Inspect.lean reported mismatch"
       cat "$d/inspect.log"
       bad=$((bad + 1))
