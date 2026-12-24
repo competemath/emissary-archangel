@@ -37,7 +37,7 @@ import { basename, dirname, join, relative, resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { collectTools, exporterAction, mergeTools, oleanExportAction, parsePerModuleExportMode, patchFingerprint, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
+import { collectTools, exporterAction, mergeTools, oleanExportAction, patchFingerprint, resolvePerModuleExportMode, selectExporterForTools, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
 import { bisectItems } from "./bisect.mjs"
 import { repairPins } from "./pinned-deps.mjs"
 import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, closureBudgetMs, closureRetryMs, frugalFallbackEnabled, frugalMaxMB, frugalSupportedToolchain, membersOf, ownKB, soloBuildMs, soloMax, stormKills, stormTripped } from "./memory-rules.mjs"
@@ -144,14 +144,17 @@ const CI_RECORD = join(EXPORTS, "setup.ci.json")
 const TC_SLUG = src.toolchain.replace(/[^A-Za-z0-9.-]+/g, "_")
 const L4E_DIR = join(APP_ROOT, "infra", "lean4export", TC_SLUG)
 const L4E_BIN = join(L4E_DIR, ".lake", "build", "bin", "lean4export")
-const PER_MODULE_EXPORT = parsePerModuleExportMode(process.env.EMISSARY_PER_MODULE_EXPORT)
-if (!PER_MODULE_EXPORT) fail(`EMISSARY_PER_MODULE_EXPORT must be off, fallback, on or shadow, not ${process.env.EMISSARY_PER_MODULE_EXPORT}`)
+const RESOLVED_EXPORT_MODE = resolvePerModuleExportMode(process.env.EMISSARY_PER_MODULE_EXPORT, src.toolchain)
+if (!RESOLVED_EXPORT_MODE.mode) fail(`EMISSARY_PER_MODULE_EXPORT must be off, fallback, on or shadow, not ${process.env.EMISSARY_PER_MODULE_EXPORT}`)
+if (RESOLVED_EXPORT_MODE.downgraded) log(`per-module olean-export (${RESOLVED_EXPORT_MODE.requested}) requires Lean >= v4.15; ${src.toolchain} uses stock export (off)`)
+const PER_MODULE_EXPORT = RESOLVED_EXPORT_MODE.mode
 const OLE_DIR = join(APP_ROOT, "infra", "olean-export", TC_SLUG)
 const OLE_BIN = join(OLE_DIR, ".lake", "build", "bin", "lean4export")
 const OLE_PATCH_SCRIPT = join(APP_ROOT, "scripts", "olean-export", "patch_lean4export.py")
 const OLE_BUILD_SCRIPT = join(APP_ROOT, "scripts", "build-olean-export.sh")
 const OLE_MARK = join(OLE_DIR, ".olean-export-sha")
 const OLE_CACHE = join(INFRA, "olean-gate2-cache")
+const EXPORTER_MODE_MARK = join(EXPORTS, ".exporter-mode")
 const FRUGAL_FALLBACK = frugalFallbackEnabled()
 const CLOSURE_LEAN = join(APP_ROOT, "scripts", "corpus-closure-batch.lean")
 const SETUP_JSON = join(INFRA, "setup.json")
@@ -227,8 +230,14 @@ const toolsNow = () =>
     env: process.env,
     nodeVersion: process.version,
     toolchain: src.toolchain,
-    l4eDir: existsSync(L4E_DIR) ? L4E_DIR : OLE_DIR,
-    patchRecorded: existsSync(PATCH_MARK) ? readFileSync(PATCH_MARK, "utf8") : existsSync(OLE_MARK) ? readFileSync(OLE_MARK, "utf8") : null,
+    ...selectExporterForTools({
+      mode: PER_MODULE_EXPORT,
+      l4eDir: L4E_DIR,
+      oleDir: OLE_DIR,
+      oleExists: existsSync(OLE_DIR),
+      patchRecorded: existsSync(PATCH_MARK) ? readFileSync(PATCH_MARK, "utf8") : null,
+      olePatchRecorded: existsSync(OLE_MARK) ? readFileSync(OLE_MARK, "utf8") : null,
+    }),
   })
 // Like run(), with stdout (up to maxBuffer bytes) and the tail of stderr handed back. A timeout kills the whole process group, so that `lake env lean` leaves no `lean` behind
 // (execFile's `timeout` kills only `lake`).
@@ -1091,10 +1100,15 @@ async function closures(modules) {
   const unbuilt = new Set(modules.filter((m) => !existsSync(oleanOf(m))))
   if (unbuilt.size) log(`closures: ${unbuilt.size} modules have no .olean — skipped: ${[...unbuilt].slice(0, 6).join(", ")}${unbuilt.size > 6 ? ", …" : ""}`)
   if (PER_MODULE_EXPORT === "on") {
-    const need = modules.filter((m) => !unbuilt.has(m) && (!existsSync(join(EXPORTS, `${m}.names.json`)) || !existsSync(join(EXPORTS, `${m}.ndjson`))))
+    const provenanceOk = existsSync(EXPORTER_MODE_MARK) && readFileSync(EXPORTER_MODE_MARK, "utf8").trim() === "per-module"
+    const need = modules.filter(
+      (m) => !unbuilt.has(m) && (!provenanceOk || !existsSync(join(EXPORTS, `${m}.names.json`)) || !existsSync(join(EXPORTS, `${m}.ndjson`))),
+    )
     if (!need.length) return log("closures (per-module olean-export=on): all present")
+    if (!provenanceOk) log("closures (per-module olean-export=on): regenerating built modules to guarantee per-module provenance")
     log(`closures+exports (per-module olean-export=on): ${need.length} built module(s), one .olean at a time`)
     await runPerModuleExport(need, { outDir: EXPORTS, closureScope: "roots", required: true })
+    writeAtomic(EXPORTER_MODE_MARK, "per-module\n")
     return
   }
   let todo = modules.filter((m) => !unbuilt.has(m) && !existsSync(join(EXPORTS, `${m}.names.json`)))
@@ -1227,11 +1241,13 @@ async function exports(modules) {
   const failed = []
   const brokenHere = loadBroken()
   if (PER_MODULE_EXPORT === "on") {
-    const pendingBuilt = modules.filter((m) => !existsSync(join(EXPORTS, `${m}.ndjson`)) && existsSync(oleanOf(m)))
+    const provenanceOk = existsSync(EXPORTER_MODE_MARK) && readFileSync(EXPORTER_MODE_MARK, "utf8").trim() === "per-module"
+    const pendingBuilt = modules.filter((m) => (!provenanceOk || !existsSync(join(EXPORTS, `${m}.ndjson`))) && existsSync(oleanOf(m)))
     if (pendingBuilt.length) {
       log(`exports (per-module olean-export=on): stitching ${pendingBuilt.length} remaining built module(s)`)
       await runPerModuleExport(pendingBuilt, { outDir: EXPORTS, closureScope: "roots", required: true })
     }
+    writeAtomic(EXPORTER_MODE_MARK, "per-module\n")
     for (const m of modules) {
       if (existsSync(join(EXPORTS, `${m}.ndjson`))) continue
       if (brokenHere.has(m)) failed.push([m, `does not compile at the library's own commit: ${brokenHere.get(m).error}`])
@@ -1241,6 +1257,7 @@ async function exports(modules) {
     log(`exports (per-module olean-export=on): ${modules.length - failed.length} done, ${failed.length} failed`)
     return failed
   }
+  writeAtomic(EXPORTER_MODE_MARK, `${PER_MODULE_EXPORT}\n`)
   const todo = modules.filter((m) => !existsSync(join(EXPORTS, `${m}.ndjson`)))
   log(`exports: ${todo.length} to do, ${modules.length - todo.length} present, batches of ${EXPORT_BATCH}, concurrency ${CONCURRENCY}; limits: a batch ${EXPORT_BASE_MS / 1000} s + ${EXPORT_PER_MODULE_MS / 1000} s per module (at most 60 min), one module alone ${EXPORT_SINGLE_MS / 1000} s`)
   let done = 0

@@ -11,6 +11,7 @@ OLEAN_EXPORT_DIR = SCRIPTS_DIR / "olean-export"
 sys.path.insert(0, str(OLEAN_EXPORT_DIR))
 
 import emit_gate2_exports as ege  # noqa: E402
+import export_modules as exm  # noqa: E402
 import patch_lean4export as ple  # noqa: E402
 
 
@@ -295,13 +296,20 @@ class TestOleanExport(unittest.TestCase):
             b3.add_def(b3.dotted("Root.rightVal"), w3, b3.const(b3.dotted("Root.Widget.mk")))
             # A partial helper in Root.Right: must be skipped in .ndjson
             b3.add_def(b3.dotted("Root.partialHelper"), w3, b3.const(b3.dotted("Root.rightVal")), safety="partial")
+            # A compiler-generated `._unsafe_rec` def (`safety == "unsafe"`): stock lean4export on v4.34.0-rc2
+            # emits it into .ndjson, so Gate2Stitcher must retain it for 0-diff parity!
+            unsafe_rec_n = b3.name("_private", "Root", "Right", 0, "Root", "rightVal", "_unsafe_rec")
+            b3.add_def(unsafe_rec_n, w3, b3.const(b3.dotted("Root.rightVal")), safety="unsafe")
             (cache / "Root.Right.ndjson").write_text(b3.text(), encoding="utf-8")
 
-            # Module 4: Root.Top (theorem whose statement mentions Root.leftVal and whose PROOF mentions Root.rightVal)
+            # Module 4: Root.Top (theorem whose statement mentions Root.leftVal and whose PROOF mentions Root.rightVal + unsafe_rec)
             b4 = NdjsonBuilder()
             prop = b4.sort(0)
             stmt = b4.forall_e("x", b4.const(b4.dotted("Root.Widget")), b4.app(b4.const(b4.dotted("Eq")), b4.const(b4.dotted("Root.leftVal"))))
-            heavy_proof = b4.app(b4.const(b4.dotted("Root.rightVal")), b4.const(b4.dotted("Mathlib.Tactic.normNum")))
+            heavy_proof = b4.app(
+                b4.app(b4.const(b4.dotted("Root.rightVal")), b4.const(b4.name("_private", "Root", "Right", 0, "Root", "rightVal", "_unsafe_rec"))),
+                b4.const(b4.dotted("Mathlib.Tactic.normNum")),
+            )
             b4.add_thm(b4.dotted("Root.main_thm"), stmt, heavy_proof)
             (cache / "Root.Top.ndjson").write_text(b4.text(), encoding="utf-8")
 
@@ -330,6 +338,7 @@ class TestOleanExport(unittest.TestCase):
                 "Root.main_thm",
                 "Root.leftVal",
                 "Root.rightVal",
+                "_private.Root.Right.0.Root.rightVal._unsafe_rec",
                 "Root.Widget",
                 "Root.Widget.mk",
                 "_private.Root.Base.0.secret",
@@ -347,6 +356,7 @@ class TestOleanExport(unittest.TestCase):
             self.assertIn("Root.Widget", sigs)
             self.assertIn("Root.Widget.mk", sigs)
             self.assertIn("Root.Widget.rec", sigs)
+            self.assertIn("_private.Root.Right.0.Root.rightVal._unsafe_rec", sigs)
             self.assertNotIn("Root.partialHelper", sigs)
             for kind, body, cnames in pm_top.decls:
                 if "Root.main_thm" in cnames:
@@ -449,14 +459,16 @@ class TestOleanExport(unittest.TestCase):
             bc.add_thm(bc.dotted("Lib.id_thm"), bc.const(bc.dotted("Lib.helper"), [lu_c]), bc.const(bc.dotted("True.intro")), level_params=[u_c])
             (cand_dir / "Lib.Main.ndjson").write_text(bc.text(), encoding="utf-8")
 
-            # Stock interns extra names first, uses binder "y", implicit binderInfo, mdata wrapper, nondep=True, and level param "v".
+            # Stock interns extra names first, uses binder "y", implicit binderInfo, mdata wrapper, nondep=True,
+            # level param "v", AND an unelided proof term on `Lib.id_thm` (vs candidate's `True.intro`).
             bs = NdjsonBuilder()
             bs.dotted("Unused.Padding.Name")
             v_s = bs.name("v")
             lv_s = bs.level_param(v_s)
             ty_s = bs.mdata(bs.forall_e("y", bs.sort(lv_s), bs.bvar(0), bi="implicit"))
             val_s = bs.lam("w", bs.sort(lv_s), bs.let_e("q", bs.sort(lv_s), bs.bvar(0), bs.bvar(0), nondep=True), bi="strictImplicit")
-            bs.add_thm(bs.dotted("Lib.id_thm"), bs.const(bs.dotted("Lib.helper"), [lv_s]), bs.const(bs.dotted("True.intro")), level_params=[v_s])
+            full_thm_proof = bs.app(bs.const(bs.dotted("Lib.helper"), [lv_s]), bs.const(bs.dotted("True.intro")))
+            bs.add_thm(bs.dotted("Lib.id_thm"), bs.const(bs.dotted("Lib.helper"), [lv_s]), full_thm_proof, level_params=[v_s])
             bs.add_def(bs.dotted("Lib.helper"), ty_s, val_s, level_params=[v_s])
             (stock_dir / "Lib.Main.ndjson").write_text(bs.text(), encoding="utf-8")
 
@@ -573,6 +585,69 @@ elif flag == "--gate2-batch":
             self.assertEqual(rep2["exported"], 1)
             calls = calls_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(calls, ["--imports 3", "--gate2-batch 2", "--imports 3"])
+
+            # Corrupting a cached NDJSON (missing trailing newline, as from a killed process) must invalidate cache and re-export!
+            cached_ndjsons = sorted(cache.glob("*.ndjson"))
+            self.assertEqual(len(cached_ndjsons), 2)
+            cached_ndjsons[0].write_bytes(b'{"meta":')
+            rep3 = ege.run_gate2_pipeline(
+                lib_dirs=[str(lib)],
+                cache_dir=str(cache),
+                out_dir=str(out),
+                targets=["Foo.B"],
+                exporter=str(fake_bin),
+                roots=["Foo"],
+            )
+            self.assertEqual(rep3["exported"], 1)
+            calls_after_corrupt = calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls_after_corrupt, ["--imports 3", "--gate2-batch 2", "--imports 3", "--imports 3", "--gate2-batch 1"])
+
+    def test_export_modules_preserves_guillemet_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lib = Path(td) / "lib"
+            out = Path(td) / "out"
+            # Dotted directory `Arxiv/1102.4662/Main.olean` alongside `Arxiv/1102/4662/Main.olean`: must NOT collide!
+            (lib / "Arxiv" / "1102.4662").mkdir(parents=True)
+            (lib / "Arxiv" / "1102" / "4662").mkdir(parents=True)
+            (lib / "Arxiv" / "1102.4662" / "Base.olean").write_bytes(b"base")
+            (lib / "Arxiv" / "1102.4662" / "Main.olean").write_bytes(b"main")
+            (lib / "Arxiv" / "1102" / "4662" / "Main.olean").write_bytes(b"other")
+
+            fake_bin = Path(td) / "fake-exporter"
+            fake_bin.write_text(
+                """#!/usr/bin/env python3
+import json, pathlib, sys
+flag, list_file = sys.argv[1], sys.argv[2]
+rows = [ln for ln in pathlib.Path(list_file).read_text().splitlines() if ln]
+if flag == "--imports":
+    for r in rows:
+        if r.endswith("1102.4662/Main.olean"):
+            print(json.dumps(["Arxiv.«1102.4662».Base"]))
+        else:
+            print(json.dumps([]))
+elif flag == "--batch":
+    for r in rows:
+        dest = r.split("\\t")[0]
+        pathlib.Path(dest).write_text('{"meta":{}}\\n')
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_bin, os.stat(fake_bin).st_mode | stat.S_IXUSR)
+
+            stats = exm.export_library(
+                libs=[str(lib)],
+                roots=["Arxiv.«1102.4662».Main"],
+                exporter=str(fake_bin),
+                out_dir=str(out),
+                jobs=2,
+            )
+            self.assertEqual(stats["compiled_modules_on_disk"], 3)
+            self.assertEqual(stats["modules"], 2)
+            mod_list = (out / "modules.list").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                [Path(p).name for p in mod_list],
+                ["Arxiv.«1102.4662».Base.ndjson", "Arxiv.«1102.4662».Main.ndjson"],
+            )
 
 
 if __name__ == "__main__":

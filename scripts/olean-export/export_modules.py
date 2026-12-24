@@ -16,6 +16,25 @@ import os
 import subprocess
 import sys
 import time
+import unicodedata
+
+
+def is_plain_component(comp: str) -> bool:
+    """Match setup-source.mjs `PLAIN_COMPONENT = /^[\\p{L}_][\\p{L}\\p{N}_'!?]*$/u`."""
+    if not comp:
+        return False
+    c0 = comp[0]
+    if not (c0 == "_" or unicodedata.category(c0).startswith("L")):
+        return False
+    for ch in comp[1:]:
+        cat = unicodedata.category(ch)
+        if not (cat.startswith(("L", "N")) or ch in "_'!?"):
+            return False
+    return True
+
+
+def escaped_module_of_parts(parts: list[str] | tuple[str, ...]) -> str:
+    return ".".join(p if is_plain_component(p) else f"«{p}»" for p in parts)
 
 
 def _validate_executable(path: str) -> str:
@@ -36,8 +55,11 @@ def _run_exporter_shards(exporter_bin: str, mode_flag: str, list_paths: list[str
     for p, lp in zip(procs, list_paths):
         assert p.stdout is not None and p.stderr is not None
         out, err = p.stdout.read(), p.stderr.read()
+        p.stdout.close()
+        p.stderr.close()
         _, status, ru = os.wait4(p.pid, 0)
-        if os.waitstatus_to_exitcode(status):
+        p.returncode = os.waitstatus_to_exitcode(status)
+        if p.returncode:
             tail = err.decode(errors="replace").strip()[-400:]
             raise SystemExit(f"export_modules: {mode_flag} {lp} failed: {tail}")
         rss = ru.ru_maxrss if sys.platform == "darwin" else ru.ru_maxrss * 1024
@@ -67,7 +89,7 @@ def export_library(libs: list[str], roots: list[str], exporter: str, out_dir: st
                 # Ignore transient frugal slice scratch modules if any were left behind.
                 if len(parts) >= 2 and parts[-2] == "_frugal" and parts[-1] == "slice":
                     continue
-                module = ".".join(parts)
+                module = escaped_module_of_parts(parts)
                 files.setdefault(module, os.path.join(dirpath, n))
 
     missing = [r for r in roots if r not in files]

@@ -12,6 +12,9 @@ cd "$DEST"
 git fetch -q --all 2>/dev/null || true
 git checkout -q -- . 2>/dev/null || true   # discard earlier patch edits before switching commits
 mm=$(echo "$TC" | sed -E 's/.*v([0-9]+\.[0-9]+).*/\1/'); major=${mm%%.*}; minor=${mm##*.}
+if ! { [ "$major" -gt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -ge 15 ]; }; }; then
+  echo "olean-export requires Lean >= v4.15 (got $TC)"; exit 2
+fi
 c=""; used=""
 for h in $(git log --format=%h --all -- lean-toolchain); do
   if [ "$(git show "$h:lean-toolchain" 2>/dev/null | tr -d '[:space:]')" = "$TC" ]; then c=$h; used=$minor; break; fi

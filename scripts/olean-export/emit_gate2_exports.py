@@ -628,9 +628,7 @@ class Gate2Stitcher:
         kind, body, cnames = pm.decls[decl_idx]
         if any(cn in self.emitted_consts for cn in cnames):
             return
-        if kind == "def" and body.get("safety") in ("partial", "unsafe"):
-            return
-        if kind in ("axiom", "opaque") and body.get("isUnsafe", False):
+        if kind == "def" and body.get("safety") == "partial":
             return
 
         for cn in cnames:
@@ -940,11 +938,12 @@ def semantic_signatures(ndjson_path: str) -> dict[str, dict[str, Any]]:
         elif kind == "thm":
             nm = lean_name_to_str(pm.names[body["name"]])
             lps = body["levelParams"]
+            # Proof irrelevance: Gate 2 elides theorem proof terms (`True.intro`), so compare theorem
+            # statement types, universe arities, and mutual blocks (never theorem proof values).
             sigs[nm] = {
                 "kind": "thm",
                 "numLevelParams": len(lps),
                 "type": ed(lps, body["type"], expr_hex_cache),
-                "value": ed(lps, body["value"], expr_hex_cache),
                 "all": [lean_name_to_str(pm.names[i]) for i in body["all"]],
             }
         elif kind == "quot":
@@ -1090,6 +1089,7 @@ def run_gate2_pipeline(
 
     # 1. Discover compiled `.olean` files across corpus `lib_dirs` (or cached `.ndjson` files in `from_cache_only` mode).
     phys_files: dict[tuple[str, ...], list[str]] = {}
+    escaped_to_parts: dict[str, tuple[str, ...]] = {}
     unescaped_to_parts: dict[str, tuple[str, ...]] = {}
     logical_to_phys: dict[str, list[tuple[str, ...]]] = {}
 
@@ -1113,6 +1113,7 @@ def run_gate2_pipeline(
                     if len(extra) == 1:
                         raise SystemExit(f"emit_gate2_exports: {escaped_module_of_parts(parts)} has only one of .olean.server / .olean.private")
                     phys_files[parts] = [base] + extra
+                    escaped_to_parts.setdefault(escaped_module_of_parts(parts), parts)
                     unescaped_to_parts.setdefault(".".join(parts), parts)
                     log_name = escaped_module_of_parts(logical_parts(parts))
                     logical_to_phys.setdefault(log_name, []).append(parts)
@@ -1124,6 +1125,7 @@ def run_gate2_pipeline(
             mod_str = fn[: -len(".ndjson")]
             parts = unescaped_parts_of_module(mod_str)
             phys_files[parts] = [os.path.join(cache_real, fn)]
+            escaped_to_parts.setdefault(escaped_module_of_parts(parts), parts)
             unescaped_to_parts.setdefault(".".join(parts), parts)
             log_name = escaped_module_of_parts(logical_parts(parts))
             logical_to_phys.setdefault(log_name, []).append(parts)
@@ -1161,8 +1163,10 @@ def run_gate2_pipeline(
             phys_imports: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
             for p, line in zip(all_parts, imp_lines):
                 deps: list[tuple[str, ...]] = []
-                for imp_unesc in json.loads(line):
-                    dp = unescaped_to_parts.get(imp_unesc)
+                for imp_mod in json.loads(line):
+                    dp = escaped_to_parts.get(imp_mod)
+                    if dp is None and "«" not in imp_mod:
+                        dp = unescaped_to_parts.get(imp_mod)
                     if dp is not None:
                         deps.append(dp)
                 phys_imports[p] = deps
@@ -1185,22 +1189,40 @@ def run_gate2_pipeline(
                         state[nxt] = 1
                         stack.append((nxt, iter(phys_imports.get(nxt, []))))
 
-            # Run `--gate2-batch` only on reachable corpus `.olean`s whose cache entry is missing or older than `.olean`.
+            def _valid_cached_pair(nd_file: str, sm_file: str, min_mtime: float) -> bool:
+                try:
+                    if not (os.path.isfile(nd_file) and os.path.isfile(sm_file)):
+                        return False
+                    if os.path.getmtime(nd_file) < min_mtime or os.path.getmtime(sm_file) < min_mtime:
+                        return False
+                    nd_sz = os.path.getsize(nd_file)
+                    if nd_sz < 2:
+                        return False
+                    with open(nd_file, "rb") as nf:
+                        nf.seek(nd_sz - 1)
+                        if nf.read(1) != b"\n":
+                            return False
+                    with open(sm_file, encoding="utf-8") as sf:
+                        sm_obj = json.load(sf)
+                    return isinstance(sm_obj, dict) and isinstance(sm_obj.get("constants"), list)
+                except (OSError, ValueError):
+                    return False
+
+            # Run `--gate2-batch` only on reachable corpus `.olean`s whose cache entry is missing, corrupt, or older than `.olean`.
+            # Write to `.tmp-<pid>` files first and promote atomically only after the batch completes cleanly.
             batch_rows: list[str] = []
+            pending_promotions: list[tuple[str, str, str, str]] = []
             for p in topo_order:
                 stem = _safe_cache_stem(p)
                 nd_p = os.path.join(cache_real, f"{stem}.ndjson")
                 sm_p = os.path.join(cache_real, f"{stem}.summary.json")
                 ndjson_of_parts[p] = nd_p
                 src_mtime = max(os.path.getmtime(fp) for fp in phys_files[p])
-                cached_ok = (
-                    os.path.isfile(nd_p)
-                    and os.path.isfile(sm_p)
-                    and os.path.getmtime(nd_p) >= src_mtime
-                    and os.path.getmtime(sm_p) >= src_mtime
-                )
-                if not cached_ok:
-                    batch_rows.append("\t".join([nd_p, sm_p] + phys_files[p]))
+                if not _valid_cached_pair(nd_p, sm_p, src_mtime):
+                    nd_tmp = f"{nd_p}.tmp-{os.getpid()}"
+                    sm_tmp = f"{sm_p}.tmp-{os.getpid()}"
+                    batch_rows.append("\t".join([nd_tmp, sm_tmp] + phys_files[p]))
+                    pending_promotions.append((nd_tmp, nd_p, sm_tmp, sm_p))
 
             if batch_rows:
                 batch_list_path = os.path.join(cache_real, f".gate2-batch-{os.getpid()}.list")
@@ -1208,11 +1230,23 @@ def run_gate2_pipeline(
                     f.write("".join(r + "\n" for r in batch_rows))
                 try:
                     _run_exporter(exporter, "--gate2-batch", batch_list_path)
+                    for nd_tmp, nd_p, sm_tmp, sm_p in pending_promotions:
+                        if not _valid_cached_pair(nd_tmp, sm_tmp, 0.0):
+                            raise SystemExit(f"emit_gate2_exports: olean-export produced incomplete output for {nd_p}")
+                        os.replace(sm_tmp, sm_p)
+                        os.replace(nd_tmp, nd_p)
                 finally:
                     try:
                         os.remove(batch_list_path)
                     except OSError:
                         pass
+                    for nd_tmp, _, sm_tmp, _ in pending_promotions:
+                        for tmp_f in (nd_tmp, sm_tmp):
+                            try:
+                                if os.path.exists(tmp_f):
+                                    os.remove(tmp_f)
+                            except OSError:
+                                pass
 
             for p in topo_order:
                 stem = _safe_cache_stem(p)
@@ -1376,8 +1410,8 @@ def run_gate2_pipeline(
                 cname, ready = work.pop()
                 if cname not in listed_set or cname in stitcher.emitted_consts:
                     continue
-                is_part, is_uns = const_flags.get(cname, (False, False))
-                if is_part or is_uns:
+                is_part, _ = const_flags.get(cname, (False, False))
+                if is_part:
                     continue
                 p = const_to_phys_parts.get(cname)
                 if p is None:

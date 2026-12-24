@@ -45,7 +45,7 @@ export function runnerImage(env) {
   return os && version ? `${os}/${version}` : version || os || null
 }
 
-export async function collectTools({ exec, env = {}, nodeVersion = null, toolchain, l4eDir, patchRecorded = null }) {
+export async function collectTools({ exec, env = {}, nodeVersion = null, toolchain, l4eDir, patchRecorded = null, patchKind = "batch patch", oleDir = null, olePatchRecorded = null }) {
   const ask = async (cmd, args) => {
     try {
       return await exec(cmd, args)
@@ -59,13 +59,20 @@ export async function collectTools({ exec, env = {}, nodeVersion = null, toolcha
     tc ? ask("elan", ["run", tc, "lake", "--version"]) : null,
     ask("elan", ["--version"]),
   ])
-  let l4e = null
-  const head = l4eDir ? plain(await ask("git", ["-C", l4eDir, "rev-parse", "HEAD"])) : null
-  if (head && /^[0-9a-f]{40}$/.test(head)) {
+  const formatExporter = async (dir, recorded, kind) => {
+    if (!dir) return null
+    const head = plain(await ask("git", ["-C", dir, "rev-parse", "HEAD"]))
+    if (!head || !/^[0-9a-f]{40}$/.test(head)) return null
     // the fingerprint of the patch the exporter was BUILT with (recorded next to it when it was built), not of the patch file as it is now: a cached exporter outlives a change of the script
-    const patch = typeof patchRecorded === "string" && /^[0-9a-f]{12}$/.test(patchRecorded.trim()) ? `batch patch ${patchRecorded.trim()}` : "patch not recorded"
-    l4e = `${head.slice(0, 12)} + ${patch}`
+    const patch = typeof recorded === "string" && /^[0-9a-f]{12}$/.test(recorded.trim()) ? `${kind} ${recorded.trim()}` : "patch not recorded"
+    return `${head.slice(0, 12)} + ${patch}`
   }
+  const [l4ePrimary, l4eSecondary] = await Promise.all([
+    formatExporter(l4eDir, patchRecorded, patchKind),
+    formatExporter(oleDir, olePatchRecorded, "olean-export patch"),
+  ])
+  const l4eParts = [l4ePrimary, l4eSecondary].filter(Boolean)
+  const l4e = l4eParts.length ? [...new Set(l4eParts)].join(" | ") : null
   return {
     lean: parseLean(lean),
     lake: parseLake(lake),
@@ -187,6 +194,36 @@ export function parsePerModuleExportMode(raw) {
   if (raw == null || String(raw).trim() === "") return "off"
   const v = String(raw).trim()
   return PER_MODULE_EXPORT_MODES.includes(v) ? v : null
+}
+
+// Per-module olean-export requires Lean >= v4.15 (readModuleDataParts / Export.lean layout).
+// Toolchains below v4.15 cleanly route back to stock export (`off`).
+export function oleanExportSupportedToolchain(tc) {
+  if (typeof tc !== "string") return false
+  const m = tc.trim().match(/(?:^|:)v(\d+)\.(\d+)\.\d+/)
+  if (!m) return false
+  const major = Number(m[1]), minor = Number(m[2])
+  return major > 4 || (major === 4 && minor >= 15)
+}
+
+export function resolvePerModuleExportMode(raw, toolchain) {
+  const parsed = parsePerModuleExportMode(raw)
+  if (!parsed) return { mode: null, requested: raw, downgraded: false }
+  if (parsed !== "off" && !oleanExportSupportedToolchain(toolchain)) {
+    return { mode: "off", requested: parsed, downgraded: true }
+  }
+  return { mode: parsed, requested: parsed, downgraded: false }
+}
+
+// Select which exporter checkout(s) and recorded patch fingerprint(s) `toolsNow()` records for setup provenance.
+export function selectExporterForTools({ mode, l4eDir, oleDir, oleExists = false, patchRecorded = null, olePatchRecorded = null }) {
+  if (mode === "on") {
+    return { l4eDir: oleDir, patchRecorded: olePatchRecorded, patchKind: "olean-export patch", oleDir: null, olePatchRecorded: null }
+  }
+  if ((mode === "fallback" || mode === "shadow") && oleExists) {
+    return { l4eDir, patchRecorded, patchKind: "batch patch", oleDir, olePatchRecorded }
+  }
+  return { l4eDir, patchRecorded, patchKind: "batch patch", oleDir: null, olePatchRecorded: null }
 }
 
 // Cache decision for infra/olean-export/<TC_SLUG>: separate from stock infra/lean4export/<TC_SLUG>.
