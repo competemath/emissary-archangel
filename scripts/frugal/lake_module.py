@@ -167,14 +167,15 @@ def make_shim(real_prefix: str, frugal_bin: str, target_norm: str) -> str:
     return shim
 
 
-def main(argv: list[str]) -> int:
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("frugal_bin")
     ap.add_argument("repo_dir")
     ap.add_argument("module_name")
     ap.add_argument("target_olean")
     ap.add_argument("--src-file", default="")
-    args = ap.parse_args(argv)
+    ap.add_argument("--max-mb", default="")
+    args = ap.parse_args()
 
     frugal_bin = os.path.abspath(args.frugal_bin)
     if os.path.basename(frugal_bin) != "frugal" or not os.path.isfile(frugal_bin):
@@ -193,6 +194,8 @@ def main(argv: list[str]) -> int:
     try:
         if os.environ.get("EMISSARY_FAKE_FRUGAL") == "1":
             fake_env = dict(os.environ)
+            if args.max_mb and args.max_mb.isdigit():
+                fake_env["FRUGAL_MAX_MB"] = args.max_mb
             fake_env["PATH"] = os.path.dirname(frugal_bin) + os.pathsep + fake_env.get("PATH", "")
             rc = subprocess.call(["frugal", args.module_name, target_olean, src_file], cwd=repo_dir, env=fake_env)
             if rc == 0 and os.path.isfile(target_olean):
@@ -217,6 +220,8 @@ def main(argv: list[str]) -> int:
         base_env["PATH"] = os.path.join(real_prefix, "bin") + os.pathsep + base_env.get("PATH", "")
         base_env["LAKE_OVERRIDE_LEAN"] = "true"
         base_env["LEAN_SYSROOT"] = shim
+        if args.max_mb and args.max_mb.isdigit():
+            base_env["FRUGAL_MAX_MB"] = args.max_mb
         base_env.setdefault("FRUGAL_MAX_MB", "2500")
         base_env.setdefault("FRUGAL_ROLL", "1")
         base_env.setdefault("FRUGAL_PRUNE", "1")
@@ -259,4 +264,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())

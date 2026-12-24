@@ -44,6 +44,7 @@ needs (FRUGAL_PRUNE=1; see "Pruned imports" in Frugal.lean), anything else to en
 Nothing here decides what is accepted: a wrong answer only makes a process load too little, which the front end
 turns into a full load (an error under a pruned load is never reported, the window is run again with every part).
 """
+import argparse
 import glob
 import json
 import os
@@ -858,18 +859,51 @@ def answer(db, state, load_mb, project=None):
     return note
 
 
-def main(argv):
-    frugal_path, args = os.path.abspath(argv[0]), list(argv[1:])
+def parse_cli(raw_argv=None):
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("frugal_bin")
+    ap.add_argument("-o", dest="olean", default=None)
+    ap.add_argument("-i", dest="ilean", default=None)
+    ap.add_argument("-c", dest="c_file", default=None)
+    ap.add_argument("--setup", dest="setup", default=None)
+    ap.add_argument("--module", dest="module", default=None)
+    ap.add_argument("-D", dest="defs", action="append", default=[])
+    for opt in ("-R", "-j", "-t", "-T", "-M", "-s", "-b", "--plugin", "--load-dynlib", "--threads", "--tstack", "--memory", "--timeout", "--trust", "--root"):
+        ap.add_argument(opt, dest="_ignored_opts", action="append", default=[])
+    ap.add_argument("positional", nargs="*")
+    cli, _ = ap.parse_known_args(raw_argv)
+    lean_files = [p for p in cli.positional if p.endswith(".lean")]
+    src_file = lean_files[-1] if lean_files else None
+    cmd = ["frugal"]
+    if src_file:
+        cmd.append(src_file)
+    if cli.olean:
+        cmd.extend(["-o", cli.olean])
+    if cli.ilean:
+        cmd.extend(["-i", cli.ilean])
+    if cli.c_file:
+        cmd.extend(["-c", cli.c_file])
+    if cli.setup:
+        cmd.extend(["--setup", cli.setup])
+    if cli.module:
+        cmd.extend(["--module", cli.module])
+    for d in cli.defs:
+        cmd.extend(["-D", d])
+    return cli, src_file, cmd
+
+
+def main():
+    cli, src_file, frugal_cmd = parse_cli()
+    frugal_path = os.path.abspath(cli.frugal_bin)
     if os.path.basename(frugal_path) != "frugal" or not os.path.isfile(frugal_path):
         raise SystemExit(f"frugal driver: expected executable named 'frugal', got {frugal_path}")
-    state = state_of(args)
+    state = os.environ.get("FRUGAL_STATE") or ((cli.olean or (src_file + ".olean")) + ".state")
     prune = os.environ.get("FRUGAL_PRUNE") == "1" and os.environ.get("FRUGAL_ROLL") == "1"
     max_mb = int(os.environ.get("FRUGAL_MAX_MB", "3000"))
     load_mb = float(os.environ.get("FRUGAL_LOAD_MB", str(max_mb / 2)))
     max_procs = int(os.environ.get("FRUGAL_MAX_PROCS", "0"))
     log = os.environ.get("FRUGAL_PROCS_LOG")
-    out = args[args.index("-o") + 1] if "-o" in args else None
-    src_file = next((a for a in args if a.endswith(".lean")), None)
+    out = cli.olean
     env = dict(os.environ)
     env["PATH"] = os.path.dirname(frugal_path) + os.pathsep + env.get("PATH", "")
     plan_bytes = int(os.environ.get("FRUGAL_PLAN_BYTES", str(8 << 20)))
@@ -921,7 +955,7 @@ def main(argv):
             prior = {r[0] for r in db.execute("select n from quot")} | set(read_nums(state + ".quot"))
             write_nums(state + ".quot", sorted(prior))
         t = time.time()
-        p = subprocess.Popen(["frugal", *args], env=env)
+        p = subprocess.Popen(frugal_cmd, env=env)
         _, status, ru = os.wait4(p.pid, 0)
         rc = os.waitstatus_to_exitcode(status)
         procs += 1
@@ -979,4 +1013,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())

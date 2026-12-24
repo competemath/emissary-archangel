@@ -168,13 +168,13 @@ function killGroup(p) {
 }
 
 // Streams a long command's output to our stdout (lake build progress) and resolves with its exit code.
-function run(cmd, args, { cwd = APP_ROOT, timeoutMs = 4 * 3600 * 1000, quiet = false, abortWhen = null, env = null } = {}) {
+function run(cmd, args, { cwd = APP_ROOT, timeoutMs = 4 * 3600 * 1000, quiet = false, abortWhen = null } = {}) {
   return new Promise((res) => {
     if (!quiet) log(`$ ${cmd} ${args.join(" ")}  (cwd ${cwd})`)
     // detached: the command leads its own process group, so that a timeout can kill the whole tree. `lake env <tool>` runs the tool as a child of `lake`:
     // killing `lake` alone left the tool running, reparented to init, out of the watchdog's sight, and holding the CPU and memory the next attempt needed
     // (flt-anthropic round 4, 4 Nov 2026: four shards re-ran a timed-out export on halves of 200, 100 and 50 modules, each timing out too, for five hours).
-    const p = spawn(cmd, args, { cwd, env: env ? { ...ENV, ...env } : ENV, stdio: ["ignore", "pipe", "pipe"], detached: true })
+    const p = spawn(cmd, args, { cwd, env: ENV, stdio: ["ignore", "pipe", "pipe"], detached: true })
     live.add(p)
     let tail = ""
     const errors = errorLineKeeper()
@@ -835,8 +835,8 @@ async function buildWithFrugal(m) {
   try {
     const r = await run(
       "python3",
-      [join(APP_ROOT, "scripts", "frugal", "lake_module.py"), bin, REPO, m, olean, "--src-file", srcRel],
-      { cwd: REPO, timeoutMs: SOLO_BUILD_MS, env: { FRUGAL_MAX_MB: String(maxMB) } },
+      [join(APP_ROOT, "scripts", "frugal", "lake_module.py"), bin, REPO, m, olean, "--src-file", srcRel, "--max-mb", String(maxMB)],
+      { cwd: REPO, timeoutMs: SOLO_BUILD_MS },
     )
     if (r.code !== 0) log(`WARNING: frugal build of ${m} exited ${r.code}`)
     return r.code === 0 && existsSync(olean)
