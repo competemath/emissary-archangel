@@ -37,7 +37,7 @@ import { basename, dirname, join, relative, resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { collectTools, exporterAction, mergeTools, patchFingerprint, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
+import { collectTools, exporterAction, mergeTools, oleanExportAction, parsePerModuleExportMode, patchFingerprint, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
 import { bisectItems } from "./bisect.mjs"
 import { repairPins } from "./pinned-deps.mjs"
 import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, closureBudgetMs, closureRetryMs, frugalFallbackEnabled, frugalMaxMB, frugalSupportedToolchain, membersOf, ownKB, soloBuildMs, soloMax, stormKills, stormTripped } from "./memory-rules.mjs"
@@ -144,6 +144,14 @@ const CI_RECORD = join(EXPORTS, "setup.ci.json")
 const TC_SLUG = src.toolchain.replace(/[^A-Za-z0-9.-]+/g, "_")
 const L4E_DIR = join(APP_ROOT, "infra", "lean4export", TC_SLUG)
 const L4E_BIN = join(L4E_DIR, ".lake", "build", "bin", "lean4export")
+const PER_MODULE_EXPORT = parsePerModuleExportMode(process.env.EMISSARY_PER_MODULE_EXPORT)
+if (!PER_MODULE_EXPORT) fail(`EMISSARY_PER_MODULE_EXPORT must be off, fallback, on or shadow, not ${process.env.EMISSARY_PER_MODULE_EXPORT}`)
+const OLE_DIR = join(APP_ROOT, "infra", "olean-export", TC_SLUG)
+const OLE_BIN = join(OLE_DIR, ".lake", "build", "bin", "lean4export")
+const OLE_PATCH_SCRIPT = join(APP_ROOT, "scripts", "olean-export", "patch_lean4export.py")
+const OLE_BUILD_SCRIPT = join(APP_ROOT, "scripts", "build-olean-export.sh")
+const OLE_MARK = join(OLE_DIR, ".olean-export-sha")
+const OLE_CACHE = join(INFRA, "olean-gate2-cache")
 const FRUGAL_FALLBACK = frugalFallbackEnabled()
 const CLOSURE_LEAN = join(APP_ROOT, "scripts", "corpus-closure-batch.lean")
 const SETUP_JSON = join(INFRA, "setup.json")
@@ -168,13 +176,13 @@ function killGroup(p) {
 }
 
 // Streams a long command's output to our stdout (lake build progress) and resolves with its exit code.
-function run(cmd, args, { cwd = APP_ROOT, timeoutMs = 4 * 3600 * 1000, quiet = false, abortWhen = null } = {}) {
+function run(cmd, args, { cwd = APP_ROOT, timeoutMs = 4 * 3600 * 1000, quiet = false, abortWhen = null, env = ENV } = {}) {
   return new Promise((res) => {
     if (!quiet) log(`$ ${cmd} ${args.join(" ")}  (cwd ${cwd})`)
     // detached: the command leads its own process group, so that a timeout can kill the whole tree. `lake env <tool>` runs the tool as a child of `lake`:
     // killing `lake` alone left the tool running, reparented to init, out of the watchdog's sight, and holding the CPU and memory the next attempt needed
     // (flt-anthropic round 4, 4 Nov 2026: four shards re-ran a timed-out export on halves of 200, 100 and 50 modules, each timing out too, for five hours).
-    const p = spawn(cmd, args, { cwd, env: ENV, stdio: ["ignore", "pipe", "pipe"], detached: true })
+    const p = spawn(cmd, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true })
     live.add(p)
     let tail = ""
     const errors = errorLineKeeper()
@@ -219,8 +227,8 @@ const toolsNow = () =>
     env: process.env,
     nodeVersion: process.version,
     toolchain: src.toolchain,
-    l4eDir: L4E_DIR,
-    patchRecorded: existsSync(PATCH_MARK) ? readFileSync(PATCH_MARK, "utf8") : null,
+    l4eDir: existsSync(L4E_DIR) ? L4E_DIR : OLE_DIR,
+    patchRecorded: existsSync(PATCH_MARK) ? readFileSync(PATCH_MARK, "utf8") : existsSync(OLE_MARK) ? readFileSync(OLE_MARK, "utf8") : null,
   })
 // Like run(), with stdout (up to maxBuffer bytes) and the tail of stderr handed back. A timeout kills the whole process group, so that `lake env lean` leaves no `lean` behind
 // (execFile's `timeout` kills only `lake`).
@@ -986,7 +994,79 @@ async function build(modules) {
 }
 
 // ---- 5. lean4export on this toolchain --------------------------------------------
+function oleanExportFingerprint() {
+  if (!existsSync(OLE_PATCH_SCRIPT) || !existsSync(OLE_BUILD_SCRIPT)) return null
+  return patchFingerprint(`${readFileSync(OLE_BUILD_SCRIPT, "utf8")}\0${readFileSync(OLE_PATCH_SCRIPT, "utf8")}`)
+}
+
+async function ensureOleanExport({ required = true } = {}) {
+  const gate2Batchable = existsSync(join(OLE_DIR, "Main.lean")) && readFileSync(join(OLE_DIR, "Main.lean"), "utf8").includes("exportGate2Batch")
+  const current = oleanExportFingerprint()
+  const action = oleanExportAction({ binExists: existsSync(OLE_BIN), gate2Batchable, recorded: existsSync(OLE_MARK) ? readFileSync(OLE_MARK, "utf8") : null, current })
+  if (action === "reuse") {
+    log(`olean-export present: ${OLE_BIN}`)
+    return OLE_BIN
+  }
+  if (action === "rebuild-clean") {
+    log(`olean-export at ${OLE_DIR} predates current patch: rebuilding from a fresh clone`)
+    rmSync(OLE_DIR, { recursive: true, force: true })
+  }
+  const r = await run("bash", [OLE_BUILD_SCRIPT, src.toolchain, OLE_DIR], { timeoutMs: 40 * 60 * 1000 })
+  if (r.code !== 0 || !existsSync(OLE_BIN)) {
+    if (required) fail(`olean-export build for ${src.toolchain}: ${r.tail.slice(-600)}`)
+    log(`WARNING: olean-export build skipped for ${src.toolchain} (exit ${r.code}): ${r.tail.slice(-400)}`)
+    return null
+  }
+  if (current) writeAtomic(OLE_MARK, current + "\n")
+  return OLE_BIN
+}
+
+async function runPerModuleExport(targetModules, { outDir = EXPORTS, closureScope = "roots", diffAgainst = null, required = true } = {}) {
+  if (!targetModules.length) return true
+  const bin = await ensureOleanExport({ required })
+  if (!bin) return false
+  const libDirs = [join(REPO, ".lake", "build", "lib", "lean"), join(REPO, "build", "lib")].filter((d) => existsSync(d))
+  const jobFile = join(INFRA, `olean-gate2-job-${process.pid}-${Math.random().toString(36).slice(2)}.json`)
+  writeAtomic(
+    jobFile,
+    JSON.stringify({
+      lib_dirs: libDirs,
+      cache_dir: OLE_CACHE,
+      out_dir: outDir,
+      targets: targetModules,
+      exporter: bin,
+      roots: src.roots,
+      closure_scope: closureScope,
+      diff_against: diffAgainst,
+    }),
+  )
+  try {
+    const r = await run("python3", [join(APP_ROOT, "scripts", "olean-export", "emit_gate2_exports.py")], {
+      cwd: REPO,
+      timeoutMs: 2 * 3600 * 1000,
+      env: { ...ENV, EMISSARY_OLEAN_GATE2_JOB: jobFile },
+    })
+    if (r.code !== 0) {
+      if (required) fail(`per-module olean-export failed (exit ${r.code}): ${r.tail.slice(-600)}`)
+      log(`WARNING: per-module olean-export fallback exited ${r.code}: ${r.tail.slice(-400)}`)
+      return false
+    }
+    return true
+  } finally {
+    rmSync(jobFile, { force: true })
+  }
+}
+
+function hasFrugalParts(m) {
+  const ol = oleanOf(m)
+  return existsSync(join(dirname(ol), basename(ol, ".olean"), "_frugal"))
+}
+
 async function ensureLean4export() {
+  if (PER_MODULE_EXPORT === "on") {
+    await ensureOleanExport({ required: true })
+    return
+  }
   // A build from before the --batch patch (scripts/patch-lean4export.py) is rebuilt: its exports would
   // fall back to one process per module. So is one built with another patch than the script has now (from a fresh clone: the patch is idempotent).
   const batchable = existsSync(join(L4E_DIR, "Main.lean")) && readFileSync(join(L4E_DIR, "Main.lean"), "utf8").includes("runBatch")
@@ -1010,6 +1090,13 @@ async function closures(modules) {
   // those up front; the export step reports them as unbuilt.
   const unbuilt = new Set(modules.filter((m) => !existsSync(oleanOf(m))))
   if (unbuilt.size) log(`closures: ${unbuilt.size} modules have no .olean — skipped: ${[...unbuilt].slice(0, 6).join(", ")}${unbuilt.size > 6 ? ", …" : ""}`)
+  if (PER_MODULE_EXPORT === "on") {
+    const need = modules.filter((m) => !unbuilt.has(m) && (!existsSync(join(EXPORTS, `${m}.names.json`)) || !existsSync(join(EXPORTS, `${m}.ndjson`))))
+    if (!need.length) return log("closures (per-module olean-export=on): all present")
+    log(`closures+exports (per-module olean-export=on): ${need.length} built module(s), one .olean at a time`)
+    await runPerModuleExport(need, { outDir: EXPORTS, closureScope: "roots", required: true })
+    return
+  }
   let todo = modules.filter((m) => !unbuilt.has(m) && !existsSync(join(EXPORTS, `${m}.names.json`)))
   if (!todo.length) return log("closures: all present")
   // BIG modules first, each alone (memory-rules.mjs closureBigModules / aloneFirstMs): a module whose import closure is most of the library loses its time in batches. Measured only for a
@@ -1080,6 +1167,13 @@ async function closures(modules) {
       await bisect(chunk, runBatch, runOne, "closure")
     }
   }
+  if (PER_MODULE_EXPORT === "fallback") {
+    const rescue = modules.filter((m) => !unbuilt.has(m) && (!existsSync(join(EXPORTS, `${m}.names.json`)) || hasFrugalParts(m)))
+    if (rescue.length) {
+      log(`closures: trying per-module olean-export fallback on ${rescue.length} module(s) missing union closure or built with frugal parts`)
+      await runPerModuleExport(rescue, { outDir: EXPORTS, closureScope: "roots", required: false })
+    }
+  }
 }
 // How many modules of the library a module imports, itself included, directly or not; counting stops at `cap` (only "at least cap" matters).
 function libraryClosureSize(m, cap) {
@@ -1132,6 +1226,21 @@ function removeLeftovers() {
 async function exports(modules) {
   const failed = []
   const brokenHere = loadBroken()
+  if (PER_MODULE_EXPORT === "on") {
+    const pendingBuilt = modules.filter((m) => !existsSync(join(EXPORTS, `${m}.ndjson`)) && existsSync(oleanOf(m)))
+    if (pendingBuilt.length) {
+      log(`exports (per-module olean-export=on): stitching ${pendingBuilt.length} remaining built module(s)`)
+      await runPerModuleExport(pendingBuilt, { outDir: EXPORTS, closureScope: "roots", required: true })
+    }
+    for (const m of modules) {
+      if (existsSync(join(EXPORTS, `${m}.ndjson`))) continue
+      if (brokenHere.has(m)) failed.push([m, `does not compile at the library's own commit: ${brokenHere.get(m).error}`])
+      else if (existsSync(join(EXPORTS, `${m}.names.json`))) failed.push([m, "olean-export produced no declarations"])
+      else failed.push([m, "no closure"])
+    }
+    log(`exports (per-module olean-export=on): ${modules.length - failed.length} done, ${failed.length} failed`)
+    return failed
+  }
   const todo = modules.filter((m) => !existsSync(join(EXPORTS, `${m}.ndjson`)))
   log(`exports: ${todo.length} to do, ${modules.length - todo.length} present, batches of ${EXPORT_BATCH}, concurrency ${CONCURRENCY}; limits: a batch ${EXPORT_BASE_MS / 1000} s + ${EXPORT_PER_MODULE_MS / 1000} s per module (at most 60 min), one module alone ${EXPORT_SINGLE_MS / 1000} s`)
   let done = 0
@@ -1203,6 +1312,30 @@ async function exports(modules) {
     }
   }
   await Promise.all(Array.from({ length: Math.max(1, CONCURRENCY) }, worker))
+  if (PER_MODULE_EXPORT === "fallback" && failed.length) {
+    const retryable = failed.map(([m]) => m).filter((m) => existsSync(oleanOf(m)) && !brokenHere.has(m))
+    if (retryable.length) {
+      log(`exports: trying per-module olean-export fallback on ${retryable.length} failed built module(s)`)
+      await runPerModuleExport(retryable, { outDir: EXPORTS, closureScope: "roots", required: false })
+      for (let i = failed.length - 1; i >= 0; i--) {
+        if (existsSync(join(EXPORTS, `${failed[i][0]}.ndjson`))) failed.splice(i, 1)
+      }
+    }
+  }
+  if (PER_MODULE_EXPORT === "shadow") {
+    const exportedNow = modules.filter((m) => existsSync(join(EXPORTS, `${m}.ndjson`)))
+    if (exportedNow.length) {
+      const shadowDir = join(INFRA, `olean-shadow-${process.pid}`)
+      mkdirSync(shadowDir, { recursive: true })
+      log(`exports (shadow): comparing per-module olean-export against stock exports on ${exportedNow.length} module(s)`)
+      try {
+        await runPerModuleExport(exportedNow, { outDir: shadowDir, closureScope: "target-prefix", diffAgainst: EXPORTS, required: true })
+        log(`exports (shadow): 0 semantic differences across ${exportedNow.length} module(s)`)
+      } finally {
+        rmSync(shadowDir, { recursive: true, force: true })
+      }
+    }
+  }
   return failed
 }
 

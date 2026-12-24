@@ -179,3 +179,20 @@ export function errorLineKeeper() {
 export function brokenAlone(result, path, srcdirs, own = null) {
   return result.code === 124 ? null : brokenLine(path, srcdirs, `${result.errors}\n${result.tail}`, own)
 }
+
+// Per-module olean-export mode (EMISSARY_PER_MODULE_EXPORT): off (default), fallback (rescue union-import failures),
+// on (always export one .olean at a time), or shadow (run stock + per-module and assert 0 semantic diffs).
+export const PER_MODULE_EXPORT_MODES = ["off", "fallback", "on", "shadow"]
+export function parsePerModuleExportMode(raw) {
+  if (raw == null || String(raw).trim() === "") return "off"
+  const v = String(raw).trim()
+  return PER_MODULE_EXPORT_MODES.includes(v) ? v : null
+}
+
+// Cache decision for infra/olean-export/<TC_SLUG>: separate from stock infra/lean4export/<TC_SLUG>.
+export function oleanExportAction({ binExists, gate2Batchable, recorded, current }) {
+  if (!binExists) return "build"
+  if (!gate2Batchable) return "rebuild-clean"
+  if (typeof recorded === "string" && recorded.trim() && current && recorded.trim() !== current) return "rebuild-clean"
+  return "reuse"
+}

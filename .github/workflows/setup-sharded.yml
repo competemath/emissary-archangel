@@ -106,6 +106,10 @@ on:
         description: "'true': when a module killed by the memory watchdog also exceeds retry_mb alone, try compiling that single module via the frugal rolling-parts front end (verified on Lean v4.33-v4.34)."
         required: false
         default: "false"
+      per_module_export:
+        description: "Per-module olean-export mode (off, fallback, on, shadow; default off). Exports one compiled .olean at a time with zero imports loaded instead of union-importing batches."
+        required: false
+        default: "off"
 
 permissions: {}
 
@@ -147,10 +151,11 @@ jobs:
       EMISSARY_FRUGAL_FALLBACK: ${{ inputs.frugal_fallback == 'true' && '1' || '0' }}
     steps:
       - name: The memory knobs are numbers (a malformed retry_mb would silently switch the escalation off)
-        env: { RETRY_MB: "${{ inputs.retry_mb }}", SWAP_GB: "${{ inputs.swap_gb }}", SOLO_MINUTES: "${{ inputs.solo_minutes }}", ONLY_MODULES: "${{ inputs.only_modules }}", FROM_RELEASE: "${{ inputs.from_release }}", FRUGAL_FALLBACK: "${{ inputs.frugal_fallback }}" }
+        env: { RETRY_MB: "${{ inputs.retry_mb }}", SWAP_GB: "${{ inputs.swap_gb }}", SOLO_MINUTES: "${{ inputs.solo_minutes }}", ONLY_MODULES: "${{ inputs.only_modules }}", FROM_RELEASE: "${{ inputs.from_release }}", FRUGAL_FALLBACK: "${{ inputs.frugal_fallback }}", PER_MODULE_EXPORT: "${{ inputs.per_module_export }}" }
         run: |
           [[ "$FROM_RELEASE" =~ ^(true|false)$ ]] || { echo "::error::from_release is true or false, not $FROM_RELEASE"; exit 1; }
           [[ "$FRUGAL_FALLBACK" =~ ^(true|false)$ ]] || { echo "::error::frugal_fallback is true or false, not $FRUGAL_FALLBACK"; exit 1; }
+          [[ "$PER_MODULE_EXPORT" =~ ^(off|fallback|on|shadow)$ ]] || { echo "::error::per_module_export is off, fallback, on or shadow, not $PER_MODULE_EXPORT"; exit 1; }
           bad='[[:space:];&|<>()`$"\\*]'; if [[ "$ONLY_MODULES" =~ $bad || ${#ONLY_MODULES} -gt 60000 ]]; then echo "::error::only_modules is a comma list of module names (setup-source.mjs checks each one)"; exit 1; fi
           # only_modules without from_release would build, export and PUBLISH a library that is only those modules (the release archive would be replaced by it)
           [ -z "$ONLY_MODULES" ] || [ "$FROM_RELEASE" = true ] || { echo "::error::only_modules needs from_release=true: the shards and the finish job must start from the published archive"; exit 1; }
@@ -313,6 +318,7 @@ jobs:
           FROM_RELEASE: ${{ inputs.from_release }}
           ONLY_MODULES: ${{ inputs.only_modules }}
           FRUGAL_FALLBACK: ${{ inputs.frugal_fallback }}
+          PER_MODULE_EXPORT: ${{ inputs.per_module_export }}
         run: |
           for v in "$SHARDS" "$PRIME_MINUTES" "$EXPAND_CHUNK" "$ROUND" "$MAX_ROUNDS" "$PARALLEL" "$BUILD_ROUND" "$MAX_BUILD_ROUNDS" "$RETRY_MB" "$SWAP_GB" "$SOLO_MINUTES"; do
             [[ "$v" =~ ^[0-9]+$ ]] || { echo "::error::an input is not a number: $v"; exit 1; }
@@ -328,6 +334,7 @@ jobs:
           [[ "$TENGOKU_REF" =~ ^[A-Za-z0-9._/-]*$ ]] || { echo "::error::tengoku_ref is not a branch name"; exit 1; }
           [[ "$FROM_RELEASE" =~ ^(true|false)$ ]] || { echo "::error::from_release is true or false"; exit 1; }
           [[ "$FRUGAL_FALLBACK" =~ ^(true|false)$ ]] || { echo "::error::frugal_fallback is true or false"; exit 1; }
+          [[ "$PER_MODULE_EXPORT" =~ ^(off|fallback|on|shadow)$ ]] || { echo "::error::per_module_export is off, fallback, on or shadow"; exit 1; }
           bad='[[:space:];&|<>()`$"\\*]'; if [[ "$ONLY_MODULES" =~ $bad || ${#ONLY_MODULES} -gt 60000 ]]; then echo "::error::only_modules is a comma list of module names (setup-source.mjs checks each one)"; exit 1; fi
           # only_modules without from_release would build, export and PUBLISH a library that is only those modules (the release archive would be replaced by it)
           [ -z "$ONLY_MODULES" ] || [ "$FROM_RELEASE" = true ] || { echo "::error::only_modules needs from_release=true: the shards and the finish job must start from the published archive"; exit 1; }
@@ -339,7 +346,7 @@ jobs:
             gh workflow run setup-sharded.yml -R "$GITHUB_REPOSITORY" --ref main -f key="$KEY" -f shards="$SHARDS" -f prime_minutes="$PRIME_MINUTES" \
               -f expand_chunk="$EXPAND_CHUNK" -f round="$ROUND" -f max_rounds="$MAX_ROUNDS" -f parallel="$PARALLEL" -f resume_run="$RESUME_RUN" \
               -f build_run="$GITHUB_RUN_ID" -f build_round="$((BUILD_ROUND + 1))" -f max_build_rounds="$MAX_BUILD_ROUNDS" \
-              -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f min_progress="$MIN_PROGRESS" -f prev_built="$BUILT" \
+              -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f per_module_export="$PER_MODULE_EXPORT" -f min_progress="$MIN_PROGRESS" -f prev_built="$BUILT" \
               -f retry_mb="57344" -f swap_gb="48" -f solo_minutes="300" -f from_release="$FROM_RELEASE" -f only_modules="$ONLY_MODULES"
             echo "::notice::${TOOBIG:-some} modules were killed for memory at ${RETRY_MB} MB even alone: dispatched build round $((BUILD_ROUND + 1)) with swap and a limit of 57344 MB"
             exit 0
@@ -364,7 +371,7 @@ jobs:
               if [ "$rounds_left" -ge 2 ] && [ $(( 10#$BUILD_ROUND + rounds_left )) -gt $(( 10#$MAX_BUILD_ROUNDS )) ] && [ "$biggest" -le 25 ]; then
                 gh workflow run setup-sharded.yml -R "$GITHUB_REPOSITORY" --ref main -f key="$KEY" -f shards="$slices" -f prime_minutes=0 \
                   -f expand_chunk="$EXPAND_CHUNK" -f round="$ROUND" -f max_rounds="$MAX_ROUNDS" -f parallel="$PARALLEL" \
-                  -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f retry_mb="$RETRY_MB" -f swap_gb="$SWAP_GB" -f solo_minutes="$SOLO_MINUTES" -f from_release=false
+                  -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f per_module_export="$PER_MODULE_EXPORT" -f retry_mb="$RETRY_MB" -f swap_gb="$SWAP_GB" -f solo_minutes="$SOLO_MINUTES" -f from_release=false
                 echo "::notice::$KEY: $remaining of $MODULES modules left at $pace a round is $rounds_left more rounds ($(( 10#$BUILD_ROUND + rounds_left )) in all, planned $MAX_BUILD_ROUNDS): dispatched $slices shards that build slices of about $per modules each instead of build round $((BUILD_ROUND + 1))"
                 exit 0
               fi
@@ -399,7 +406,7 @@ jobs:
           gh workflow run setup-sharded.yml -R "$GITHUB_REPOSITORY" --ref main -f key="$KEY" -f shards="$SHARDS" -f prime_minutes="$PRIME_MINUTES" \
             -f expand_chunk="$EXPAND_CHUNK" -f round="$ROUND" -f max_rounds="$MAX_ROUNDS" -f parallel="$PARALLEL" -f resume_run="$RESUME_RUN" \
             -f build_run="$GITHUB_RUN_ID" -f build_round="$((BUILD_ROUND + 1))" -f max_build_rounds="$MAX_BUILD_ROUNDS" \
-            -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f min_progress="$MIN_PROGRESS" -f prev_built="$BUILT" \
+            -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f per_module_export="$PER_MODULE_EXPORT" -f min_progress="$MIN_PROGRESS" -f prev_built="$BUILT" \
             -f retry_mb="$RETRY_MB" -f swap_gb="$SWAP_GB" -f solo_minutes="$SOLO_MINUTES" -f from_release="$FROM_RELEASE" -f only_modules="$ONLY_MODULES"
           echo "::notice::the build is not complete: dispatched build round $((BUILD_ROUND + 1)) (planned $MAX_BUILD_ROUNDS, ceiling $(( 10#$MAX_BUILD_ROUNDS * 3 )))"
 
@@ -478,6 +485,7 @@ jobs:
       I: ${{ matrix.shard }}
       EMISSARY_ONLY_MODULES: ${{ inputs.only_modules }}   # only the named modules are exported (and their closure unpacked from the prime's build)
       EMISSARY_FRUGAL_FALLBACK: ${{ inputs.frugal_fallback == 'true' && '1' || '0' }}
+      EMISSARY_PER_MODULE_EXPORT: ${{ inputs.per_module_export }}
     steps:
       - name: Free disk
         run: |
@@ -752,10 +760,11 @@ jobs:
           FROM_RELEASE: ${{ inputs.from_release }}
           ONLY_MODULES: ${{ inputs.only_modules }}
           FRUGAL_FALLBACK: ${{ inputs.frugal_fallback }}
+          PER_MODULE_EXPORT: ${{ inputs.per_module_export }}
         run: |
           gh workflow run setup-sharded.yml -R "$GITHUB_REPOSITORY" --ref main -f key="$KEY" -f shards="$SHARDS" -f prime_minutes="$PRIME_MINUTES" \
             -f expand_chunk="$EXPAND_CHUNK" -f round="$((ROUND + 1))" -f max_rounds="$MAX_ROUNDS" -f resume_run="$GITHUB_RUN_ID" -f parallel="$PARALLEL" \
-            -f build_run="$BUILD_RUN" -f max_build_rounds="$MAX_BUILD_ROUNDS" -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" \
+            -f build_run="$BUILD_RUN" -f max_build_rounds="$MAX_BUILD_ROUNDS" -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f per_module_export="$PER_MODULE_EXPORT" \
             -f retry_mb="$RETRY_MB" -f swap_gb="$SWAP_GB" -f solo_minutes="$SOLO_MINUTES" -f from_release="$FROM_RELEASE" -f only_modules="$ONLY_MODULES"
           echo "::notice::dispatched round $((ROUND + 1))"
       - name: Start the bump this setup is waiting for (GitHub's hourly schedule can be hours late; a dispatch that fails is left to the schedule, the setup is done)
