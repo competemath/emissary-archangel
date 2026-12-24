@@ -56,8 +56,12 @@ extern "C" LEAN_EXPORT lean_obj_res frugal_map_text(b_lean_obj_arg path, lean_ob
     if (fd < 0) return fail("open", errno);
     struct stat st;
     if (fstat(fd, &st) != 0) { int e = errno; close(fd); return fail("stat", e); }
+    if (st.st_size < 0) { close(fd); return fail("stat", EINVAL); }
     size_t len = (size_t)st.st_size;
-    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    errno = 0;
+    long raw_pg = sysconf(_SC_PAGESIZE);
+    if (raw_pg <= 0) { int e = errno ? errno : EINVAL; close(fd); return fail("sysconf", e); }
+    size_t pg = (size_t)raw_pg;
     // one page in front for the object's header, then the file, then at least one zero byte (the terminator):
     // past the file's end, its last page reads as zeros, and a whole extra page of zeros follows when it ends on
     // a page boundary
