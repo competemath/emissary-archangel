@@ -12,7 +12,6 @@ or any dependency module) executes the real toolchain `lean` binary directly.
 This preserves Lake's `.trace` hashes so neither dependencies nor downstream
 stock `lake build` calls rebuild already-compiled modules.
 """
-import argparse
 import glob
 import os
 import re
@@ -167,26 +166,45 @@ def make_shim(real_prefix: str, frugal_bin: str, target_norm: str) -> str:
     return shim
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("frugal_bin")
-    ap.add_argument("repo_dir")
-    ap.add_argument("module_name")
-    ap.add_argument("target_olean")
-    ap.add_argument("--src-file", default="")
-    ap.add_argument("--max-mb", default="")
-    args = ap.parse_args()
+def parse_argv(argv: list[str]) -> tuple[str, str, str, str, str, str]:
+    pos: list[str] = []
+    src_rel = ""
+    max_mb = ""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--src-file" and i + 1 < len(argv):
+            src_rel = argv[i + 1]
+            i += 2
+        elif a == "--max-mb" and i + 1 < len(argv):
+            max_mb = argv[i + 1]
+            i += 2
+        else:
+            pos.append(a)
+            i += 1
+    if len(pos) != 4:
+        raise SystemExit("usage: lake_module.py <frugal_bin> <repo_dir> <module_name> <target_olean> [--src-file <rel>] [--max-mb <mb>]")
+    return pos[0], pos[1], pos[2], pos[3], src_rel, max_mb
 
-    frugal_bin = os.path.abspath(args.frugal_bin)
+
+def main(argv: list[str]) -> int:
+    raw_bin, raw_repo, module_name, raw_olean, src_rel, max_mb = parse_argv(argv)
+
+    frugal_bin = os.path.abspath(raw_bin)
     if os.path.basename(frugal_bin) != "frugal" or not os.path.isfile(frugal_bin):
         print(f"frugal: expected executable named 'frugal', got {frugal_bin}", file=sys.stderr)
         return 2
-    if not re.fullmatch(r"[A-Za-z0-9_.'«»-]+", args.module_name):
-        print(f"frugal: invalid module name {args.module_name!r}", file=sys.stderr)
+    if not re.fullmatch(r"[A-Za-z0-9_.'«»-]+", module_name):
+        print(f"frugal: invalid module name {module_name!r}", file=sys.stderr)
         return 2
-    repo_dir = os.path.abspath(args.repo_dir)
-    target_olean = os.path.abspath(args.target_olean)
-    src_file = os.path.join(repo_dir, args.src_file) if args.src_file else ""
+    repo_dir = os.path.realpath(raw_repo)
+    target_olean = norm_nonexistent(raw_olean)
+    if not target_olean.startswith(repo_dir + os.sep):
+        print(f"frugal: target olean {target_olean} is outside {repo_dir}", file=sys.stderr)
+        return 2
+    src_file = os.path.realpath(os.path.join(repo_dir, src_rel)) if src_rel else ""
+    if src_file and not src_file.startswith(repo_dir + os.sep):
+        src_file = ""
 
     shim = None
     succeeded = False
@@ -194,10 +212,10 @@ def main() -> int:
     try:
         if os.environ.get("EMISSARY_FAKE_FRUGAL") == "1":
             fake_env = dict(os.environ)
-            if args.max_mb and args.max_mb.isdigit():
-                fake_env["FRUGAL_MAX_MB"] = args.max_mb
+            if max_mb and max_mb.isdigit():
+                fake_env["FRUGAL_MAX_MB"] = max_mb
             fake_env["PATH"] = os.path.dirname(frugal_bin) + os.pathsep + fake_env.get("PATH", "")
-            rc = subprocess.call(["frugal", args.module_name, target_olean, src_file], cwd=repo_dir, env=fake_env)
+            rc = subprocess.call(["frugal", module_name, target_olean, src_file], cwd=repo_dir, env=fake_env)
             if rc == 0 and os.path.isfile(target_olean):
                 succeeded = True
                 return 0
@@ -220,8 +238,8 @@ def main() -> int:
         base_env["PATH"] = os.path.join(real_prefix, "bin") + os.pathsep + base_env.get("PATH", "")
         base_env["LAKE_OVERRIDE_LEAN"] = "true"
         base_env["LEAN_SYSROOT"] = shim
-        if args.max_mb and args.max_mb.isdigit():
-            base_env["FRUGAL_MAX_MB"] = args.max_mb
+        if max_mb and max_mb.isdigit():
+            base_env["FRUGAL_MAX_MB"] = max_mb
         base_env.setdefault("FRUGAL_MAX_MB", "2500")
         base_env.setdefault("FRUGAL_ROLL", "1")
         base_env.setdefault("FRUGAL_PRUNE", "1")
@@ -229,7 +247,7 @@ def main() -> int:
         base_env.setdefault("FRUGAL_TERM_BYTES", "2000")
         base_env.setdefault("FRUGAL_LAZY_BYTES", "2000")
 
-        rc = subprocess.call(["lake", "build", args.module_name], cwd=repo_dir, env=base_env)
+        rc = subprocess.call(["lake", "build", module_name], cwd=repo_dir, env=base_env)
         if rc == 0 and os.path.isfile(target_olean):
             succeeded = True
             return 0
@@ -240,7 +258,7 @@ def main() -> int:
         big_cmd = largest_command_bytes(src_file)
         if big_cmd >= chain_min:
             print(
-                f"frugal: {args.module_name} has a {big_cmd}-byte command and rung 1 exited {rc}; retrying with FRUGAL_SPLIT=1",
+                f"frugal: {module_name} has a {big_cmd}-byte command and rung 1 exited {rc}; retrying with FRUGAL_SPLIT=1",
                 file=sys.stderr,
             )
             clean_partial_outputs(target_olean)
@@ -248,7 +266,7 @@ def main() -> int:
             chain_env["FRUGAL_PRUNE"] = "0"
             chain_env["FRUGAL_SPLIT"] = "1"
             chain_env.setdefault("FRUGAL_STMT_BYTES", "2000")
-            rc = subprocess.call(["lake", "build", args.module_name], cwd=repo_dir, env=chain_env)
+            rc = subprocess.call(["lake", "build", module_name], cwd=repo_dir, env=chain_env)
             if rc == 0 and os.path.isfile(target_olean):
                 succeeded = True
                 return 0
@@ -264,4 +282,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
