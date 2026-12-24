@@ -13,6 +13,7 @@ This preserves Lake's `.trace` hashes so neither dependencies nor downstream
 stock `lake build` calls rebuild already-compiled modules.
 """
 import glob
+import json
 import os
 import re
 import shutil
@@ -166,6 +167,37 @@ def make_shim(real_prefix: str, frugal_bin: str, target_norm: str) -> str:
     return shim
 
 
+def is_valid_module_name(name: str) -> bool:
+    if not name or name.startswith(".") or name.endswith("."):
+        return False
+    i, n = 0, len(name)
+    while i < n:
+        if name[i] == "«":
+            end = name.find("»", i + 1)
+            if end == -1:
+                return False
+            comp = name[i + 1 : end]
+            if not comp or comp in (".", "..") or any(c in comp for c in ("/", "\\", "\0", "\r", "\n", "«")):
+                return False
+            i = end + 1
+        else:
+            dot = name.find(".", i)
+            end = n if dot == -1 else dot
+            comp = name[i:end]
+            if not comp or not (comp[0].isalpha() or comp[0] == "_"):
+                return False
+            if not all(c.isalnum() or c in "_'!?" for c in comp[1:]):
+                return False
+            i = end
+        if i < n:
+            if name[i] != ".":
+                return False
+            i += 1
+            if i == n:
+                return False
+    return True
+
+
 def parse_argv(argv: list[str]) -> tuple[str, str, str, str, str, str]:
     pos: list[str] = []
     src_rel = ""
@@ -194,7 +226,7 @@ def main(argv: list[str]) -> int:
     if os.path.basename(frugal_bin) != "frugal" or not os.path.isfile(frugal_bin):
         print(f"frugal: expected executable named 'frugal', got {frugal_bin}", file=sys.stderr)
         return 2
-    if not re.fullmatch(r"[A-Za-z0-9_.'«»-]+", module_name):
+    if not is_valid_module_name(module_name):
         print(f"frugal: invalid module name {module_name!r}", file=sys.stderr)
         return 2
     repo_dir = os.path.realpath(raw_repo)
@@ -215,7 +247,8 @@ def main(argv: list[str]) -> int:
             if max_mb and max_mb.isdigit():
                 fake_env["FRUGAL_MAX_MB"] = max_mb
             fake_env["PATH"] = os.path.dirname(frugal_bin) + os.pathsep + fake_env.get("PATH", "")
-            rc = subprocess.call(["frugal", module_name, target_olean, src_file], cwd=repo_dir, env=fake_env)
+            fake_env["EMISSARY_FAKE_ARGS"] = json.dumps([module_name, target_olean, src_file])
+            rc = subprocess.call(["frugal"], cwd=repo_dir, env=fake_env)
             if rc == 0 and os.path.isfile(target_olean):
                 succeeded = True
                 return 0

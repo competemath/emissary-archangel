@@ -58,7 +58,7 @@ cat > "$DEST/.lake/build/bin/frugal" <<'EOF'
 const fs = require("node:fs")
 const path = require("node:path")
 const { spawnSync } = require("node:child_process")
-const [mod, olean, srcFile] = process.argv.slice(2)
+const [mod, olean, srcFile] = process.argv.length > 2 ? process.argv.slice(2) : JSON.parse(process.env.EMISSARY_FAKE_ARGS || "[]")
 fs.appendFileSync(${JSON.stringify(join(tmp, "frugal-calls"))}, mod + " " + (process.env.FRUGAL_MAX_MB || "") + String.fromCharCode(10))
 const hungry = JSON.parse(process.env.FAKE_FRUGAL_HUNGRY || "{}")
 if (hungry[mod]) {

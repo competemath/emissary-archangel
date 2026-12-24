@@ -287,10 +287,11 @@ def settle(db, state, rc, out, project=None):
     if not (staged or final):
         return rc, None
     taken = read_nums(new_f)
-    clash = set()
-    for i in range(0, len(taken), 500):
-        chunk = taken[i : i + 500]
-        clash.update(r[0] for r in db.execute("select n from quot where n in (%s)" % ",".join("?" * len(chunk)), chunk))
+    clash = (
+        {r[0] for r in db.execute("select n from quot where n in (select value from json_each(?))", (json.dumps(taken),))}
+        if taken
+        else set()
+    )
     if clash:
         for f in (glob.glob(glob.escape(state) + ".next.*") + glob.glob(glob.escape(state) + ".keys.*") +
                   glob.glob(glob.escape(state) + ".consts.*") + glob.glob(glob.escape(state) + ".final.*") +
@@ -641,10 +642,7 @@ class Project:
     def start(self):
         """A fresh compile of this file: whatever the index held of it goes."""
         with self.pdb:
-            names = [r[0] for r in self.pdb.execute("select name from consts where module = ?", (self.self_mod,))]
-            for i in range(0, len(names), 500):
-                chunk = names[i : i + 500]
-                self.pdb.execute("delete from crefs where name in (%s)" % ",".join("?" * len(chunk)), chunk)
+            self.pdb.execute("delete from crefs where name in (select name from consts where module = ?)", (self.self_mod,))
             self.pdb.execute("delete from consts where module = ?", (self.self_mod,))
             self.pdb.execute("delete from modules where name = ?", (self.self_mod,))
             self.pdb.execute("delete from mimports where mod = ?", (self.self_mod,))
@@ -700,10 +698,11 @@ class Project:
         """The project constants a window naming `words` needs copied, and the earlier parts of this file their
         statements mention. None: could not be decided (have everything loaded)."""
         q = self.pdb
-        found = []
-        for i in range(0, len(words), 500):
-            chunk = words[i : i + 500]
-            found.extend(q.execute("select name, module, part from consts where word in (%s)" % ",".join("?" * len(chunk)), chunk))
+        found = (
+            list(q.execute("select name, module, part from consts where word in (select value from json_each(?))", (json.dumps(words),)))
+            if words
+            else []
+        )
         spec, parts, todo, seen = {}, set(), [], set()
         closure = self.base_closure()
         loaded_mods, loaded_parts = closure if closure else (self.base_mods, set())
@@ -811,11 +810,11 @@ def answer(db, state, load_mb, project=None):
         with open(state + ".load", "w") as h:
             h.write("all")
         return {"load": "all"}
-    parts = set()
-    for i in range(0, len(words), 500):
-        chunk = words[i : i + 500]
-        q = "select distinct part from names where word in (%s)" % ",".join("?" * len(chunk))
-        parts.update(r[0] for r in db.execute(q, chunk))
+    parts = (
+        {r[0] for r in db.execute("select distinct part from names where word in (select value from json_each(?))", (json.dumps(words),))}
+        if words
+        else set()
+    )
     sl = None
     if project is not None and not project.module_system:
         sl = project.slice_for(words)
@@ -838,11 +837,16 @@ def answer(db, state, load_mb, project=None):
         with open(state + ".slice", "w", encoding="utf-8") as h:
             h.write(("#exact\n" if sl.get("exact") else "") + "".join(f"{m}\t{n}\n" for n, m in sl["spec"].items()) +
                     "".join(f"#ns\t{m}\n" for m in sl.get("ns", [])))
-    mb = 0.0
-    for i in range(0, len(parts), 500):
-        chunk = sorted(parts)[i : i + 500]
-        q = "select coalesce(sum(mb), 0) from parts where part in (%s) and global = 0" % ",".join("?" * len(chunk))
-        mb += db.execute(q, chunk).fetchone()[0]
+    mb = (
+        float(
+            db.execute(
+                "select coalesce(sum(mb), 0) from parts where part in (select value from json_each(?)) and global = 0",
+                (json.dumps(sorted(parts)),),
+            ).fetchone()[0]
+        )
+        if parts
+        else 0.0
+    )
     with open(state + ".window") as h:
         window = int(h.read().split()[1])
     if mb > load_mb and window > 1:
@@ -872,6 +876,7 @@ def main(argv):
     src_file = next((a for a in args if a.endswith(".lean")), None)
     env = dict(os.environ)
     env["PATH"] = os.path.dirname(frugal_path) + os.pathsep + env.get("PATH", "")
+    env["FRUGAL_ARGS_JSON"] = json.dumps(args)
     plan_bytes = int(os.environ.get("FRUGAL_PLAN_BYTES", str(8 << 20)))
     windows = prune and src_file is not None and os.environ.get("FRUGAL_WINDOWED", "1") == "1"
     if windows:
@@ -921,7 +926,7 @@ def main(argv):
             prior = {r[0] for r in db.execute("select n from quot")} | set(read_nums(state + ".quot"))
             write_nums(state + ".quot", sorted(prior))
         t = time.time()
-        p = subprocess.Popen(["frugal", *args], env=env)
+        p = subprocess.Popen(["frugal"], env=env)
         _, status, ru = os.wait4(p.pid, 0)
         rc = os.waitstatus_to_exitcode(status)
         procs += 1

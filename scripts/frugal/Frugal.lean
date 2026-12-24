@@ -1995,6 +1995,13 @@ def envNat (name : String) (dflt : Nat) : IO Nat := do
   | none => return dflt
 
 unsafe def main (argv : List String) : IO UInt32 := do
+  let argv ← if argv.isEmpty then
+      match ← IO.getEnv "FRUGAL_ARGS_JSON" with
+      | some j => match Lean.Json.parse j >>= Lean.fromJson? (α := List String) with
+        | .ok xs => pure xs
+        | .error e => throw <| IO.userError s!"frugal: bad FRUGAL_ARGS_JSON: {e}"
+      | none => pure []
+    else pure argv
   let args := parseArgs argv {}
   let some file := args.file | do IO.eprintln "frugal: no source file"; return 2
   let setup? ← args.setup.mapM ModuleSetup.load

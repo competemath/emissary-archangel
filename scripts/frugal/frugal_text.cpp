@@ -109,7 +109,7 @@ extern "C" LEAN_EXPORT lean_obj_res frugal_patch_file(b_lean_obj_arg path, size_
     struct stat st;
     size_t n = lean_string_size(s) - 1;
     if (fstat(fd, &st) != 0) { int e = errno; close(fd); return patch_fail("stat", e); }
-    if (off + n > (size_t)st.st_size) { close(fd); return patch_fail("the bytes would pass the end of the file", 0); }
+    if (st.st_size < 0 || off > (size_t)st.st_size || n > (size_t)st.st_size - off) { close(fd); return patch_fail("the bytes would pass the end of the file", 0); }
     const char * p = lean_string_cstr(s);
     size_t done = 0;
     while (done < n) {
