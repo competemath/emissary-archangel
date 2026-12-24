@@ -119,9 +119,15 @@ for f in "$TESTS"/cases/*.lean; do
     fi
     dump_axioms "$d/ref.olean" Case "$d/ref.ax"
     dump_axioms "$d/cut.olean" Case "$d/cut.ax"
-    sed 's/: \[.*//; s/$/: [/' "$d/ref.ax" > "$d/ref.prefixes"
-    if ! diff -u "$d/ref.ax" <(grep -F -f "$d/ref.prefixes" "$d/cut.ax") > /dev/null; then
+    if [[ " $extra " == *" FRUGAL_CUT_DEFS=1 "* ]]; then
+      grep -v '\._proof_' "$d/ref.ax" > "$d/ref.check.ax"
+    else
+      cp "$d/ref.ax" "$d/ref.check.ax"
+    fi
+    sed 's/: \[.*//; s/$/: [/' "$d/ref.check.ax" > "$d/ref.prefixes"
+    if ! diff -u "$d/ref.check.ax" <(grep -F -f "$d/ref.prefixes" "$d/cut.ax") > /dev/null; then
       echo "FAIL [cases/$c]: axioms differ"
+      diff -u "$d/ref.check.ax" <(grep -F -f "$d/ref.prefixes" "$d/cut.ax") || true
       bad=$((bad + 1))
       continue
     fi
