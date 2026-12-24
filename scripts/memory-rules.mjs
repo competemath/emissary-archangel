@@ -102,3 +102,11 @@ export function membersOf(listing, keep) {
   }
   return out
 }
+
+// A process's own memory in KB from /proc/<pid>/status: RssAnon (fallback VmRSS
+// when RssAnon is absent) plus VmSwap. RssFile (shared mmapped .olean pages)
+// belongs to no single worker and is excluded.
+export function ownKB(status) {
+  const kb = (k) => Number((status.match(new RegExp(`^${k}:\\s+(\\d+)`, "m")) || [0, 0])[1])
+  return (/^RssAnon:/m.test(status) ? kb("RssAnon") : kb("VmRSS")) + kb("VmSwap")
+}

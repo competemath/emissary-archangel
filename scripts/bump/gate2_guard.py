@@ -57,30 +57,33 @@ def mem_limit_kb(share: float = RUNNER_SHARE, count_swap: bool = False) -> int:
     return DEFAULT_LIMIT_KB
 
 
-def footprint_from_status(status: str) -> int:
-    """VmRSS + VmSwap, in KB, from the text of /proc/<pid>/status: what the process holds in RAM and what it has pushed out to swap."""
-    kb = 0
+def footprint_from_status(status: str, count_swap: bool = True) -> int:
+    """A process's own memory in KB from /proc/<pid>/status: RssAnon (fallback VmRSS if missing), plus VmSwap when `count_swap` is true.
+
+    Shared clean file pages (RssFile, such as mmapped Mathlib .olean files) are shared across workers and stay cached by the kernel rather than belonging to any one worker's footprint.
+    """
+    fields: dict[str, int] = {}
     for ln in status.splitlines():
         name, _, rest = ln.partition(":")
-        if name in ("VmRSS", "VmSwap") and rest.split():
-            kb += int(rest.split()[0])
-    return kb
+        if name in ("VmRSS", "RssAnon", "VmSwap") and rest.split():
+            fields[name] = int(rest.split()[0])
+    own = fields["RssAnon"] if "RssAnon" in fields else fields.get("VmRSS", 0)
+    return own + (fields.get("VmSwap", 0) if count_swap else 0)
 
 
 def rss_kb(group_leader: int, count_swap: bool = False) -> int:
-    """Resident memory of the process group the command leads (the command and what it started), in KB; with `count_swap` what it has in swap too."""
+    """Own memory of the process group the command leads (the command and what it started), in KB; with `count_swap` what it has in swap too."""
     out = subprocess.run(["ps", "-o", "pid=,rss=", "-g", str(group_leader)], capture_output=True, text=True).stdout
     total = 0
     for ln in out.splitlines():
         parts = ln.split()
         if len(parts) != 2 or not all(x.isdigit() for x in parts):
             continue
-        if count_swap:
-            try:
-                total += footprint_from_status(Path(f"/proc/{parts[0]}/status").read_text())
-                continue
-            except OSError:
-                pass  # it ended between the two reads, or this is not Linux: the resident size ps gave is what there is
+        try:
+            total += footprint_from_status(Path(f"/proc/{parts[0]}/status").read_text(), count_swap)
+            continue
+        except OSError:
+            pass  # it ended between the two reads, or this is not Linux: the resident size ps gave is what there is
         total += int(parts[1])
     return total
 

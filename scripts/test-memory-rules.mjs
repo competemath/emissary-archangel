@@ -13,7 +13,7 @@
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, CLOSURE_BIG_MODULES_DEFAULT, closureBudgetMs, closureRetryMs, CLOSURE_RETRY_FACTOR, CLOSURE_RETRY_MAX_MS, CLOSURE_BUDGET_DEFAULT_MS, BUILD_ATTEMPTS_DEFAULT, BUILD_ATTEMPTS_ESCALATED, ESCALATED_RETRY_MB, membersOf, soloBuildMs, SOLO_BUILD_DEFAULT_MS, soloMax, SOLO_MAX_DEFAULT, SOLO_MAX_ESCALATED } from "./memory-rules.mjs"
+import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, CLOSURE_BIG_MODULES_DEFAULT, closureBudgetMs, closureRetryMs, CLOSURE_RETRY_FACTOR, CLOSURE_RETRY_MAX_MS, CLOSURE_BUDGET_DEFAULT_MS, BUILD_ATTEMPTS_DEFAULT, BUILD_ATTEMPTS_ESCALATED, ESCALATED_RETRY_MB, membersOf, ownKB, soloBuildMs, SOLO_BUILD_DEFAULT_MS, soloMax, SOLO_MAX_DEFAULT, SOLO_MAX_ESCALATED } from "./memory-rules.mjs"
 import { escalation, ESCALATE_RETRY_MB, ESCALATE_SWAP_GB, ESCALATE_SOLO_MINUTES } from "./setup-plan.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -188,6 +188,7 @@ check("the escalation settings are inside what a hosted runner and a job can do"
   check("buildAlone's timeout is the rule's, not a fixed 90 minutes", /const SOLO_BUILD_MS = soloBuildMs\(\)/.test(src) && /run\("lake", \["build", m\], \{ cwd: REPO, timeoutMs: SOLO_BUILD_MS \}\)/.test(src), "")
   check("a chunk is tried BUILD_ATTEMPTS times (the rule's number), not a fixed 4, and the solo cap is the rule's", /const BUILD_ATTEMPTS = buildAttempts\(\)/.test(src) && /attempt < BUILD_ATTEMPTS; attempt\+\+/.test(src) && /const SOLO_MAX = soloMax\(\)/.test(src) && !/attempt < 4/.test(src), "")
   check("the available-memory guard reads /proc/meminfo through availableFrom, counting swap only when the job said so (EMISSARY_COUNT_SWAP=1)", /availableFrom\(readFileSync\("\/proc\/meminfo", "utf8"\), COUNT_SWAP\)/.test(src) && /const COUNT_SWAP = process\.env\.EMISSARY_COUNT_SWAP === "1"/.test(src), "")
+  check("the process footprint watchdog reads /proc/<pid>/status through ownKB, not raw VmRSS", /ownKB\(st\)/.test(src) && !/kb\("VmRSS"\)/.test(src), "")
 }
 
 // ---- closureRetryMs / closureBudgetMs: a closure that ran out of time alone gets one longer try while the job's budget holds it (flt-anthropic, 6 Nov 2026: 86 top-of-proof modules "failed") ----
@@ -274,4 +275,31 @@ for (const [name, rules] of Object.entries(mutants)) {
   check(`the broken version "${name}" is caught (${r.violations} violations in ${r.cases} cases)`, r.violations > 0, "")
 }
 check("every broken version was caught", caught === Object.keys(mutants).length, `${caught}/${Object.keys(mutants).length}`)
+// ---- ownKB: process watchdog counts RssAnon (fallback VmRSS) + VmSwap, not mmapped Mathlib .olean files (RssFile) ----
+{
+  const cases = [
+    ["counts RssAnon + VmSwap, ignoring RssFile", "Name:\tlean\nVmRSS:\t8000000 kB\nRssAnon:\t1000000 kB\nRssFile:\t7000000 kB\nVmSwap:\t250000 kB\n", 1250000],
+    ["heavy worker: 9.8 GB VmRSS from mmapped .oleans with 2.75 GB RssAnon", "Name:\tlean\nVmRSS:\t9800000 kB\nRssAnon:\t2750000 kB\nRssFile:\t7050000 kB\nVmSwap:\t0 kB\n", 2750000],
+    ["RssAnon: 0 kB does not fall back to VmRSS", "Name:\tlean\nVmRSS:\t7000000 kB\nRssAnon:\t0 kB\nRssFile:\t7000000 kB\nVmSwap:\t500 kB\n", 500],
+    ["falls back to VmRSS + VmSwap when RssAnon is absent", "VmRSS:\t100 kB\nVmSwap:\t900 kB\n", 1000],
+    ["empty /proc/pid/status is 0", "", 0],
+    ["missing memory lines is 0", "Name:\tx\nThreads:\t1\n", 0],
+  ]
+  for (const [name, status, want] of cases) {
+    const got = ownKB(status)
+    check(`ownKB: ${name}`, got === want, `got ${got}, want ${want}`)
+  }
+
+  const kbFrom = (status, key) => Number((status.match(new RegExp(`^${key}:\\s+(\\d+)`, "m")) || [0, 0])[1])
+  const broken = {
+    "VmRSS + VmSwap (old watchdog)": (s) => kbFrom(s, "VmRSS") + kbFrom(s, "VmSwap"),
+    "RssAnon without VmSwap": (s) => (/^RssAnon:/m.test(s) ? kbFrom(s, "RssAnon") : kbFrom(s, "VmRSS")),
+    "falsy-zero fallback (RssAnon || VmRSS)": (s) => (kbFrom(s, "RssAnon") || kbFrom(s, "VmRSS")) + kbFrom(s, "VmSwap"),
+  }
+  for (const [name, fn] of Object.entries(broken)) {
+    const caught = cases.some(([, status, want]) => fn(status) !== want)
+    check(`ownKB: broken version "${name}" is caught`, caught, "")
+  }
+}
+
 process.exit(bad ? 1 : 0)

@@ -39,7 +39,7 @@ import { promisify } from "node:util"
 import { collectTools, exporterAction, mergeTools, patchFingerprint, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
 import { bisectItems } from "./bisect.mjs"
 import { repairPins } from "./pinned-deps.mjs"
-import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, closureBudgetMs, closureRetryMs, membersOf, soloBuildMs, soloMax, stormKills, stormTripped } from "./memory-rules.mjs"
+import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, closureBudgetMs, closureRetryMs, membersOf, ownKB, soloBuildMs, soloMax, stormKills, stormTripped } from "./memory-rules.mjs"
 
 const x = promisify(execFile)
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -1548,7 +1548,7 @@ function finish(entries, modules, stats, t0) {
 // `lean -M` counts resident memory, and macOS compresses a runaway's pages instead of keeping them
 // resident: a notation expansion reached 33 GB (30 GB compressed, 3 GB resident) far past an 11 GB cap.
 // Every 10 s this reads the real footprint of every process under this one (macOS: top's MEM, which
-// counts compressed pages; Linux: VmRSS + VmSwap) and kills any process over EMISSARY_FOOTPRINT_MB
+// counts compressed pages; Linux: RssAnon + VmSwap, falling back to VmRSS) and kills any process over EMISSARY_FOOTPRINT_MB
 // (default 10240). The killed command fails like any other and its module is recorded as failed.
 const FOOTPRINT_MB = Number(process.env.EMISSARY_FOOTPRINT_MB || 10240)
 let footprintLimit = FOOTPRINT_MB // raised while a module killed for its memory is built alone (buildAlone)
@@ -1607,8 +1607,7 @@ function footprintsMB(pids) {
     for (const pid of want) {
       try {
         const st = readFileSync(`/proc/${pid}/status`, "utf8")
-        const kb = (k) => Number((st.match(new RegExp(`^${k}:\\s+(\\d+)`, "m")) || [0, 0])[1])
-        out.set(pid, (kb("VmRSS") + kb("VmSwap")) / 1024)
+        out.set(pid, ownKB(st) / 1024)
       } catch {
         /* exited */
       }
