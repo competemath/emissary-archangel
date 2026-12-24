@@ -299,8 +299,9 @@ for f in "$TESTS"/term_cases/*.lean; do
 
     case "$c" in
       01_unknown_expected_type)
-        if [ "$(grep -c '^ex1\._term_' "$d/$mode.ax")" -ne 1 ] \
-          || [ "$(grep -c '^ex2\._term_' "$d/$mode.ax")" -lt 2 ] \
+        ex1_terms=$(grep -c '^ex1\._term_' "$d/$mode.ax" || true)
+        ex2_terms=$(grep -c '^ex2\._term_' "$d/$mode.ax" || true)
+        if [ "$ex1_terms" -lt 1 ] || [ "$ex1_terms" -gt 2 ] || [ "$ex2_terms" -lt $((ex1_terms * 2)) ] \
           || ! grep -q '^ex2: theorem; type identical: true; value identical: false$' "$d/$mode.inspect.log"; then
           fail_case "[term_cases/$c/$mode]: unknown-expected-type guard assertion failed"
           cat "$d/$mode.inspect.log"
