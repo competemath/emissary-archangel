@@ -85,7 +85,8 @@ class GuardCountsSwap(unittest.TestCase):
         swap = re.search(r"^VmSwap:\s+(\d+) kB", real, re.M)
         want_rss = int(anon.group(1)) if anon else (int(rss.group(1)) if rss else 0)
         want_swap = int(swap.group(1)) if swap else 0
-        self.assertEqual(gg.footprint_from_status(real), want_rss + want_swap)
+        want = want_rss + want_swap
+        self.assertEqual(gg.footprint_from_status(real), want)
         self.assertEqual(gg.footprint_from_status(real, count_swap=False), want_rss)
         self.assertGreater(want, 0)
         info = Path("/proc/meminfo").read_text()
