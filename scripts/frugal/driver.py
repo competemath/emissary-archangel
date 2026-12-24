@@ -643,10 +643,7 @@ class Project:
     def start(self):
         """A fresh compile of this file: whatever the index held of it goes."""
         with self.pdb:
-            names = [r[0] for r in self.pdb.execute("select name from consts where module = ?", (self.self_mod,))]
-            for i in range(0, len(names), 500):
-                chunk = names[i : i + 500]
-                self.pdb.execute("delete from crefs where name in (%s)" % ",".join("?" * len(chunk)), chunk)
+            self.pdb.execute("delete from crefs where name in (select name from consts where module = ?)", (self.self_mod,))
             self.pdb.execute("delete from consts where module = ?", (self.self_mod,))
             self.pdb.execute("delete from modules where name = ?", (self.self_mod,))
             self.pdb.execute("delete from mimports where mod = ?", (self.self_mod,))
@@ -841,8 +838,9 @@ def answer(db, state, load_mb, project=None):
             h.write(("#exact\n" if sl.get("exact") else "") + "".join(f"{m}\t{n}\n" for n, m in sl["spec"].items()) +
                     "".join(f"#ns\t{m}\n" for m in sl.get("ns", [])))
     mb = 0.0
-    for i in range(0, len(parts), 500):
-        chunk = sorted(parts)[i : i + 500]
+    ordered_parts = sorted(parts)
+    for i in range(0, len(ordered_parts), 500):
+        chunk = ordered_parts[i : i + 500]
         q = "select coalesce(sum(mb), 0) from parts where part in (%s) and global = 0" % ",".join("?" * len(chunk))
         mb += db.execute(q, chunk).fetchone()[0]
     with open(state + ".window") as h:
@@ -851,9 +849,9 @@ def answer(db, state, load_mb, project=None):
         with open(state + ".wsize", "w") as h:
             h.write(str(window // 2))
         os.remove(state + ".window")
-        return {"words": len(words), "parts": len(parts), "parts_mb": round(mb, 1), "window": window, "halved": True}
+        return {"words": len(words), "parts": len(ordered_parts), "parts_mb": round(mb, 1), "window": window, "halved": True}
     with open(state + ".load", "w") as h:
-        h.write(" ".join(str(p) for p in sorted(parts)))
+        h.write(" ".join(str(p) for p in ordered_parts))
     note = {"words": len(words), "parts": len(parts), "parts_mb": round(mb, 1), "window": window}
     if sl is not None:
         note["slice"] = len(sl["spec"])
