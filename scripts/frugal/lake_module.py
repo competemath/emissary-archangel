@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""UNTRUSTED fallback helper: compile a single Lake module via frugal + driver.py.
+
+Usage:
+    lake_module.py <frugal_bin> <repo_dir> <module_name> <target_olean_path> [--src-file <rel_lean_path>]
+
+Runs `<real>/bin/lake build <module_name>` inside `<repo_dir>` with a temporary
+LEAN_SYSROOT shim (`LAKE_OVERRIDE_LEAN=true`). The shim intercepts ONLY the
+`-o <target_olean_path>` invocation for `<module_name>` and delegates it to
+`driver.py <frugal_bin> ...`; every other invocation (`--githash`, `--version`,
+or any dependency module) executes the real toolchain `lean` binary directly.
+This preserves Lake's `.trace` hashes so neither dependencies nor downstream
+stock `lake build` calls rebuild already-compiled modules.
+"""
+import argparse
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DRIVER = os.path.join(HERE, "driver.py")
+
+DECL_START = re.compile(
+    rb"^(?:@\[|private |protected |noncomputable |theorem |lemma |def |abbrev |example |instance |structure |class |inductive |opaque |axiom |namespace |section |end |open |variable |set_option |#)"
+)
+
+SHIM_TEMPLATE = """#!/usr/bin/env python3
+import os, sys
+
+REAL = %(real_lean)r
+DRIVER = %(driver)r
+FRUGAL = %(frugal_bin)r
+TARGET = %(target_norm)r
+
+
+def norm_nonexistent(p):
+    ap = os.path.abspath(p)
+    tail = []
+    cur = ap
+    while not os.path.exists(cur):
+        parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        tail.append(base)
+        cur = parent
+    return os.path.join(os.path.realpath(cur), *reversed(tail))
+
+
+args = sys.argv[1:]
+if "-o" in args and any(a.endswith(".lean") for a in args):
+    idx = args.index("-o")
+    if idx + 1 < len(args) and norm_nonexistent(args[idx + 1]) == TARGET:
+        os.execv(sys.executable, [sys.executable, DRIVER, FRUGAL] + args)
+os.execv(REAL, [REAL] + args)
+"""
+
+
+def norm_nonexistent(p: str) -> str:
+    ap = os.path.abspath(p)
+    tail = []
+    cur = ap
+    while not os.path.exists(cur):
+        parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        tail.append(base)
+        cur = parent
+    return os.path.join(os.path.realpath(cur), *reversed(tail))
+
+
+def largest_command_bytes(lean_file: str) -> int:
+    if not lean_file or not os.path.isfile(lean_file):
+        return 0
+    best, last, pos, tail = 0, 0, 0, b""
+    with open(lean_file, "rb") as h:
+        while True:
+            block = h.read(8 << 20)
+            if not block:
+                break
+            text = tail + block
+            lines = text.split(b"\n")
+            tail = lines.pop()
+            for line in lines:
+                if DECL_START.match(line):
+                    best = max(best, pos - last)
+                    last = pos
+                pos += len(line) + 1
+    return max(best, pos + len(tail) - last)
+
+
+def clean_state(target_olean: str) -> None:
+    state = os.environ.get("FRUGAL_STATE") or (target_olean + ".state")
+    for p in [state] + glob.glob(glob.escape(state) + ".*"):
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            elif os.path.lexists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def parts_dir_of(target_olean: str) -> str:
+    stem = os.path.splitext(os.path.basename(target_olean))[0]
+    return os.path.join(os.path.dirname(target_olean), stem, "_frugal")
+
+
+def clean_partial_outputs(target_olean: str) -> None:
+    clean_state(target_olean)
+    shutil.rmtree(parts_dir_of(target_olean), ignore_errors=True)
+    base = os.path.splitext(target_olean)[0]
+    for ext in (".olean", ".olean.server", ".olean.private", ".olean.hash", ".ilean", ".ilean.hash", ".trace"):
+        p = base + ext
+        if os.path.lexists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def make_shim(real_prefix: str, frugal_bin: str, target_norm: str) -> str:
+    shim = tempfile.mkdtemp(prefix="emissary-frugal-shim-")
+    os.makedirs(os.path.join(shim, "bin"), exist_ok=True)
+    for entry in os.listdir(real_prefix):
+        if entry != "bin":
+            os.symlink(os.path.join(real_prefix, entry), os.path.join(shim, entry))
+    real_bin = os.path.join(real_prefix, "bin")
+    for b in os.listdir(real_bin):
+        if b != "lean":
+            os.symlink(os.path.join(real_bin, b), os.path.join(shim, "bin", b))
+    lean_wrapper = os.path.join(shim, "bin", "lean")
+    with open(lean_wrapper, "w", encoding="utf-8") as f:
+        f.write(
+            SHIM_TEMPLATE
+            % {
+                "real_lean": os.path.join(real_bin, "lean"),
+                "driver": DRIVER,
+                "frugal_bin": frugal_bin,
+                "target_norm": target_norm,
+            }
+        )
+    os.chmod(lean_wrapper, 0o755)
+    return shim
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("frugal_bin")
+    ap.add_argument("repo_dir")
+    ap.add_argument("module_name")
+    ap.add_argument("target_olean")
+    ap.add_argument("--src-file", default="")
+    args = ap.parse_args(argv)
+
+    frugal_bin = os.path.abspath(args.frugal_bin)
+    repo_dir = os.path.abspath(args.repo_dir)
+    target_olean = os.path.abspath(args.target_olean)
+    src_file = os.path.join(repo_dir, args.src_file) if args.src_file else ""
+
+    shim = None
+    clean_partial_outputs(target_olean)
+    try:
+        if os.environ.get("EMISSARY_FAKE_FRUGAL") == "1":
+            return subprocess.call([frugal_bin, args.module_name, target_olean, src_file], cwd=repo_dir)
+
+        pr = subprocess.run(["lean", "--print-prefix"], cwd=repo_dir, capture_output=True, text=True)
+        if pr.returncode != 0 or not pr.stdout.strip():
+            print(f"frugal: lean --print-prefix failed ({pr.returncode}): {pr.stderr.strip()}", file=sys.stderr)
+            return 1
+        real_prefix = pr.stdout.strip().splitlines()[-1].strip()
+        real_lake = os.path.join(real_prefix, "bin", "lake")
+        if not os.path.isfile(real_lake):
+            print(f"frugal: lake not found under {real_prefix}", file=sys.stderr)
+            return 1
+
+        target_norm = norm_nonexistent(target_olean)
+        shim = make_shim(real_prefix, frugal_bin, target_norm)
+
+        base_env = dict(os.environ)
+        base_env["LAKE_OVERRIDE_LEAN"] = "true"
+        base_env["LEAN_SYSROOT"] = shim
+        base_env.setdefault("FRUGAL_MAX_MB", "2500")
+        base_env.setdefault("FRUGAL_ROLL", "1")
+        base_env.setdefault("FRUGAL_PRUNE", "1")
+        base_env.setdefault("FRUGAL_WINDOW", "20000")
+        base_env.setdefault("FRUGAL_TERM_BYTES", "2000")
+        base_env.setdefault("FRUGAL_LAZY_BYTES", "2000")
+
+        rc = subprocess.call([real_lake, "build", args.module_name], cwd=repo_dir, env=base_env)
+        if rc == 0 and os.path.isfile(target_olean):
+            return 0
+
+        # Chain rung for a single command >= 1 MB (e.g. giant auto-generated proof terms):
+        # split finished sub-terms across processes without windowed pruning.
+        chain_min = int(os.environ.get("FRUGAL_CHAIN_MIN_BYTES", str(1 << 20)))
+        big_cmd = largest_command_bytes(src_file)
+        if big_cmd >= chain_min:
+            print(
+                f"frugal: {args.module_name} has a {big_cmd}-byte command and rung 1 exited {rc}; retrying with FRUGAL_SPLIT=1",
+                file=sys.stderr,
+            )
+            clean_partial_outputs(target_olean)
+            chain_env = dict(base_env)
+            chain_env["FRUGAL_PRUNE"] = "0"
+            chain_env["FRUGAL_SPLIT"] = "1"
+            chain_env.setdefault("FRUGAL_STMT_BYTES", "2000")
+            rc = subprocess.call([real_lake, "build", args.module_name], cwd=repo_dir, env=chain_env)
+            if rc == 0 and os.path.isfile(target_olean):
+                return 0
+
+        return rc if rc != 0 else 1
+    finally:
+        clean_state(target_olean)
+        if not os.path.isfile(target_olean):
+            shutil.rmtree(parts_dir_of(target_olean), ignore_errors=True)
+        if shim and os.path.isdir(shim):
+            shutil.rmtree(shim, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

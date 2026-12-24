@@ -10,13 +10,18 @@
 import Lean
 open Lean
 
+/-- Rolling-part modules `<M>._frugal.p000001` belong to their logical source module `<M>`. -/
+def logicalModule : Name → Name
+  | .str (.str parent "_frugal") s => if s.startsWith "p" then parent else .str (.str parent "_frugal") s
+  | m => m
+
 def main (args : List String) : IO Unit := do
   let pfx :: mods := args | throw (IO.userError "usage: corpus-closure-batch <corpus-module-prefix> <module>...")
   initSearchPath (← findSysroot)
   let modNames := mods.map String.toName
   let env ← importModules (modNames.map fun m => { module := m }).toArray {}
   let moduleOf (n : Name) : Option Name :=
-    (env.getModuleIdxFor? n).bind fun idx => env.header.moduleNames[idx]?
+    (env.getModuleIdxFor? n).bind fun idx => env.header.moduleNames[idx]?.map logicalModule
   let isCorpus (n : Name) : Bool :=
     match moduleOf n with
     | some m => m.toString.startsWith pfx
