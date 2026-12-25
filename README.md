@@ -19,6 +19,11 @@ Accepted translations are banked as **staging** records in the tree's
 repository; a record becomes **trusted** only when its module builds in the
 tree (`scripts/promote.py` there).
 
+## Two ingestion lanes today (which to use)
+
+1. **Whole-library factory & Intake Cannon (`scripts/bump/`, `.github/workflows/bump-*.yml`, `cannon-poll.yml` — primary production path):** Ports and verifies an entire registered repository on GitHub runners without Claude or Leak (`TolerantBuild` → compiler-guided `repair` → `portfolio` → batched `Gate 2` with kernel `Eq.refl` definitional checks → `TengokuLeak` scoping + `roots_tree` qualification → SLSA-attested `intake` and `extend` bundle PRs to Tengoku). For heavy repositories (60k+ files or tight 16 GB runner limits), it integrates own-memory (`RssAnon + VmSwap`) watchdogs, `frugal` OOM-only rolling compile fallback (`scripts/frugal/`), flat-RAM per-module `olean-export` (`scripts/olean-export/`), and the `competemath/dead-drop` 5-channel anti-refire poller (`scripts/bump/cannon_poll.py`). See [`scripts/bump/README.md`](scripts/bump/README.md).
+2. **Per-theorem agentic translation (`translate*.yml`, Next.js console + Claude bridge + Leak IV — documented below):** Used when individual theorem proofs require interactive agent tactic search rather than whole-library compiler porting.
+
 ## Names
 
 | Name | Meaning |
@@ -178,8 +183,7 @@ there, and commits.
 
 ## PR mode for the Tengoku tree
 
-By default the banking hook appends to `data/staging/<library>.jsonl` and pushes
-`main`, and the promote loop does the same. Set **Via pull requests** to `1` in
+Tengoku's `main` branch ruleset blocks all direct pushes; in production, content lands strictly via pull requests (`intake`/`extend` bundle PRs from the bump factory, or `bank-flush.mjs` staging PRs on runners). Locally, without PR mode the legacy banking hook wrote to a local `data/staging/<library>.jsonl` checkout; set **Via pull requests** to `1` in
 the Pipeline panel (or `TENGOKU_VIA_PRS=1`) and nothing touches `main` any more:
 records collect in an ignored `<tree>/.bank/<library>/` batch file and every
 batch (200 records or 10 minutes, whichever first) becomes one content PR with a
