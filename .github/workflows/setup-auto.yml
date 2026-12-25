@@ -45,6 +45,12 @@ on:
         default: "false"
         type: choice
         options: ["false", "true"]
+      per_module_export:
+        description: "Per-module olean-export mode (off, fallback, on, shadow)."
+        required: false
+        default: "off"
+        type: choice
+        options: ["off", "fallback", "on", "shadow"]
 
 permissions: {}
 
@@ -69,6 +75,7 @@ jobs:
       TENGOKU_REF: ${{ inputs.tengoku_ref }}
       DRY: ${{ inputs.dry_run }}
       FRUGAL_FALLBACK: ${{ inputs.frugal_fallback }}
+      PER_MODULE_EXPORT: ${{ inputs.per_module_export }}
       GH_TOKEN: ${{ github.token }}
       EMISSARY_TENTATIVE_DIR: ${{ github.workspace }}/tengoku/data/tentative
     steps:
@@ -78,6 +85,7 @@ jobs:
           [[ "$SHARDS" =~ ^[0-9]+$ ]] || { echo "::error::shards is a number"; exit 1; }
           [[ "$TENGOKU_REF" =~ ^[A-Za-z0-9._/-]*$ ]] || { echo "::error::tengoku_ref is not a branch name"; exit 1; }
           [[ "$FRUGAL_FALLBACK" =~ ^(true|false)$ ]] || { echo "::error::frugal_fallback is true or false"; exit 1; }
+          [[ "$PER_MODULE_EXPORT" =~ ^(off|fallback|on|shadow)$ ]] || { echo "::error::per_module_export is off, fallback, on or shadow"; exit 1; }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           filter: "blob:none"
@@ -128,12 +136,12 @@ jobs:
           done
           case "$ROUTE" in
             oneshot)
-              gh workflow run setup-libraries.yml -R "$GITHUB_REPOSITORY" --ref main -f keys="$KEY" -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK"
+              gh workflow run setup-libraries.yml -R "$GITHUB_REPOSITORY" --ref main -f keys="$KEY" -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f per_module_export="$PER_MODULE_EXPORT"
               echo "::notice::$KEY: one job (setup-libraries.yml)"
               ;;
             staged)
               gh workflow run setup-sharded.yml -R "$GITHUB_REPOSITORY" --ref main -f key="$KEY" -f shards="$PLAN_SHARDS" -f prime_minutes="$PRIME_MINUTES" \
-                -f expand_chunk="$EXPAND_CHUNK" -f max_rounds="$MAX_ROUNDS" -f max_build_rounds="$MAX_BUILD_ROUNDS" -f parallel=12 -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK"
+                -f expand_chunk="$EXPAND_CHUNK" -f max_rounds="$MAX_ROUNDS" -f max_build_rounds="$MAX_BUILD_ROUNDS" -f parallel=12 -f tengoku_ref="$TENGOKU_REF" -f frugal_fallback="$FRUGAL_FALLBACK" -f per_module_export="$PER_MODULE_EXPORT"
               echo "::notice::$KEY: staged, $PLAN_SHARDS shards (setup-sharded.yml)"
               ;;
             *) echo "::error::unknown route $ROUTE"; exit 1 ;;

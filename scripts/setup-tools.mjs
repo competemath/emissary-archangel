@@ -6,6 +6,7 @@
 //   collectTools({ exec, env, nodeVersion, toolchain, l4eDir, patchRecorded })  -> { lean, lake, elan, lean4export, node, runnerImage }
 //   mergeTools([tools, ...])                                                  -> the same shape; a field the inputs disagree on holds every value, " | " apart
 import { createHash } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
 export const TOOL_FIELDS = ["lean", "lake", "elan", "lean4export", "node", "runnerImage"]
@@ -45,7 +46,7 @@ export function runnerImage(env) {
   return os && version ? `${os}/${version}` : version || os || null
 }
 
-export async function collectTools({ exec, env = {}, nodeVersion = null, toolchain, l4eDir, patchRecorded = null }) {
+export async function collectTools({ exec, env = {}, nodeVersion = null, toolchain, l4eDir, patchRecorded = null, patchKind = "batch patch", oleDir = null, olePatchRecorded = null }) {
   const ask = async (cmd, args) => {
     try {
       return await exec(cmd, args)
@@ -59,13 +60,20 @@ export async function collectTools({ exec, env = {}, nodeVersion = null, toolcha
     tc ? ask("elan", ["run", tc, "lake", "--version"]) : null,
     ask("elan", ["--version"]),
   ])
-  let l4e = null
-  const head = l4eDir ? plain(await ask("git", ["-C", l4eDir, "rev-parse", "HEAD"])) : null
-  if (head && /^[0-9a-f]{40}$/.test(head)) {
+  const formatExporter = async (dir, recorded, kind) => {
+    if (!dir) return null
+    const head = plain(await ask("git", ["-C", dir, "rev-parse", "HEAD"]))
+    if (!head || !/^[0-9a-f]{40}$/.test(head)) return null
     // the fingerprint of the patch the exporter was BUILT with (recorded next to it when it was built), not of the patch file as it is now: a cached exporter outlives a change of the script
-    const patch = typeof patchRecorded === "string" && /^[0-9a-f]{12}$/.test(patchRecorded.trim()) ? `batch patch ${patchRecorded.trim()}` : "patch not recorded"
-    l4e = `${head.slice(0, 12)} + ${patch}`
+    const patch = typeof recorded === "string" && /^[0-9a-f]{12}$/.test(recorded.trim()) ? `${kind} ${recorded.trim()}` : "patch not recorded"
+    return `${head.slice(0, 12)} + ${patch}`
   }
+  const [l4ePrimary, l4eSecondary] = await Promise.all([
+    formatExporter(l4eDir, patchRecorded, patchKind),
+    formatExporter(oleDir, olePatchRecorded, "olean-export patch"),
+  ])
+  const l4eParts = [l4ePrimary, l4eSecondary].filter(Boolean)
+  const l4e = l4eParts.length ? [...new Set(l4eParts)].join(" | ") : null
   return {
     lean: parseLean(lean),
     lake: parseLake(lake),
@@ -175,7 +183,84 @@ export function errorLineKeeper() {
   }
 }
 
+// Shared plain-identifier rule used by `setup-source.mjs` and `scripts/olean-export/*.py`
+// so filesystem path components map to identical Lean guillemet-escaped module names everywhere.
+export const PLAIN_COMPONENT = /^[\p{L}_][\p{L}\p{N}_'!?]*$/u
+
 // Why a module built alone did not build, if it is a fault of its own file. A build that ran out of its time limit (exit 124) says nothing: it may have printed an error and might have finished with more time.
 export function brokenAlone(result, path, srcdirs, own = null) {
   return result.code === 124 ? null : brokenLine(path, srcdirs, `${result.errors}\n${result.tail}`, own)
+}
+
+// Per-module olean-export mode (EMISSARY_PER_MODULE_EXPORT): off (default), fallback (rescue union-import failures),
+// on (always export one .olean at a time), or shadow (run stock + per-module and assert 0 semantic diffs).
+export const PER_MODULE_EXPORT_MODES = ["off", "fallback", "on", "shadow"]
+export function parsePerModuleExportMode(raw) {
+  if (raw == null || String(raw).trim() === "") return "off"
+  const v = String(raw).trim()
+  return PER_MODULE_EXPORT_MODES.includes(v) ? v : null
+}
+
+// Per-module olean-export requires Lean >= v4.15 (readModuleDataParts / Export.lean layout)
+// on a full release or release-candidate (`-rcN`) toolchain string.
+// Toolchains below v4.15, nightly builds, or malformed strings cleanly route back to stock export (`off`).
+export function oleanExportSupportedToolchain(tc) {
+  if (typeof tc !== "string") return false
+  const m = tc.trim().match(/^(?:leanprover\/lean4:)?v(\d+)\.(\d+)\.\d+(?:-rc\d+)?$/)
+  if (!m) return false
+  const major = Number(m[1]), minor = Number(m[2])
+  return major > 4 || (major === 4 && minor >= 15)
+}
+
+export function resolvePerModuleExportMode(raw, toolchain) {
+  const parsed = parsePerModuleExportMode(raw)
+  if (!parsed) return { mode: null, requested: raw, downgraded: false }
+  if (parsed !== "off" && !oleanExportSupportedToolchain(toolchain)) {
+    return { mode: "off", requested: parsed, downgraded: true }
+  }
+  return { mode: parsed, requested: parsed, downgraded: false }
+}
+
+// Select which exporter checkout(s) and recorded patch fingerprint(s) `toolsNow()` records for setup provenance.
+export function selectExporterForTools({ mode, l4eDir, oleDir, oleExists = false, patchRecorded = null, olePatchRecorded = null }) {
+  if (mode === "on") {
+    return { l4eDir: oleDir, patchRecorded: olePatchRecorded, patchKind: "olean-export patch", oleDir: null, olePatchRecorded: null }
+  }
+  if ((mode === "fallback" || mode === "shadow") && oleExists) {
+    return { l4eDir, patchRecorded, patchKind: "batch patch", oleDir, olePatchRecorded }
+  }
+  return { l4eDir, patchRecorded, patchKind: "batch patch", oleDir: null, olePatchRecorded: null }
+}
+
+// Cache decision for infra/olean-export/<TC_SLUG>: separate from stock infra/lean4export/<TC_SLUG>.
+export function oleanExportAction({ binExists, gate2Batchable, recorded, current }) {
+  if (!binExists) return "build"
+  if (!gate2Batchable) return "rebuild-clean"
+  if (typeof recorded === "string" && recorded.trim() && current && recorded.trim() !== current) return "rebuild-clean"
+  return "reuse"
+}
+
+// Check whether `data/exports/<key>/.exporter-mode` matches `expectedMode` (e.g. "per-module").
+// Read errors (directory, race deletion, EACCES) cleanly return `false` so exports regenerate instead of aborting setup.
+export function exportsProvenanceMatches(exporterModeMarkPath, expectedMode = "per-module") {
+  if (!exporterModeMarkPath || !existsSync(exporterModeMarkPath)) return false
+  try {
+    return readFileSync(exporterModeMarkPath, "utf8").trim() === expectedMode
+  } catch {
+    return false
+  }
+}
+
+// Determine which built modules must be (re)exported under `EMISSARY_PER_MODULE_EXPORT=on`:
+// reuses cached `.names.json` / `.ndjson` ONLY when `.exporter-mode` matches `"per-module"`;
+// regenerates all built modules whenever `.exporter-mode` is missing or records another mode (e.g. `"off"`).
+export function modulesNeedingPerModuleExport({ modules, isBuilt, exportsDir, exporterModeMarkPath, requireNames = true }) {
+  const provenanceOk = exportsProvenanceMatches(exporterModeMarkPath, "per-module")
+  return modules.filter((m) => {
+    if (!isBuilt(m)) return false
+    if (!provenanceOk) return true
+    if (requireNames && !existsSync(join(exportsDir, `${m}.names.json`))) return true
+    if (!existsSync(join(exportsDir, `${m}.ndjson`))) return true
+    return false
+  })
 }
