@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import io
 import json
@@ -389,7 +390,87 @@ class TestCannonPoll(unittest.TestCase):
             ],
         )
         self.assertEqual(len(recorded_cmds), 3)
-        self.assertIn("PUT", recorded_cmds[1])
+        put_cmd = recorded_cmds[1]
+        self.assertIn("PUT", put_cmd)
+        self.assertIn("repos/competemath/dead-drop/contents/ledger/flt-anthropic.json", put_cmd)
+        content_arg = next(arg for arg in put_cmd if arg.startswith("content="))
+        written_ledger = json.loads(base64.b64decode(content_arg[len("content=") :]).decode("utf-8"))
+        self.assertEqual(written_ledger["source"], "flt-anthropic")
+        self.assertEqual(written_ledger["status"], "running")
+        self.assertEqual(written_ledger["last_commit"], FLT_COMMIT)
+        self.assertEqual(written_ledger["config_hash"], flt.config_hash)
+        self.assertEqual(written_ledger["retry_nonce"], 0)
+        self.assertEqual(written_ledger["action"], "bump-sharded.yml")
+
+        # Concurrent `running` lock written after evaluation is caught on pre-PUT re-read BEFORE overwriting or dispatching!
+        concurrent_doc = {
+            "source": "flt-anthropic",
+            "last_commit": FLT_COMMIT,
+            "config_hash": flt.config_hash,
+            "retry_nonce": 0,
+            "status": "running",
+        }
+        concurrent_probe = json.dumps(
+            {
+                "sha": "existing_lock_sha_123",
+                "content": base64.b64encode(json.dumps(concurrent_doc).encode("utf-8")).decode("ascii"),
+            }
+        )
+        race_cmds: list[list[str]] = []
+
+        def fake_race_run(cmd: list[str], **kwargs):
+            race_cmds.append(cmd)
+            if "contents/ledger/flt-anthropic.json?ref=main" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=concurrent_probe, stderr="")
+            raise AssertionError(f"must not PUT or dispatch when concurrent lock exists: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_race_run):
+            with self.assertRaisesRegex(RuntimeError, "concurrent or terminal ledger lock"):
+                cp.dispatch_decision(
+                    flt,
+                    intake,
+                    workflow_inputs=world["workflow_inputs"],
+                    ledger_token="ghs_test_scoped",
+                )
+        self.assertEqual(len(race_cmds), 1)
+
+        # Conversely, when `retry_nonce` is bumped above an old `failed` record, pre-PUT re-read passes AND passes `sha=` CAS!
+        intake_retry = copy.deepcopy(intake)
+        intake_retry["sources"]["flt-anthropic"]["retry_nonce"] = 1
+        flt_retry = self._decision_for(cp.evaluate_poll(intake_retry, world), "flt-anthropic")
+        old_failed_doc = {
+            "source": "flt-anthropic",
+            "last_commit": FLT_COMMIT,
+            "config_hash": flt_retry.config_hash,
+            "retry_nonce": 0,
+            "status": "failed",
+        }
+        old_failed_probe = json.dumps(
+            {
+                "sha": "cas_sha_abc",
+                "content": base64.b64encode(json.dumps(old_failed_doc).encode("utf-8")).decode("ascii"),
+            }
+        )
+        cas_cmds: list[list[str]] = []
+
+        def fake_cas_run(cmd: list[str], **kwargs):
+            cas_cmds.append(cmd)
+            if "contents/ledger/flt-anthropic.json?ref=main" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=old_failed_probe, stderr="")
+            if "-X" in cmd and "PUT" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"content":{"sha":"new2"}}', stderr="")
+            if cmd[:4] == ["gh", "workflow", "run", "bump-sharded.yml"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_cas_run):
+            cp.dispatch_decision(
+                flt_retry,
+                intake_retry,
+                workflow_inputs=world["workflow_inputs"],
+                ledger_token="ghs_test_scoped",
+            )
+        self.assertIn("sha=cas_sha_abc", cas_cmds[1])
 
         # Also exercise `main(["--execute"])` end-to-end
         with (
@@ -403,6 +484,86 @@ class TestCannonPoll(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertFalse(out["dry_run"])
         self.assertEqual(out["fired"], ["flt-anthropic"])
+
+    def test_default_target_hash_falsy_target_rejection_unicode_modules_manifest_strictness_and_run_pagination(self) -> None:
+        # 1. Omitting `target` hashes effective `global.default_target`, so flipping default_target unlocks a prior failed attempt
+        intake = make_clean_intake(enabled=True, paused=False)
+        del intake["sources"]["flt-anthropic"]["target"]
+        intake["global"]["default_target"] = "sandbox"
+        world = make_clean_world()
+        world["workflow_inputs"]["setup-auto.yml"].add("target")
+
+        sandbox_dec = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
+        self.assertTrue(sandbox_dec.fire)
+        world["ledgers"]["flt-anthropic"] = {
+            "source": "flt-anthropic",
+            "last_commit": FLT_COMMIT,
+            "config_hash": sandbox_dec.config_hash,
+            "retry_nonce": 0,
+            "status": "failed",
+        }
+        self.assertFalse(self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic").fire)
+
+        intake["global"]["default_target"] = "prod"
+        prod_dec = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
+        self.assertNotEqual(sandbox_dec.config_hash, prod_dec.config_hash)
+        self.assertTrue(prod_dec.fire)
+
+        # 2. Explicit falsy `target` (`False`, `""`, `None`) is rejected rather than inheriting `global.default_target`
+        for bad_target in (False, "", None, 0):
+            intake_bad_t = make_clean_intake(enabled=True, paused=False)
+            intake_bad_t["sources"]["flt-anthropic"]["target"] = bad_target
+            dec_bad = self._decision_for(cp.evaluate_poll(intake_bad_t, make_clean_world()), "flt-anthropic")
+            self.assertFalse(dec_bad.fire)
+            ch5 = next(v for v in dec_bad.votes if v.channel == "ch5_registration_and_caps")
+            self.assertFalse(ch5.go)
+            self.assertIn("invalid target", ch5.reason)
+
+        # 3. Unicode & punctuation module names accepted by setup/bump pass Channel 5; shell/space/invalid names fail
+        intake_uni = make_clean_intake(enabled=True, paused=False)
+        world_uni = make_clean_world()
+        world_uni["setup_completed_sources"] = {"flt-anthropic"}
+        intake_uni["sources"]["flt-anthropic"]["options"]["only_modules"] = [
+            "Bourbaki.Théorème_1?",
+            "Αλφα.Βήτα!",
+            "Arxiv.«1102.4662».Base'",
+        ]
+        self.assertTrue(self._decision_for(cp.evaluate_poll(intake_uni, world_uni), "flt-anthropic").fire)
+
+        for bad_mod in ("A B", "Theorems.A;id", "Theorems/A", "2bad", "«unclosed"):
+            intake_uni["sources"]["flt-anthropic"]["options"]["only_modules"] = [bad_mod]
+            self.assertFalse(self._decision_for(cp.evaluate_poll(intake_uni, world_uni), "flt-anthropic").fire)
+
+        # 4. Malformed `manifest.jsonl` rows (missing/non-.lean `source_path`) raise RuntimeError (fail-closed)
+        bad_manifest = json.dumps({"name": "foo", "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/A.lean"}) + "\n"
+        bad_b64 = base64.b64encode(bad_manifest.encode("utf-8")).decode("ascii")
+        with mock.patch.object(cp, "_gh_json", return_value={"content": bad_b64}):
+            with self.assertRaisesRegex(RuntimeError, "invalid source_path"):
+                cp._load_tengoku_manifest_summary("flt-anthropic")
+
+        good_manifest = (
+            json.dumps(
+                {
+                    "name": "foo",
+                    "source_path": "Arxiv/1102.4662/Base.lean",
+                    "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/Arxiv/1102.4662/Base.lean",
+                }
+            )
+            + "\n"
+        )
+        good_b64 = base64.b64encode(good_manifest.encode("utf-8")).decode("ascii")
+        with mock.patch.object(cp, "_gh_json", return_value={"content": good_b64}):
+            summary = cp._load_tengoku_manifest_summary("flt-anthropic")
+        self.assertEqual(summary, {"commit": FLT_COMMIT, "modules": ["Arxiv.«1102.4662».Base"]})
+
+        # 5. Paginated `{workflow_runs: [...]}` flattens multiple pages (>100 active runs) cleanly
+        pages_payload = [
+            {"total_count": 2, "workflow_runs": [{"id": 101, "name": "setup-auto", "display_title": "setup-auto pfr"}]},
+            {"total_count": 2, "workflow_runs": [{"id": 102, "name": "bump-sharded", "display_title": "bump-sharded flt-anthropic"}]},
+        ]
+        with mock.patch.object(cp, "_gh_json", return_value=pages_payload):
+            rows = cp._gh_paginated_object_array("repos/competemath/emissary-archangel/actions/runs?status=in_progress&per_page=100", "workflow_runs")
+        self.assertEqual([r["id"] for r in rows], [101, 102])
 
     def test_every_channel_fails_closed_when_telemetry_is_missing(self) -> None:
         intake = make_clean_intake(enabled=True, paused=False)

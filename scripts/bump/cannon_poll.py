@@ -38,10 +38,27 @@ import subprocess
 import sys
 from typing import Any
 
+try:
+    from . import plan_inputs as _plan_inputs
+    from . import tolerant_build as _tolerant_build
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import plan_inputs as _plan_inputs  # type: ignore[no-redef]
+    import tolerant_build as _tolerant_build  # type: ignore[no-redef]
+
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-MOD_RE = re.compile(r"^[A-Za-z_«][A-Za-z0-9_.'«»]{0,199}$")
+_FORBIDDEN_ONLY_MOD_CHARS = re.compile(r'[\x00-\x1f\s;&|<>()`$"\\*,/]')
 BLOB_COMMIT_RE = re.compile(r"/blob/([0-9a-f]{40})/")
+
+
+def is_valid_lean_module_name(mod: Any) -> bool:
+    """Validate a Lean module name using the setup/bump pipeline's Unicode-aware grammar (`plan_inputs.MODULE_NAME`)."""
+    if not isinstance(mod, str) or not (1 <= len(mod) <= 300):
+        return False
+    if _FORBIDDEN_ONLY_MOD_CHARS.search(mod):
+        return False
+    return bool(_plan_inputs.MODULE_NAME.fullmatch(mod))
 
 # Hard server-side safety caps enforced regardless of what `dead-drop/intake.json` requests.
 HARD_MAX_CONCURRENT_SOURCES = 1
@@ -111,11 +128,21 @@ class SourceDecision:
     votes: list[ChannelVote]
 
 
-def compute_config_hash(entry: dict[str, Any]) -> str:
-    """Deterministic SHA-256 over the functional intake configuration (`commit`, `target`, `options`)."""
+def _resolve_default_target(global_cfg: Any) -> Any:
+    if isinstance(global_cfg, dict) and "default_target" in global_cfg:
+        return global_cfg["default_target"]
+    return "sandbox"
+
+
+def _effective_target(entry: dict[str, Any], default_target: Any = "sandbox") -> Any:
+    return entry["target"] if "target" in entry else default_target
+
+
+def compute_config_hash(entry: dict[str, Any], default_target: Any = "sandbox") -> str:
+    """Deterministic SHA-256 over the effective intake configuration (`commit`, effective `target`, `options`)."""
     canonical_payload = {
         "commit": entry.get("commit"),
-        "target": entry.get("target"),
+        "target": _effective_target(entry, default_target),
         "options": entry.get("options"),
     }
     encoded = json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -415,7 +442,7 @@ def ch5_registration_and_caps(
     key: str,
     entry: Any,
     world: dict[str, Any],
-    default_target: str = "sandbox",
+    default_target: Any = "sandbox",
 ) -> ChannelVote:
     """Channel 5: Veto unless enabled, `kind == 'library'`, within hard caps, supported by target workflow, and dual-registered."""
     try:
@@ -428,8 +455,8 @@ def ch5_registration_and_caps(
             return ChannelVote("ch5_registration_and_caps", False, f"unsupported kind: {kind!r}")
         if entry.get("enabled") is not True:
             return ChannelVote("ch5_registration_and_caps", False, "source is disabled (enabled != true)")
-        target = entry.get("target") or default_target
-        if target not in ("sandbox", "prod"):
+        target = _effective_target(entry, default_target)
+        if not isinstance(target, str) or target not in ("sandbox", "prod"):
             return ChannelVote("ch5_registration_and_caps", False, f"invalid target: {target!r}")
         commit = entry.get("commit")
         if not isinstance(commit, str) or not SHA_RE.match(commit):
@@ -461,7 +488,7 @@ def ch5_registration_and_caps(
         if (
             not isinstance(only_mods, list)
             or len(only_mods) > HARD_MAX_ONLY_MODULES
-            or any(not isinstance(m, str) or not MOD_RE.match(m) for m in only_mods)
+            or any(not is_valid_lean_module_name(m) for m in only_mods)
         ):
             return ChannelVote("ch5_registration_and_caps", False, "invalid or oversized options.only_modules")
 
@@ -534,7 +561,7 @@ def evaluate_poll(intake_cfg: Any, world: dict[str, Any]) -> list[SourceDecision
         ]
 
     global_cfg = intake_cfg.get("global")
-    default_target = str(global_cfg.get("default_target") or "sandbox") if isinstance(global_cfg, dict) else "sandbox"
+    default_target = _resolve_default_target(global_cfg)
     sources_map: dict[str, Any] = intake_cfg["sources"]
     setup_ready: set[str] = set(world.get("setup_completed_sources") or ())
     decisions: list[SourceDecision] = []
@@ -543,7 +570,11 @@ def evaluate_poll(intake_cfg: Any, world: dict[str, Any]) -> list[SourceDecision
     for key in sorted(sources_map):
         entry = sources_map[key]
         entry_dict = entry if isinstance(entry, dict) else {}
-        cfg_hash = compute_config_hash(entry_dict) if entry_dict.get("kind") == "library" else None
+        cfg_hash = (
+            compute_config_hash(entry_dict, default_target=default_target)
+            if entry_dict.get("kind") == "library"
+            else None
+        )
 
         votes = [
             ch1_tengoku_main(key, entry_dict, world),
@@ -602,6 +633,22 @@ def _gh_paginated_list(endpoint: str) -> list[dict[str, Any]]:
     return flat
 
 
+def _gh_paginated_object_array(endpoint: str, list_key: str) -> list[dict[str, Any]]:
+    """Fetch every page of a `{list_key: [...]}` GitHub REST endpoint via `--paginate --slurp`."""
+    pages = _gh_json(["api", "--paginate", "--slurp", endpoint])
+    if not isinstance(pages, list):
+        raise RuntimeError(f"expected paginated list of page objects from {endpoint}")
+    flat: list[dict[str, Any]] = []
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(page.get(list_key), list):
+            raise RuntimeError(f"malformed page payload (missing {list_key}) from {endpoint}")
+        for row in page[list_key]:
+            if not isinstance(row, dict):
+                raise RuntimeError(f"malformed {list_key} row from {endpoint}")
+            flat.append(row)
+    return flat
+
+
 def _gh_repo_file_json(repo: str, path: str, ref: str = "main") -> Any:
     obj = _gh_json(["api", f"repos/{repo}/contents/{path}?ref={ref}"])
     if not isinstance(obj, dict) or "content" not in obj:
@@ -631,13 +678,25 @@ def _load_tengoku_manifest_summary(key: str) -> dict[str, Any]:
         if not line:
             continue
         rec = json.loads(line)
+        if not isinstance(rec, dict):
+            raise RuntimeError(f"malformed manifest record for {key}: expected JSON object")
+        src_url = rec.get("source_url")
+        if not isinstance(src_url, str) or not src_url:
+            raise RuntimeError(f"malformed manifest record for {key}: missing source_url")
+        m = BLOB_COMMIT_RE.search(src_url)
+        if not m:
+            raise RuntimeError(f"malformed manifest record for {key}: missing commit SHA in source_url")
         if merged_commit is None:
-            m = BLOB_COMMIT_RE.search(str(rec.get("source_url") or ""))
-            if m:
-                merged_commit = m.group(1)
-        src_path = str(rec.get("source_path") or "")
-        if src_path.endswith(".lean"):
-            modules.add(src_path[: -len(".lean")].replace("/", "."))
+            merged_commit = m.group(1)
+        src_path = rec.get("source_path")
+        if not isinstance(src_path, str) or not src_path.endswith(".lean") or src_path == ".lean":
+            raise RuntimeError(f"malformed manifest record for {key}: invalid source_path")
+        stem_parts = src_path[: -len(".lean")].split("/")
+        if any(not part or part in (".", "..") for part in stem_parts):
+            raise RuntimeError(f"malformed manifest record for {key}: invalid source_path segments")
+        modules.add(".".join(_tolerant_build.esc(part) for part in stem_parts))
+    if not modules or merged_commit is None:
+        raise RuntimeError(f"malformed or empty manifest.jsonl for {key}")
     return {"commit": merged_commit, "modules": sorted(modules)}
 
 
@@ -701,40 +760,31 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
                 }
             )
 
-    # Channel 3: active workflow runs + queued/in-progress JOB count across the 20-runner org pool + 24h dispatches.
+    # Channel 3: paginated active workflow runs + queued/in-progress JOB count across the 20-runner org pool + 24h dispatches.
     active_runs: list[dict[str, Any]] = []
     active_runner_jobs = 0
     for repo in MONITORED_REPOS:
+        seen_run_ids: set[int] = set()
         for st in ("in_progress", "queued"):
-            runs = _gh_json(
-                [
-                    "run",
-                    "list",
-                    "-R",
-                    repo,
-                    "--status",
-                    st,
-                    "--limit",
-                    "100",
-                    "--json",
-                    "databaseId,displayTitle,workflowName,createdAt",
-                ]
-            )
-            if not isinstance(runs, list):
-                raise RuntimeError(f"fail-closed: malformed run list from {repo}")
+            runs = _gh_paginated_object_array(f"repos/{repo}/actions/runs?status={st}&per_page=100", "workflow_runs")
             for r in runs:
-                if not isinstance(r, dict):
-                    raise RuntimeError(f"fail-closed: malformed run entry from {repo}")
-                active_runs.append(r)
-                run_id = r.get("databaseId")
-                if not isinstance(run_id, int):
-                    raise RuntimeError(f"fail-closed: missing databaseId in active run on {repo}")
-                jobs_resp = _gh_json(["api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"])
-                jobs_list = jobs_resp.get("jobs") if isinstance(jobs_resp, dict) else None
-                if not isinstance(jobs_list, list):
-                    raise RuntimeError(f"fail-closed: malformed jobs response for {repo} run {run_id}")
+                run_id = r.get("id")
+                if not isinstance(run_id, int) or isinstance(run_id, bool):
+                    raise RuntimeError(f"fail-closed: missing id in active run on {repo}")
+                if run_id in seen_run_ids:
+                    continue
+                seen_run_ids.add(run_id)
+                active_runs.append(
+                    {
+                        "databaseId": run_id,
+                        "displayTitle": r.get("display_title") or r.get("name") or "",
+                        "workflowName": r.get("name") or "",
+                        "createdAt": r.get("created_at") or "",
+                    }
+                )
+                jobs_list = _gh_paginated_object_array(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "jobs")
                 for jb in jobs_list:
-                    if isinstance(jb, dict) and jb.get("status") in ("queued", "in_progress", "waiting", "pending"):
+                    if jb.get("status") in ("queued", "in_progress", "waiting", "pending"):
                         active_runner_jobs += 1
 
     since_iso = (datetime.now(tz=UTC) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -796,8 +846,11 @@ def build_dispatch_command(
 
     entry = intake_cfg["sources"][key]
     opts = entry["options"]
-    global_cfg = intake_cfg.get("global") if isinstance(intake_cfg.get("global"), dict) else {}
-    eff_target = str(entry.get("target") or global_cfg.get("default_target") or "sandbox")
+    default_target = _resolve_default_target(intake_cfg.get("global"))
+    raw_target = _effective_target(entry, default_target)
+    if not isinstance(raw_target, str) or raw_target not in ("sandbox", "prod"):
+        raise ValueError(f"refusing dispatch for {key}: invalid target: {raw_target!r}")
+    eff_target = raw_target
     wf_map = workflow_inputs if workflow_inputs is not None else DEFAULT_WORKFLOW_INPUTS
     wf_inputs = set(wf_map.get(action) or DEFAULT_WORKFLOW_INPUTS[action])
 
@@ -873,6 +926,8 @@ def record_running_ledger_entry(
         raise RuntimeError("fail-closed: DEAD_DROP_LEDGER_TOKEN is required to write running lock before live dispatch")
 
     entry = intake_cfg["sources"][key]
+    default_target = _resolve_default_target(intake_cfg.get("global"))
+    cfg_hash = decision.config_hash or compute_config_hash(entry, default_target=default_target)
     token_env = {"GH_TOKEN": token}
     path = f"repos/{dead_drop_repo}/contents/ledger/{key}.json"
 
@@ -886,15 +941,26 @@ def record_running_ledger_entry(
     )
     if probe.returncode == 0:
         existing_obj = json.loads(probe.stdout)
-        if isinstance(existing_obj, dict) and isinstance(existing_obj.get("sha"), str):
-            existing_sha = existing_obj["sha"]
+        if not isinstance(existing_obj, dict) or not isinstance(existing_obj.get("sha"), str) or not existing_obj["sha"]:
+            raise RuntimeError(f"fail-closed: malformed ledger metadata for {key}")
+        existing_sha = existing_obj["sha"]
+        content_b64 = str(existing_obj.get("content") or "")
+        if not content_b64.strip():
+            blob = _gh_json(["api", f"repos/{dead_drop_repo}/git/blobs/{existing_sha}"], extra_env=token_env)
+            content_b64 = str(blob.get("content") or "") if isinstance(blob, dict) else ""
+        if not content_b64.strip():
+            raise RuntimeError(f"fail-closed: empty ledger payload for {key}")
+        live_rec = json.loads(base64.b64decode(content_b64).decode("utf-8"))
+        recheck = ch4_ledger(key, entry, cfg_hash, {"ledgers": {key: live_rec}})
+        if not recheck.go:
+            raise RuntimeError(f"fail-closed: concurrent or terminal ledger lock present for {key}: {recheck.reason}")
     elif "404" not in probe.stderr and "Not Found" not in probe.stderr:
         raise RuntimeError(f"fail-closed: unable to inspect ledger/{key}.json before dispatch: {probe.stderr.strip()[:200]}")
 
     payload_doc = {
         "source": key,
         "last_commit": entry["commit"],
-        "config_hash": decision.config_hash or compute_config_hash(entry),
+        "config_hash": cfg_hash,
         "retry_nonce": int(entry.get("retry_nonce", 0)),
         "status": "running",
         "action": decision.action,
