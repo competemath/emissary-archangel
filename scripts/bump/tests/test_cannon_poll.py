@@ -534,36 +534,84 @@ class TestCannonPoll(unittest.TestCase):
             intake_uni["sources"]["flt-anthropic"]["options"]["only_modules"] = [bad_mod]
             self.assertFalse(self._decision_for(cp.evaluate_poll(intake_uni, world_uni), "flt-anthropic").fire)
 
-        # 4. Malformed `manifest.jsonl` rows (missing/non-.lean `source_path`) raise RuntimeError (fail-closed)
-        bad_manifest = json.dumps({"name": "foo", "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/A.lean"}) + "\n"
-        bad_b64 = base64.b64encode(bad_manifest.encode("utf-8")).decode("ascii")
-        with mock.patch.object(cp, "_gh_json", return_value={"content": bad_b64}):
-            with self.assertRaisesRegex(RuntimeError, "invalid source_path"):
-                cp._load_tengoku_manifest_summary("flt-anthropic")
+        # 4. Malformed `manifest.jsonl` rows (missing/non-.lean/traversal `source_path`, missing/invalid `source_url` SHA, non-dict, empty) all raise RuntimeError
+        malformed_cases = [
+            (json.dumps({"name": "foo", "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/A.lean"}) + "\n", "invalid source_path"),
+            (json.dumps({"name": "foo", "source_path": "README.md", "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/README.md"}) + "\n", "invalid source_path"),
+            (json.dumps({"name": "foo", "source_path": ".lean", "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/.lean"}) + "\n", "invalid source_path"),
+            (json.dumps({"name": "foo", "source_path": "A/../B.lean", "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/A/B.lean"}) + "\n", "invalid source_path segments"),
+            (json.dumps({"name": "foo", "source_path": "A.lean"}) + "\n", "missing source_url"),
+            (json.dumps({"name": "foo", "source_path": "A.lean", "source_url": "https://github.com/x/y/blob/not-a-40-hex-sha/A.lean"}) + "\n", "missing commit SHA in source_url"),
+            ("[1, 2]\n", "expected JSON object"),
+            ("\n", "malformed or empty manifest.jsonl"),
+        ]
+        for bad_raw, expected_err in malformed_cases:
+            bad_b64 = base64.b64encode(bad_raw.encode("utf-8")).decode("ascii")
+            with mock.patch.object(cp, "_gh_json", return_value={"content": bad_b64}):
+                with self.assertRaisesRegex(RuntimeError, expected_err):
+                    cp._load_tengoku_manifest_summary("flt-anthropic")
 
-        good_manifest = (
-            json.dumps(
-                {
-                    "name": "foo",
-                    "source_path": "Arxiv/1102.4662/Base.lean",
-                    "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/Arxiv/1102.4662/Base.lean",
-                }
-            )
-            + "\n"
-        )
+        good_manifest = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "name": "foo",
+                        "source_path": "Arxiv/1102.4662/Base.lean",
+                        "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/Arxiv/1102.4662/Base.lean",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "name": "bar",
+                        "source_path": "Bourbaki/Foo!.lean",
+                        "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/Bourbaki/Foo!.lean",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "name": "baz",
+                        "source_path": "Bourbaki/Théorème_1?.lean",
+                        "source_url": f"https://github.com/x/y/blob/{FLT_COMMIT}/Bourbaki/Théorème_1?.lean",
+                    }
+                ),
+            ]
+        ) + "\n"
         good_b64 = base64.b64encode(good_manifest.encode("utf-8")).decode("ascii")
         with mock.patch.object(cp, "_gh_json", return_value={"content": good_b64}):
             summary = cp._load_tengoku_manifest_summary("flt-anthropic")
-        self.assertEqual(summary, {"commit": FLT_COMMIT, "modules": ["Arxiv.«1102.4662».Base"]})
+        self.assertEqual(
+            summary,
+            {
+                "commit": FLT_COMMIT,
+                "modules": ["Arxiv.«1102.4662».Base", "Bourbaki.Foo!", "Bourbaki.Théorème_1?"],
+            },
+        )
 
-        # 5. Paginated `{workflow_runs: [...]}` flattens multiple pages (>100 active runs) cleanly
-        pages_payload = [
-            {"total_count": 2, "workflow_runs": [{"id": 101, "name": "setup-auto", "display_title": "setup-auto pfr"}]},
-            {"total_count": 2, "workflow_runs": [{"id": 102, "name": "bump-sharded", "display_title": "bump-sharded flt-anthropic"}]},
+        # Channel 1 matches punctuation-named modules from `manifest.jsonl` whether `only_modules` writes `Bourbaki.Foo!` or `Bourbaki.«Foo!»`
+        world_uni["tengoku_ingested"]["flt-anthropic"] = summary
+        for spelled in (["Bourbaki.Foo!"], ["Bourbaki.«Foo!»"], ["Bourbaki.Théorème_1?", "Arxiv.«1102.4662».Base"]):
+            intake_uni["sources"]["flt-anthropic"]["options"]["only_modules"] = spelled
+            dec_merged = self._decision_for(cp.evaluate_poll(intake_uni, world_uni), "flt-anthropic")
+            self.assertFalse(dec_merged.fire)
+            self.assertFalse(next(v for v in dec_merged.votes if v.channel == "ch1_tengoku_main").go)
+
+        # 5. Paginated `{workflow_runs: [...]}` passes `['api', '--paginate', '--slurp', endpoint]` and flattens >100 runs across pages
+        endpoint = "repos/competemath/emissary-archangel/actions/runs?status=in_progress&per_page=100"
+        page1_runs = [{"id": idx, "name": "ci", "display_title": f"ci {idx}"} for idx in range(1, 101)]
+        page2_runs = [
+            {"id": 101, "name": "setup-auto", "display_title": "setup-auto pfr"},
+            {"id": 102, "name": "bump-sharded", "display_title": "bump-sharded flt-anthropic"},
         ]
-        with mock.patch.object(cp, "_gh_json", return_value=pages_payload):
-            rows = cp._gh_paginated_object_array("repos/competemath/emissary-archangel/actions/runs?status=in_progress&per_page=100", "workflow_runs")
-        self.assertEqual([r["id"] for r in rows], [101, 102])
+        pages_payload = [
+            {"total_count": 102, "workflow_runs": page1_runs},
+            {"total_count": 102, "workflow_runs": page2_runs},
+        ]
+        with mock.patch.object(cp, "_gh_json", return_value=pages_payload) as m_gh_json:
+            rows = cp._gh_paginated_object_array(endpoint, "workflow_runs")
+            m_gh_json.assert_called_once_with(["api", "--paginate", "--slurp", endpoint])
+        self.assertEqual(len(rows), 102)
+        self.assertEqual(rows[0]["id"], 1)
+        self.assertEqual(rows[-1]["id"], 102)
 
     def test_every_channel_fails_closed_when_telemetry_is_missing(self) -> None:
         intake = make_clean_intake(enabled=True, paused=False)

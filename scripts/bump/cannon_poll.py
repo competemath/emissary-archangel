@@ -40,16 +40,39 @@ from typing import Any
 
 try:
     from . import plan_inputs as _plan_inputs
-    from . import tolerant_build as _tolerant_build
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import plan_inputs as _plan_inputs  # type: ignore[no-redef]
-    import tolerant_build as _tolerant_build  # type: ignore[no-redef]
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_PLAIN_MOD_COMPONENT_RE = re.compile(r"[^\W\d][\w'!?]*")
 _FORBIDDEN_ONLY_MOD_CHARS = re.compile(r'[\x00-\x1f\s;&|<>()`$"\\*,/]')
 BLOB_COMMIT_RE = re.compile(r"/blob/([0-9a-f]{40})/")
+
+
+def _esc_lean_module_component(part: str) -> str:
+    """Format a single Lean module component identically to `plan_inputs.MODULE_NAME` (keeping `'`, `!`, `?` unquoted)."""
+    return part if _PLAIN_MOD_COMPONENT_RE.fullmatch(part) else f"«{part}»"
+
+
+def canonicalize_lean_module_name(mod: str) -> str:
+    """Canonicalize redundant guillemets (`«Foo!»` -> `Foo!`) while keeping non-identifier parts (`«1102.4662»`) quoted."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_quote = False
+    for ch in mod:
+        if ch == "«" and not in_quote:
+            in_quote = True
+        elif ch == "»" and in_quote:
+            in_quote = False
+        elif ch == "." and not in_quote:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return ".".join(_esc_lean_module_component(p) for p in parts)
 
 
 def is_valid_lean_module_name(mod: Any) -> bool:
@@ -243,8 +266,10 @@ def ch1_tengoku_main(key: str, entry: dict[str, Any], world: dict[str, Any]) -> 
                 merged_commit = existing.get("commit")
                 merged_modules = existing.get("modules")
                 if only_mods and isinstance(merged_modules, (set, list, tuple)) and merged_commit == want_commit:
-                    merged_set = set(merged_modules)
-                    missing_mods = [m for m in only_mods if isinstance(m, str) and m not in merged_set]
+                    merged_set = {canonicalize_lean_module_name(m) for m in merged_modules if isinstance(m, str)}
+                    missing_mods = [
+                        m for m in only_mods if isinstance(m, str) and canonicalize_lean_module_name(m) not in merged_set
+                    ]
                     if missing_mods:
                         return ChannelVote(
                             "ch1_tengoku_main",
@@ -694,7 +719,7 @@ def _load_tengoku_manifest_summary(key: str) -> dict[str, Any]:
         stem_parts = src_path[: -len(".lean")].split("/")
         if any(not part or part in (".", "..") for part in stem_parts):
             raise RuntimeError(f"malformed manifest record for {key}: invalid source_path segments")
-        modules.add(".".join(_tolerant_build.esc(part) for part in stem_parts))
+        modules.add(".".join(_esc_lean_module_component(part) for part in stem_parts))
     if not modules or merged_commit is None:
         raise RuntimeError(f"malformed or empty manifest.jsonl for {key}")
     return {"commit": merged_commit, "modules": sorted(modules)}
