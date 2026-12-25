@@ -323,16 +323,29 @@ check("stock scripts/patch-lean4export.py matches pinned SHA-256 digest (byte-fo
       "python3",
       [
         "-c",
-        "import json, sys; sys.path.insert(0, sys.argv[1]); from export_modules import classify_non_ascii_components, escaped_module_of_parts; samples = json.loads(sys.argv[2]); classify_non_ascii_components(c for p in samples for c in p); print(json.dumps([escaped_module_of_parts(p) for p in samples]))",
+        [
+          "import json, sys",
+          "sys.path.insert(0, sys.argv[1])",
+          "from export_modules import classify_non_ascii_components, escaped_module_of_parts",
+          "from emit_gate2_exports import lean_name_to_str",
+          "samples = json.loads(sys.argv[2])",
+          "classify_non_ascii_components(c for p in samples for c in p)",
+          "def to_node(parts):",
+          "    n = None",
+          "    for c in parts: n = ('s', n, c)",
+          "    return n",
+          "print(json.dumps({'mods': [escaped_module_of_parts(p) for p in samples], 'names': [lean_name_to_str(to_node(p)) for p in samples]}))",
+        ].join("\n"),
         join(here, "olean-export"),
         JSON.stringify(samples),
       ],
       { encoding: "utf8" },
     )
+    const pyParsed = JSON.parse(pyOut.trim())
     check(
-      "shared Unicode PLAIN_COMPONENT: export_modules.py matches setup-source.mjs across ASCII, guillemet, and newer Unicode scripts",
-      JSON.stringify(JSON.parse(pyOut.trim())) === JSON.stringify(jsEscaped),
-      { py: JSON.parse(pyOut.trim()), js: jsEscaped },
+      "shared Unicode PLAIN_COMPONENT: export_modules.py and lean_name_to_str match setup-source.mjs across ASCII, guillemet, and newer Unicode scripts",
+      JSON.stringify(pyParsed.mods) === JSON.stringify(jsEscaped) && JSON.stringify(pyParsed.names) === JSON.stringify(jsEscaped),
+      { py: pyParsed, js: jsEscaped },
     )
   } finally {
     rmSync(tmp, { recursive: true, force: true })

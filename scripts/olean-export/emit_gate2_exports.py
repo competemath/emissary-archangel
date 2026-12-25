@@ -196,6 +196,7 @@ def parse_ndjson_file(path: str) -> ParsedModule:
     exprs: list[tuple[Any, ...]] = []
     decls: list[tuple[str, dict[str, Any], list[str]]] = []
     meta_line: str | None = None
+    pending_non_ascii: list[str] = []
 
     with open(path, encoding="utf-8") as f:
         for lineno, raw in enumerate(f, 1):
@@ -214,7 +215,10 @@ def parse_ndjson_file(path: str) -> ParsedModule:
                     pre = o["pre"]
                     if not (0 <= pre < len(names)):
                         raise ValueError(f"{path}:{lineno}: name pre {pre} out of range")
-                    names.append(("s", names[pre], str(o["str"])))
+                    seg = str(o["str"])
+                    if seg and not seg.isascii():
+                        pending_non_ascii.append(seg)
+                    names.append(("s", names[pre], seg))
                 elif "num" in obj:
                     o = obj["num"]
                     pre = o["pre"]
@@ -312,6 +316,9 @@ def parse_ndjson_file(path: str) -> ParsedModule:
                 else:
                     raise ValueError(f"{path}:{lineno}: unrecognized `ie` entry")
             else:
+                if pending_non_ascii:
+                    classify_non_ascii_components(pending_non_ascii)
+                    pending_non_ascii.clear()
                 for kind in ("axiom", "def", "thm", "opaque", "quot", "inductive"):
                     if kind in obj:
                         body = obj[kind]
@@ -328,6 +335,9 @@ def parse_ndjson_file(path: str) -> ParsedModule:
                 else:
                     raise ValueError(f"{path}:{lineno}: unrecognized declaration line")
 
+    if pending_non_ascii:
+        classify_non_ascii_components(pending_non_ascii)
+        pending_non_ascii.clear()
     if meta_line is None:
         raise ValueError(f"{path}: missing meta line")
     return ParsedModule(meta_line=meta_line, names=names, levels=levels, exprs=exprs, decls=decls)

@@ -34,13 +34,6 @@ _NODE_UNICODE_CHECK_JS = (
 )
 
 
-def is_plain_lean_ident(comp: str) -> bool:
-    """In-process Lean identifier check (`Name.toString` inside NDJSON declaration names; never spawns a subprocess)."""
-    if not comp:
-        return False
-    if comp.isascii():
-        return bool(_ASCII_PLAIN_RE.fullmatch(comp))
-    return _fallback_python_plain(comp)
 def _fallback_python_plain(comp: str) -> bool:
     c0 = comp[0]
     if not (c0 == "_" or unicodedata.category(c0).startswith("L")):
@@ -53,8 +46,8 @@ def _fallback_python_plain(comp: str) -> bool:
 
 
 def classify_non_ascii_components(components: Iterable[str]) -> None:
-    """Batch-classify non-ASCII path segments via `setup-tools.mjs`'s `PLAIN_COMPONENT` on Node's V8 runtime
-    so Python and Node never diverge across Unicode versions before indexing paths."""
+    """Batch-classify non-ASCII identifier segments via `setup-tools.mjs`'s `PLAIN_COMPONENT` on Node's V8 runtime
+    so Python and Node never diverge across Unicode versions."""
     pending = sorted({c for c in components if c and not c.isascii() and c not in _NON_ASCII_PLAIN_CACHE})
     if not pending:
         return
@@ -90,6 +83,9 @@ def is_plain_component(comp: str) -> bool:
         return cached
     classify_non_ascii_components((comp,))
     return _NON_ASCII_PLAIN_CACHE[comp]
+
+
+is_plain_lean_ident = is_plain_component
 
 
 def escaped_module_of_parts(parts: list[str] | tuple[str, ...]) -> str:
