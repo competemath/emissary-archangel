@@ -93,6 +93,10 @@ export function membersOf(listing, keep) {
     if (!m || f.endsWith(".setup.json")) continue
     const parts = m[1].split("/")
     const last = parts.pop()
+    if (parts.length >= 2 && parts[parts.length - 1] === "_frugal" && /^p\d{6}\.olean(?:\.(?:server|private|hash))?$/.test(last)) {
+      if (keep.has(parts.slice(0, -1).join("/"))) out.push(f)
+      continue
+    }
     for (let i = last.indexOf("."); i > 0; i = last.indexOf(".", i + 1)) {
       if (keep.has([...parts, last.slice(0, i)].join("/"))) {
         out.push(f)
@@ -109,4 +113,24 @@ export function membersOf(listing, keep) {
 export function ownKB(status) {
   const kb = (k) => Number((status.match(new RegExp(`^${k}:\\s+(\\d+)`, "m")) || [0, 0])[1])
   return (/^RssAnon:/m.test(status) ? kb("RssAnon") : kb("VmRSS")) + kb("VmSwap")
+}
+
+// The frugal rolling-parts OOM fallback (scripts/frugal/, scripts/build-frugal.sh):
+// Frugal.lean's theorem-snapshot dropper depends on Lean.Environment's field layout in v4.33-v4.34.
+// Strictly fallback-only: runs only when EMISSARY_FRUGAL_FALLBACK is enabled, on a verified toolchain,
+// and only after buildAlone(m) was killed by the memory watchdog.
+export const FRUGAL_MAX_MB_DEFAULT = 2500
+export function frugalSupportedToolchain(tc) {
+  return typeof tc === "string" && /^leanprover\/lean4:v4\.(?:33|34)\.\d+(?:-rc\d+)?$/.test(tc.trim())
+}
+export function frugalFallbackEnabled(env = process.env) {
+  if (typeof env?.EMISSARY_FRUGAL_FALLBACK !== "string") return false
+  const v = env.EMISSARY_FRUGAL_FALLBACK.trim()
+  return v === "1" || v === "true"
+}
+export function frugalMaxMB(retryFootprintMB, env = process.env) {
+  const raw = env?.FRUGAL_MAX_MB
+  if (typeof raw === "string" && /^[1-9][0-9]{0,4}$/.test(raw.trim()) && Number(raw) <= 65536) return Number(raw)
+  const limit = Number(retryFootprintMB) > 0 ? Number(retryFootprintMB) : 14336
+  return Math.max(64, Math.min(FRUGAL_MAX_MB_DEFAULT, Math.floor(limit / 4)))
 }

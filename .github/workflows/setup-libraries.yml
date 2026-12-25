@@ -21,6 +21,12 @@ on:
         description: "A branch of competemath/tengoku to read the library's tentative records from (default: main). For libraries whose records are in a PR that is not merged yet."
         required: false
         default: ""
+      frugal_fallback:
+        description: "Enable frugal rolling-parts OOM fallback on verified Lean v4.33-v4.34 toolchains."
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
 
 permissions: {}
 
@@ -78,6 +84,7 @@ jobs:
       EMISSARY_LEAN_MB: "12288"
       EMISSARY_TENTATIVE_DIR: ${{ github.workspace }}/tengoku/data/tentative
       TENGOKU_REF: ${{ inputs.tengoku_ref }}
+      EMISSARY_FRUGAL_FALLBACK: ${{ inputs.frugal_fallback == 'true' && '1' || '0' }}
     steps:
       - name: Free disk (a Mathlib cache plus a library build need ~20 GB)
         run: |

@@ -95,7 +95,7 @@ const stepRun = (block, name) => {
 }
 const gateScript = stepRun(gate, "Dispatch the next build round")
 const envNames = [...gate.slice(gate.indexOf("env:"), gate.indexOf("run: |")).matchAll(/^ {10}([A-Z_]+):/gm)].map((m) => m[1])
-check("the harness gives the build-gate step every variable its env defines, and nothing it does not", ["BUILT", "MODULES", "TOOBIG", "BLOCKED", "PREV_BUILT", "MIN_PROGRESS", "BUILD_ROUND", "MAX_BUILD_ROUNDS", "TENGOKU_REF"].every((n) => envNames.includes(n)) && ["ESCALATE", "RETRY_MB", "SWAP_GB", "SOLO_MINUTES", "FROM_RELEASE", "ONLY_MODULES"].every((n) => envNames.includes(n)) && envNames.length === 23, envNames)
+check("the harness gives the build-gate step every variable its env defines, and nothing it does not", ["BUILT", "MODULES", "TOOBIG", "BLOCKED", "PREV_BUILT", "MIN_PROGRESS", "BUILD_ROUND", "MAX_BUILD_ROUNDS", "TENGOKU_REF"].every((n) => envNames.includes(n)) && ["ESCALATE", "RETRY_MB", "SWAP_GB", "SOLO_MINUTES", "FROM_RELEASE", "ONLY_MODULES", "FRUGAL_FALLBACK"].every((n) => envNames.includes(n)) && envNames.length === 24, envNames)
 const sandbox = mkdtempSync(join(tmpdir(), "gate-"))
 writeFileSync(join(sandbox, "gh"), '#!/bin/sh\necho "gh $*" >> "$GH_CALLS"\nexit 0\n')
 chmodSync(join(sandbox, "gh"), 0o755)
@@ -110,7 +110,7 @@ const runGate = (script, c) => {
       PATH: `${sandbox}:${process.env.PATH}`, GH_CALLS: calls, GITHUB_OUTPUT: outFile, GITHUB_REPOSITORY: "o/r", GH_TOKEN: "x", KEY: "k",
       SHARDS: "16", PRIME_MINUTES: "300", EXPAND_CHUNK: "1", ROUND: "1", MAX_ROUNDS: "4", PARALLEL: "6", RESUME_RUN: "", GITHUB_RUN_ID: "77", TENGOKU_REF: "", MAX_BUILD_ROUNDS: String(c.maxRounds ?? 99),
       BUILD_ROUND: String(c.round), PREV_BUILT: c.prev, BUILT: c.built, MODULES: c.modules ?? "", MIN_PROGRESS: String(c.min), TOOBIG: c.toobig ?? "", BLOCKED: c.blocked ?? "",
-      ESCALATE: c.escalate ?? "", RETRY_MB: c.retry ?? "14336", SWAP_GB: c.swap ?? "0", SOLO_MINUTES: c.solo ?? "90", FROM_RELEASE: c.fromRelease ?? "false", ONLY_MODULES: c.only ?? "",
+      ESCALATE: c.escalate ?? "", RETRY_MB: c.retry ?? "14336", SWAP_GB: c.swap ?? "0", SOLO_MINUTES: c.solo ?? "90", FROM_RELEASE: c.fromRelease ?? "false", ONLY_MODULES: c.only ?? "", FRUGAL_FALLBACK: c.frugalFallback ?? "false",
     },
   })
   return { code: r.status, text: r.stdout + r.stderr, output: readFileSync(outFile, "utf8"), calls: readFileSync(calls, "utf8") }
@@ -237,7 +237,7 @@ for (const [name, from, to] of [
 {
   const text = readFileSync(join(wf, "setup-sharded.yml"), "utf8")
   const inputBlock = (name) => (text.match(new RegExp(`\\n      ${name}:\\n((?:        .*\\n)+)`)) || [])[1] || ""
-  check("retry_mb, swap_gb, solo_minutes and from_release are inputs, with defaults that change nothing (14336, 0, 90, false)", /default: "14336"/.test(inputBlock("retry_mb")) && /default: "0"/.test(inputBlock("swap_gb")) && /default: "90"/.test(inputBlock("solo_minutes")) && /default: "false"/.test(inputBlock("from_release")), "")
+  check("retry_mb, swap_gb, solo_minutes, from_release and frugal_fallback are inputs, with defaults that change nothing (14336, 0, 90, false, false)", /default: "14336"/.test(inputBlock("retry_mb")) && /default: "0"/.test(inputBlock("swap_gb")) && /default: "90"/.test(inputBlock("solo_minutes")) && /default: "false"/.test(inputBlock("from_release")) && /default: "false"/.test(inputBlock("frugal_fallback")), "")
   const memEnv = "EMISSARY_RETRY_FOOTPRINT_MB: ${{ inputs.retry_mb }}"
   check("the bigger limit and the solo time are set in the prime job and in no other (a shard has no swap: a limit above its RAM would let a runaway take the runner)", sharded.prime.includes(memEnv) && !sharded.shard.includes("EMISSARY_RETRY_FOOTPRINT_MB") && !sharded.finish.includes("EMISSARY_RETRY_FOOTPRINT_MB") && !text.split("\njobs:\n")[0].includes("EMISSARY_RETRY_FOOTPRINT_MB"), "")
   check("the guard counts swap only in the prime job, and only when the job added swap", /EMISSARY_COUNT_SWAP: \$\{\{ inputs\.swap_gb != '0' && '1' \|\| '0' \}\}/.test(sharded.prime) && !/EMISSARY_COUNT_SWAP/.test(sharded.shard + sharded.finish), "")
@@ -249,9 +249,9 @@ for (const [name, from, to] of [
   {
     const kdir = mkdtempSync(join(tmpdir(), "knobs-")), ks = stepRun(sharded.prime, "The memory knobs are numbers")
     writeFileSync(join(kdir, "k.sh"), ks)
-    const runKnobs = (script, e) => spawnSync("bash", ["--noprofile", "--norc", "-e", script], { encoding: "utf8", env: { PATH: process.env.PATH, RETRY_MB: "14336", SWAP_GB: "0", SOLO_MINUTES: "90", ONLY_MODULES: "", FROM_RELEASE: "false", ...e } }).status
+    const runKnobs = (script, e) => spawnSync("bash", ["--noprofile", "--norc", "-e", script], { encoding: "utf8", env: { PATH: process.env.PATH, RETRY_MB: "14336", SWAP_GB: "0", SOLO_MINUTES: "90", ONLY_MODULES: "", FROM_RELEASE: "false", FRUGAL_FALLBACK: "false", ...e } }).status
     let okc = 0, wrongK = []
-    for (const [e, want] of [[{}, 0], [{ RETRY_MB: "57344", SWAP_GB: "48", SOLO_MINUTES: "300" }, 0], [{ SOLO_MINUTES: "340" }, 0], [{ RETRY_MB: "" }, 1], [{ RETRY_MB: "0" }, 1], [{ RETRY_MB: "14336 " }, 1], [{ RETRY_MB: "1e5" }, 1], [{ RETRY_MB: "14336; id" }, 1], [{ RETRY_MB: "-5" }, 1], [{ RETRY_MB: "0123" }, 1], [{ SWAP_GB: "4G" }, 1], [{ SWAP_GB: "" }, 1], [{ SWAP_GB: "1000" }, 1], [{ ONLY_MODULES: "Theorems.Thm_A,Definitions.Def_B", FROM_RELEASE: "true" }, 0], [{ ONLY_MODULES: "«a.b».C,D,Lib.α,Ünï.β", FROM_RELEASE: "true" }, 0], [{ ONLY_MODULES: "Theorems.Thm_A" }, 1], [{ FROM_RELEASE: "yes" }, 1], [{ FROM_RELEASE: "" }, 1], [{ FROM_RELEASE: "TRUE" }, 1], [{ FROM_RELEASE: "true" }, 0], [{ FROM_RELEASE: "true; id" }, 1], [{ ONLY_MODULES: "A;id", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A B", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A$(id)", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A`id`", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A|B", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "x".repeat(60001), FROM_RELEASE: "true" }, 1], [{ SOLO_MINUTES: "341" }, 1], [{ SOLO_MINUTES: "0" }, 1], [{ SOLO_MINUTES: "x" }, 1]]) {
+    for (const [e, want] of [[{}, 0], [{ RETRY_MB: "57344", SWAP_GB: "48", SOLO_MINUTES: "300" }, 0], [{ SOLO_MINUTES: "340" }, 0], [{ FRUGAL_FALLBACK: "true" }, 0], [{ FRUGAL_FALLBACK: "yes" }, 1], [{ FRUGAL_FALLBACK: "" }, 1], [{ FRUGAL_FALLBACK: "TRUE" }, 1], [{ FRUGAL_FALLBACK: "true; id" }, 1], [{ RETRY_MB: "" }, 1], [{ RETRY_MB: "0" }, 1], [{ RETRY_MB: "14336 " }, 1], [{ RETRY_MB: "1e5" }, 1], [{ RETRY_MB: "14336; id" }, 1], [{ RETRY_MB: "-5" }, 1], [{ RETRY_MB: "0123" }, 1], [{ SWAP_GB: "4G" }, 1], [{ SWAP_GB: "" }, 1], [{ SWAP_GB: "1000" }, 1], [{ ONLY_MODULES: "Theorems.Thm_A,Definitions.Def_B", FROM_RELEASE: "true" }, 0], [{ ONLY_MODULES: "«a.b».C,D,Lib.α,Ünï.β", FROM_RELEASE: "true" }, 0], [{ ONLY_MODULES: "Theorems.Thm_A" }, 1], [{ FROM_RELEASE: "yes" }, 1], [{ FROM_RELEASE: "" }, 1], [{ FROM_RELEASE: "TRUE" }, 1], [{ FROM_RELEASE: "true" }, 0], [{ FROM_RELEASE: "true; id" }, 1], [{ ONLY_MODULES: "A;id", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A B", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A$(id)", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A`id`", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "A|B", FROM_RELEASE: "true" }, 1], [{ ONLY_MODULES: "x".repeat(60001), FROM_RELEASE: "true" }, 1], [{ SOLO_MINUTES: "341" }, 1], [{ SOLO_MINUTES: "0" }, 1], [{ SOLO_MINUTES: "x" }, 1]]) {
       okc++
       if ((runKnobs(join(kdir, "k.sh"), e) === 0 ? 0 : 1) !== want) wrongK.push(e)
     }
@@ -264,8 +264,9 @@ for (const [name, from, to] of [
   check("the build-gate also runs when the build is complete but the prime job says escalate", /\(needs\.prime\.outputs\.complete != 'true' \|\| needs\.prime\.outputs\.escalate == 'true'\)/.test(gate.split("runs-on")[0]), gate.split("runs-on")[0])
   check("ESCALATE_MB in the workflow is the limit setup-plan.mjs escalation uses", new RegExp(`ESCALATE_MB: "${ESCALATE_RETRY_MB}"`).test(sharded.prime) && new RegExp(`retry_mb="${ESCALATE_RETRY_MB}" -f swap_gb="${ESCALATE_SWAP_GB}" -f solo_minutes="${ESCALATE_SOLO_MINUTES}"`).test(gate), `${ESCALATE_RETRY_MB} ${ESCALATE_SWAP_GB} ${ESCALATE_SOLO_MINUTES}`)
   for (const [name, block] of [["build-gate (ordinary round)", gate], ["finish (next export round)", sharded.finish]]) {
-    check(`${name} carries retry_mb, swap_gb, solo_minutes, from_release and only_modules on`, /-f retry_mb="\$RETRY_MB" -f swap_gb="\$SWAP_GB" -f solo_minutes="\$SOLO_MINUTES" -f from_release="\$FROM_RELEASE" -f only_modules="\$ONLY_MODULES"/.test(block), "")
+    check(`${name} carries retry_mb, swap_gb, solo_minutes, from_release, only_modules and frugal_fallback on`, /-f retry_mb="\$RETRY_MB" -f swap_gb="\$SWAP_GB" -f solo_minutes="\$SOLO_MINUTES" -f from_release="\$FROM_RELEASE" -f only_modules="\$ONLY_MODULES"/.test(block) && /-f frugal_fallback="\$FRUGAL_FALLBACK"/.test(block), "")
   }
+  check("prime and shard (not finish) receive EMISSARY_FRUGAL_FALLBACK from inputs.frugal_fallback", /EMISSARY_FRUGAL_FALLBACK: \$\{\{ inputs\.frugal_fallback == 'true' && '1' \|\| '0' \}\}/.test(sharded.prime.split("steps:")[0]) && /EMISSARY_FRUGAL_FALLBACK: \$\{\{ inputs\.frugal_fallback == 'true' && '1' \|\| '0' \}\}/.test(sharded.shard.split("steps:")[0]) && !/EMISSARY_FRUGAL_FALLBACK/.test(sharded.finish), "")
   for (const job of ["shard", "finish"]) {
     const b = sharded[job]
     const at = b.indexOf("- name: The published export archive (from_release)")
@@ -336,7 +337,7 @@ for (const [name, from, to] of [
     if (!(r.code === 0 && call.includes(`retry_mb=${retry}`) && call.includes(`swap_gb=${swap}`) && call.includes(`solo_minutes=${solo}`) && call.includes(`from_release=${fromRelease}`) && call.split(/\s+/).includes(`only_modules=${c.only}`) && call.includes(`build_round=${round + 1}`))) wrongOrd.push({ c, call: call.slice(0, 200) })
   }
   check(`an ordinary round carries retry_mb, swap_gb, solo_minutes and from_release on unchanged, on ${ordinary} states`, wrongOrd.length === 0, wrongOrd.slice(0, 2))
-  for (const [name, c] of [["a retry_mb that is not a number", { round: 2, prev: "1", built: "2", min: 1, retry: "14336;id" }], ["a swap_gb that is not a number", { round: 2, prev: "1", built: "2", min: 1, swap: "4G" }], ["a solo_minutes that is not a number", { round: 2, prev: "1", built: "2", min: 1, solo: "x" }], ["a from_release that is neither true nor false", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "yes" }], ["an only_modules with a shell word in it", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "true", only: "Theorems.Thm_A; rm -rf /" }], ["an only_modules with a space", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "true", only: "A B" }], ["an only_modules without from_release (the finish job would publish a library of only those modules)", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "false", only: "Theorems.Thm_A" }]]) {
+  for (const [name, c] of [["a retry_mb that is not a number", { round: 2, prev: "1", built: "2", min: 1, retry: "14336;id" }], ["a swap_gb that is not a number", { round: 2, prev: "1", built: "2", min: 1, swap: "4G" }], ["a solo_minutes that is not a number", { round: 2, prev: "1", built: "2", min: 1, solo: "x" }], ["a from_release that is neither true nor false", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "yes" }], ["a frugal_fallback that is neither true nor false", { round: 2, prev: "1", built: "2", min: 1, frugalFallback: "yes" }], ["an only_modules with a shell word in it", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "true", only: "Theorems.Thm_A; rm -rf /" }], ["an only_modules with a space", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "true", only: "A B" }], ["an only_modules without from_release (the finish job would publish a library of only those modules)", { round: 2, prev: "1", built: "2", min: 1, fromRelease: "false", only: "Theorems.Thm_A" }]]) {
     const r = runGate(gateScript, c)
     check(`the gate refuses ${name} before it dispatches anything`, r.code !== 0 && !r.calls.includes("workflow run"), r.text)
   }
@@ -389,6 +390,7 @@ const auto = jobsOf("setup-auto.yml")
 const planBlock = auto.plan || ""
 check("setup-auto has one job, which dispatches and only reads contents", /actions:\s*write/.test(permissionsOf(planBlock) || "") && /contents:\s*read/.test(permissionsOf(planBlock) || "") && !/contents:\s*write/.test(permissionsOf(planBlock) || ""), permissionsOf(planBlock))
 check("setup-auto reads the records from tengoku_ref and hands it to both routes", /origin\/\$TENGOKU_REF/.test(planBlock) && (planBlock.match(/-f tengoku_ref="\$TENGOKU_REF"/g) || []).length === 2, (planBlock.match(/-f tengoku_ref/g) || []).length)
+check("setup-auto validates frugal_fallback and forwards it to both routes", /FRUGAL_FALLBACK: \$\{\{ inputs\.frugal_fallback \}\}/.test(planBlock) && /\^\\?\(true\|false\)\\?\$/.test(planBlock) && (planBlock.match(/-f frugal_fallback="\$FRUGAL_FALLBACK"/g) || []).length === 2, (planBlock.match(/-f frugal_fallback/g) || []).length)
 check("setup-auto never builds or runs the library", !/\blake\b|elan|setup-source\.mjs/.test(planBlock.replace(/#.*$/gm, "")), "")
 check("setup-auto checks the key before using it", /\^\[a-z0-9\]\[a-z0-9-\]\*\$/.test(planBlock), "")
 const runBodies = [...planBlock.matchAll(/run: \|\n((?: {10}.*\n?|\n)+)/g)].map((m) => m[1]).join("\n")
@@ -491,6 +493,16 @@ for (const job of ["shard", "finish"]) {
     const mutated = jobIf(sharded[name].replace(cond, cond.replace("!cancelled()", "always()")))
     check(`mutant: ${name} with always() again is noticed`, /always\(\)/.test(mutated) && !/^\$\{\{ !cancelled\(\)/.test(mutated), mutated)
   }
-  check("the build-gate still holds actions: write and nothing else, and has no new variable", /^\{ actions: write \}$/.test(permissionsOf(gate) || "") && envNames.length === 23, envNames.length)
+  check("the build-gate still holds actions: write and nothing else, and has no unexpected variable", /^\{ actions: write \}$/.test(permissionsOf(gate) || "") && envNames.length === 24, envNames.length)
+  {
+    const gTrue = runGate(gateScript, { round: 2, prev: "1", built: "2", min: 1, escalate: "false", frugalFallback: "true" })
+    const gEscTrue = runGate(gateScript, { round: 2, prev: "1", built: "1", min: 1, escalate: "true", toobig: "2", frugalFallback: "true" })
+    const gSlicedTrue = runGate(gateScript, { round: 1, prev: "", built: "95", modules: "800", min: 1, maxRounds: 6, frugalFallback: "true" })
+    check("build-gate forwards frugal_fallback=true on ordinary, escalated, and sliced dispatches", gTrue.code === 0 && gTrue.calls.includes("frugal_fallback=true") && gEscTrue.code === 0 && gEscTrue.calls.includes("frugal_fallback=true") && gSlicedTrue.code === 0 && gSlicedTrue.calls.includes("prime_minutes=0") && gSlicedTrue.calls.includes("frugal_fallback=true"), `${gTrue.calls}\n${gEscTrue.calls}\n${gSlicedTrue.calls}`)
+    const dropped = gateScript.replaceAll(' -f frugal_fallback="$FRUGAL_FALLBACK"', "")
+    const rDropped = runGate(dropped, { round: 2, prev: "1", built: "2", min: 1, escalate: "false", frugalFallback: "true" })
+    const rSlicedDropped = runGate(dropped, { round: 1, prev: "", built: "95", modules: "800", min: 1, maxRounds: 6, frugalFallback: "true" })
+    check("mutant: dropping frugal_fallback forwarding in build-gate is noticed", dropped !== gateScript && gTrue.calls.includes("frugal_fallback=true") && rDropped.code === gTrue.code && rDropped.calls !== gTrue.calls && !rDropped.calls.includes("frugal_fallback=true") && rSlicedDropped.calls !== gSlicedTrue.calls, `${gTrue.calls}\n${rDropped.calls}`)
+  }
 }
 process.exit(bad ? 1 : 0)

@@ -35,13 +35,53 @@ git("commit", "-q", "-m", "lib")
 const commit = git("rev-parse", "HEAD").trim()
 
 const root = join(tmp, "root")
-mkdirSync(join(root, "scripts"), { recursive: true })
+mkdirSync(join(root, "scripts", "frugal"), { recursive: true })
 mkdirSync(join(root, "data"), { recursive: true })
 cpSync(join(here, "setup-source.mjs"), join(root, "scripts", "setup-source.mjs"))
 cpSync(join(here, "setup-tools.mjs"), join(root, "scripts", "setup-tools.mjs"))
 cpSync(join(here, "bisect.mjs"), join(root, "scripts", "bisect.mjs"))
 cpSync(join(here, "memory-rules.mjs"), join(root, "scripts", "memory-rules.mjs"))
 cpSync(join(here, "pinned-deps.mjs"), join(root, "scripts", "pinned-deps.mjs"))
+cpSync(join(here, "frugal", "lake_module.py"), join(root, "scripts", "frugal", "lake_module.py"))
+writeFileSync(
+  join(root, "scripts", "build-frugal.sh"),
+  `#!/usr/bin/env bash
+set -euo pipefail
+TC="\${1:-}"
+DEST="\${2:-}"
+if [[ ! "$TC" =~ ^leanprover/lean4:v4\.(33|34)\.[0-9]+(-rc[0-9]+)?$ ]]; then
+  exit 2
+fi
+mkdir -p "$DEST/.lake/build/bin"
+cat > "$DEST/.lake/build/bin/frugal" <<'EOF'
+#!/usr/bin/env node
+const fs = require("node:fs")
+const path = require("node:path")
+const { spawnSync } = require("node:child_process")
+const [mod, olean, srcFile] = process.argv.length > 2 ? process.argv.slice(2) : JSON.parse(process.env.EMISSARY_FAKE_ARGS || "[]")
+fs.appendFileSync(${JSON.stringify(join(tmp, "frugal-calls"))}, mod + " " + (process.env.FRUGAL_MAX_MB || "") + String.fromCharCode(10))
+const hungry = JSON.parse(process.env.FAKE_FRUGAL_HUNGRY || "{}")
+if (hungry[mod]) {
+  const stem = path.basename(olean, ".olean")
+  const pdir = path.join(path.dirname(olean), stem, "_frugal")
+  fs.mkdirSync(pdir, { recursive: true })
+  fs.writeFileSync(path.join(pdir, "p000001.olean"), "")
+  fs.writeFileSync(olean + ".state.1", "partial")
+  const file = srcFile || path.join(process.cwd(), mod.split(".").join("/") + ".lean")
+  const r = spawnSync(process.execPath, ["-e", "const b = Buffer.alloc(" + hungry[mod] + " * 1024 * 1024, 1); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, " + (process.env.FAKE_HOLD_MS || 4000) + "); process.exit(b.length ? 0 : 1)", "--", file])
+  process.exit(r.status === 0 ? 0 : 1)
+}
+const stem = path.basename(olean, ".olean")
+const pdir = path.join(path.dirname(olean), stem, "_frugal")
+fs.mkdirSync(pdir, { recursive: true })
+fs.writeFileSync(path.join(pdir, "p000001.olean"), "part1")
+fs.mkdirSync(path.dirname(olean), { recursive: true })
+fs.writeFileSync(olean, "frugal-olean")
+EOF
+chmod +x "$DEST/.lake/build/bin/frugal"
+`,
+)
+chmodSync(join(root, "scripts", "build-frugal.sh"), 0o755)
 writeFileSync(join(root, "sources.json"), JSON.stringify({ sources: { t: { repo: lib, commit, toolchain: TC, roots: ["Lib"] } } }))
 const names = Object.keys(files)
 writeFileSync(join(root, "data", "queue-t.json"), JSON.stringify(names.map((m, i) => ({ id: i + 1, name: m.toLowerCase(), sourcePath: `Lib/${m}.lean`, sourceLine: 1, status: "pending" }))))
@@ -258,6 +298,52 @@ check("a broken record of another library commit is ignored", statusOf().broken.
 writeFileSync(brokenMemo, JSON.stringify({ version: 1, broken: { "Lib.C": { error: "error: x" } } }))
 r = setup(["--phase", "build-status"])
 check("so is one that names no commit", statusOf().broken.length === 0, JSON.stringify(statusOf()))
+
+// 11. frugal OOM-only compile fallback: strictly off by default, gated to Lean v4.33-v4.34, never called on compile errors, rescues OOM-killed modules and unblocks importers
+{
+  const frugalCalls = () => (existsSync(join(tmp, "frugal-calls")) ? readFileSync(join(tmp, "frugal-calls"), "utf8").trim().split("\n").filter(Boolean) : [])
+  const setToolchain = (tc) => {
+    writeFileSync(join(bin, "elan"), `#!/bin/sh\necho "${tc} (default)"\n`)
+    chmodSync(join(bin, "elan"), 0o755)
+    writeFileSync(join(root, "sources.json"), JSON.stringify({ sources: { t: { repo: lib, commit, toolchain: tc, pinToolchain: true, roots: ["Lib"] } } }))
+  }
+  const freshFrugal = (tc) => {
+    fresh()
+    rmSync(brokenMemo, { force: true })
+    rmSync(join(tmp, "frugal-calls"), { force: true })
+    setToolchain(tc)
+  }
+
+  // 11a. default off on v4.33.0: stock behavior unchanged, frugal never called
+  freshFrugal("leanprover/lean4:v4.33.0")
+  r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700 }), EMISSARY_FAKE_FRUGAL: "1" })
+  check("frugal default off on v4.33.0: frugal is not called and too-big behavior is unchanged", r.status === 0 && frugalCalls().length === 0 && !existsSync(olean("C")) && !existsSync(olean("D")), out(r))
+
+  // 11b. unsupported toolchain (v4.35.0) with EMISSARY_FRUGAL_FALLBACK=1: cleanly skipped with log message
+  freshFrugal("leanprover/lean4:v4.35.0")
+  r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700 }), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
+  check("frugal on unsupported toolchain v4.35.0: skipped cleanly and recorded as too big", r.status === 0 && frugalCalls().length === 0 && /frugal fallback skipped for Lib\.C \(toolchain leanprover\/lean4:v4\.35\.0 is outside verified v4\.33-v4\.34\)/.test(r.stdout) && existsSync(memo), out(r))
+
+  // 11c. compile error alone (brokenAlone, no retryKill) on v4.33.0 with EMISSARY_FRUGAL_FALLBACK=1: frugal is NEVER called
+  freshFrugal("leanprover/lean4:v4.33.0")
+  r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 300 }), FAKE_ERROR_ALONE: JSON.stringify(["Lib.C"]), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
+  check("frugal is never invoked on a compile error without a solo watchdog kill", r.status === 0 && frugalCalls().length === 0 && existsSync(brokenMemo) && !existsSync(memo), out(r))
+
+  // 11d. watchdog kill in chunk AND watchdog kill in buildAlone on v4.33.0 (flt-anthropic) and v4.34.0-rc2 (tengoku): frugal rescues Lib.C and unblocks downstream importer Lib.D
+  for (const tc of ["leanprover/lean4:v4.33.0", "leanprover/lean4:v4.34.0-rc2"]) {
+    freshFrugal(tc)
+    r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700, "Lib.E": 700 }), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
+    check(`frugal rescues OOM-killed Lib.C and Lib.E on ${tc} and downstream importer Lib.D builds cleanly`, r.status === 0 && names.every((m) => existsSync(olean(m))) && existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "C", "_frugal", "p000001.olean")) && existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "E", "_frugal", "p000001.olean")), out(r))
+    check(`frugal ran once per OOM module on ${tc} with FRUGAL_MAX_MB=125 (500 / 4)`, frugalCalls().length === 2 && frugalCalls().slice().sort().join(",") === "Lib.C 125,Lib.E 125" && /trying frugal rolling-parts fallback/.test(r.stdout) && /Lib\.C compiled via frugal fallback/.test(r.stdout), `${frugalCalls().join(", ")}\n${r.stdout}`)
+    check(`rescued modules on ${tc} are not recorded in emissary-oom.json and build-status is complete with 0 toobig`, (!existsSync(memo) || Object.keys(JSON.parse(readFileSync(memo, "utf8")).toobig).length === 0) && /^complete=true$/m.test(setup(["--phase", "build-status"]).stdout) && /^toobig=0$/m.test(setup(["--phase", "build-status"]).stdout), "")
+  }
+
+  // 11e. watchdog kill inside frugal too: partial _frugal parts and .state files are cleaned up, and Lib.C falls through to toobig
+  freshFrugal("leanprover/lean4:v4.33.0")
+  r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700 }), FAKE_FRUGAL_HUNGRY: JSON.stringify({ "Lib.C": 750 }), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
+  const savedAfterFrugalOom = existsSync(memo) ? JSON.parse(readFileSync(memo, "utf8")) : null
+  check("when frugal itself exceeds the retry limit, watchdog stops it, cleans partial _frugal/.state files, and records toobig", r.status === 0 && frugalCalls().length === 1 && !existsSync(olean("C")) && !existsSync(olean("D")) && !existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "C", "_frugal")) && !existsSync(`${olean("C")}.state.1`) && savedAfterFrugalOom?.toobig?.["Lib.C"]?.peakMB >= 500, out(r))
+}
 
 rmSync(tmp, { recursive: true, force: true })
 process.exit(bad ? 1 : 0)

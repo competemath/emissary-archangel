@@ -13,7 +13,7 @@
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, CLOSURE_BIG_MODULES_DEFAULT, closureBudgetMs, closureRetryMs, CLOSURE_RETRY_FACTOR, CLOSURE_RETRY_MAX_MS, CLOSURE_BUDGET_DEFAULT_MS, BUILD_ATTEMPTS_DEFAULT, BUILD_ATTEMPTS_ESCALATED, ESCALATED_RETRY_MB, membersOf, ownKB, soloBuildMs, SOLO_BUILD_DEFAULT_MS, soloMax, SOLO_MAX_DEFAULT, SOLO_MAX_ESCALATED } from "./memory-rules.mjs"
+import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, CLOSURE_BIG_MODULES_DEFAULT, closureBudgetMs, closureRetryMs, CLOSURE_RETRY_FACTOR, CLOSURE_RETRY_MAX_MS, CLOSURE_BUDGET_DEFAULT_MS, BUILD_ATTEMPTS_DEFAULT, BUILD_ATTEMPTS_ESCALATED, ESCALATED_RETRY_MB, FRUGAL_MAX_MB_DEFAULT, frugalFallbackEnabled, frugalMaxMB, frugalSupportedToolchain, membersOf, ownKB, soloBuildMs, SOLO_BUILD_DEFAULT_MS, soloMax, SOLO_MAX_DEFAULT, SOLO_MAX_ESCALATED } from "./memory-rules.mjs"
 import { escalation, ESCALATE_RETRY_MB, ESCALATE_SWAP_GB, ESCALATE_SOLO_MINUTES } from "./setup-plan.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -163,6 +163,35 @@ check("the escalation settings are inside what a hosted runner and a job can do"
   { const odd = ["«a.b».C", "X.«c.d»", "Y.«e.f».«g.h»", "Lib.α"], ol = odd.flatMap(filesOf).join("\n"); check("modules with dotted «guillemet» components (their files are X/c.d.olean, with no guillemets) and Unicode names are found", odd.every((m) => JSON.stringify(membersOf(ol, new Set([pathOf(m)])).sort()) === JSON.stringify(wanted(m).sort())), odd.map((m) => `${m} -> ${pathOf(m)}`).join(" ")) }
   { const both = ["X.c", "X.«c.d»"], bl = both.flatMap(filesOf).join("\n"); check("a module and one whose path starts with its own (X/c and X/c.d): keeping X/c.d takes only its own files, keeping X/c may take both, never fewer", JSON.stringify(membersOf(bl, new Set(["X/c.d"])).sort()) === JSON.stringify(wanted("X.«c.d»").sort()) && wanted("X.c").every((f) => membersOf(bl, new Set(["X/c"])).includes(f)), "") }
   check("neighbouring names (A, A_b, AB, A.B, Ab) are told apart", JSON.stringify(membersOf(near, new Set(["A"])).sort()) === JSON.stringify(wanted("A").sort()) && JSON.stringify(membersOf(near, new Set(["A/B"])).sort()) === JSON.stringify(wanted("A.B").sort()), "")
+  {
+    const rollListing = [
+      ...filesOf("A"),
+      ".lake/build/lib/lean/A/_frugal/p000001.olean",
+      ".lake/build/lib/lean/A/_frugal/p000002.olean.server",
+      ...filesOf("A.B"),
+      ".lake/build/lib/lean/A/B/_frugal/p000001.olean",
+      ".lake/build/lib/lean/A/B/_frugal/p000001.olean.hash",
+      ...filesOf("A.C"),
+      ".lake/build/lib/lean/A/C/_frugal/p000001.olean",
+    ].join("\n")
+    const gotA = membersOf(rollListing, new Set(["A"])).sort()
+    const wantA = [...wanted("A"), ".lake/build/lib/lean/A/_frugal/p000001.olean", ".lake/build/lib/lean/A/_frugal/p000002.olean.server"].sort()
+    const gotAB = membersOf(rollListing, new Set(["A/B"])).sort()
+    const wantAB = [...wanted("A.B"), ".lake/build/lib/lean/A/B/_frugal/p000001.olean", ".lake/build/lib/lean/A/B/_frugal/p000001.olean.hash"].sort()
+    check("membersOf keeps frugal rolling-part .olean files (_frugal/p*.olean*) for kept modules only", JSON.stringify(gotA) === JSON.stringify(wantA) && JSON.stringify(gotAB) === JSON.stringify(wantAB), `${JSON.stringify(gotAB)} != ${JSON.stringify(wantAB)}`)
+    const noRoll = (l, k) => {
+      const out = []
+      for (const line of l.split("\n")) {
+        const m = /^\.lake\/build\/(?:lib\/lean|ir)\/(.+)$/.exec(line.replace(/^\.\//, ""))
+        if (!m || line.endsWith(".setup.json")) continue
+        const parts = m[1].split("/")
+        const last = parts.pop()
+        for (let i = last.indexOf("."); i > 0; i = last.indexOf(".", i + 1)) if (k.has([...parts, last.slice(0, i)].join("/"))) { out.push(line); break }
+      }
+      return out
+    }
+    check("mutant: a membersOf that drops _frugal rolling-part files is caught", JSON.stringify(noRoll(rollListing, new Set(["A/B"])).sort()) !== JSON.stringify(wantAB), "")
+  }
   const brokenRules = {
     "setup.json files are restored too": (l, k) => { const out = []; for (const line of l.split("\n")) { const m = /^\.lake\/build\/(?:lib\/lean|ir)\/(.+)$/.exec(line); if (!m) continue; const parts = m[1].split("/"); const last = parts.pop(); if (k.has([...parts, last.split(".")[0]].join("/"))) out.push(line) } return out },
     "a module is matched by prefix (A takes A_b)": (l, k) => l.split("\n").filter((line) => [...k].some((x) => line.includes(`/${x}`))),
@@ -189,6 +218,7 @@ check("the escalation settings are inside what a hosted runner and a job can do"
   check("a chunk is tried BUILD_ATTEMPTS times (the rule's number), not a fixed 4, and the solo cap is the rule's", /const BUILD_ATTEMPTS = buildAttempts\(\)/.test(src) && /attempt < BUILD_ATTEMPTS; attempt\+\+/.test(src) && /const SOLO_MAX = soloMax\(\)/.test(src) && !/attempt < 4/.test(src), "")
   check("the available-memory guard reads /proc/meminfo through availableFrom, counting swap only when the job said so (EMISSARY_COUNT_SWAP=1)", /availableFrom\(readFileSync\("\/proc\/meminfo", "utf8"\), COUNT_SWAP\)/.test(src) && /const COUNT_SWAP = process\.env\.EMISSARY_COUNT_SWAP === "1"/.test(src), "")
   check("the process footprint watchdog reads /proc/<pid>/status through ownKB, not raw VmRSS", /ownKB\(st\)/.test(src) && !/kb\("VmRSS"\)/.test(src), "")
+  check("the frugal fallback is gated by frugalFallbackEnabled and frugalSupportedToolchain, and runs only after retryKill", /const FRUGAL_FALLBACK = frugalFallbackEnabled\(\)/.test(src) && /frugalSupportedToolchain\(src\.toolchain\)/.test(src) && /frugalMaxMB\(RETRY_FOOTPRINT_MB\)/.test(src) && src.indexOf("if (!retryKill)") > 0 && src.indexOf("await buildWithFrugal(m)") > src.indexOf("if (!retryKill)"), "")
 }
 
 // ---- closureRetryMs / closureBudgetMs: a closure that ran out of time alone gets one longer try while the job's budget holds it (flt-anthropic, 6 Nov 2026: 86 top-of-proof modules "failed") ----
@@ -300,6 +330,69 @@ check("every broken version was caught", caught === Object.keys(mutants).length,
     const caught = cases.some(([, status, want]) => fn(status) !== want)
     check(`ownKB: broken version "${name}" is caught`, caught, "")
   }
+}
+
+// ---- frugalFallbackEnabled / frugalSupportedToolchain / frugalMaxMB: OOM-only compile fallback rules ----
+{
+  const tcCases = [
+    ["leanprover/lean4:v4.33.0", true],
+    ["leanprover/lean4:v4.33.1", true],
+    ["leanprover/lean4:v4.34.0-rc2", true],
+    ["leanprover/lean4:v4.34.0", true],
+    [" leanprover/lean4:v4.33.0 ", true],
+    ["leanprover/lean4:v4.29.1", false],
+    ["leanprover/lean4:v4.32.0", false],
+    ["leanprover/lean4:v4.35.0", false],
+    ["leanprover/lean4:v4.330.0", false],
+    ["leanprover/lean4:v4.33.0-nightly", false],
+    ["leanprover/lean4:v4.33.0-nightly-2026-10-01", false],
+    ["leanprover/lean4:v4.33.0-dev", false],
+    ["leanprover/lean4:v4.33.0-rc2.extra", false],
+    ["leanprover/lean4:v4.34.0-rc", false],
+    ["leanprover/lean4:v4.33.0; rm -rf /", false],
+    ["v4.33.0", false],
+    ["", false],
+    [null, false],
+    [undefined, false],
+  ]
+  check("frugalSupportedToolchain: accepts Lean v4.33.x and v4.34.x only", tcCases.every(([tc, want]) => frugalSupportedToolchain(tc) === want), "")
+
+  const flagCases = [
+    [{}, false],
+    [{ EMISSARY_FRUGAL_FALLBACK: "" }, false],
+    [{ EMISSARY_FRUGAL_FALLBACK: "0" }, false],
+    [{ EMISSARY_FRUGAL_FALLBACK: "false" }, false],
+    [{ EMISSARY_FRUGAL_FALLBACK: "TRUE" }, false],
+    [{ EMISSARY_FRUGAL_FALLBACK: "yes" }, false],
+    [{ EMISSARY_FRUGAL_FALLBACK: "1" }, true],
+    [{ EMISSARY_FRUGAL_FALLBACK: "true" }, true],
+    [{ EMISSARY_FRUGAL_FALLBACK: " true " }, true],
+  ]
+  check("frugalFallbackEnabled: off by default, enabled only for '1' or 'true'", flagCases.every(([env, want]) => frugalFallbackEnabled(env) === want), "")
+
+  const mbCases = [
+    [14336, {}, 2500],
+    [57344, {}, 2500],
+    [8000, {}, 2000],
+    [500, {}, 125],
+    [100, {}, 64],
+    [0, {}, 2500],
+    [14336, { FRUGAL_MAX_MB: "1800" }, 1800],
+    [14336, { FRUGAL_MAX_MB: "0" }, 2500],
+    [14336, { FRUGAL_MAX_MB: "-5" }, 2500],
+    [14336, { FRUGAL_MAX_MB: "99999" }, 2500],
+    [14336, { FRUGAL_MAX_MB: "abc" }, 2500],
+  ]
+  check(`frugalMaxMB: defaults to min(${FRUGAL_MAX_MB_DEFAULT}, retry/4) >= 64, honoring valid FRUGAL_MAX_MB`, FRUGAL_MAX_MB_DEFAULT === 2500 && mbCases.every(([lim, env, want]) => frugalMaxMB(lim, env) === want), "")
+
+  const brokenFrugal = {
+    "accepts any v4 toolchain": () => tcCases.every(([tc, want]) => (typeof tc === "string" && /^leanprover\/lean4:v4\./.test(tc)) === want),
+    "accepts prefix v4.330": () => tcCases.every(([tc, want]) => (typeof tc === "string" && tc.startsWith("leanprover/lean4:v4.33")) === want),
+    "accepts arbitrary pre-release suffixes": () => tcCases.every(([tc, want]) => (typeof tc === "string" && /^leanprover\/lean4:v4\.(?:33|34)\.\d+(?:-[0-9A-Za-z.]+)?$/.test(tc.trim())) === want),
+    "enabled by default": () => flagCases.every(([env, want]) => (env.EMISSARY_FRUGAL_FALLBACK !== "0") === want),
+    "unbounded frugalMaxMB on 57 GB swap round": () => mbCases.every(([lim, , want]) => Math.floor((lim || 14336) / 4) === want),
+  }
+  for (const [name, fn] of Object.entries(brokenFrugal)) check(`frugal rules: broken version "${name}" is caught`, !fn(), "")
 }
 
 process.exit(bad ? 1 : 0)

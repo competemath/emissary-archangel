@@ -30,6 +30,7 @@
 //   --phase finish                  writes setup.json from the exports and the shard records, once every module
 //                                   is exported or recorded as failed by a shard that finished
 import { execFile, execFileSync, spawn } from "node:child_process"
+import { createHash } from "node:crypto"
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync, readdirSync, statSync } from "node:fs"
 import os from "node:os"
 import { basename, dirname, join, relative, resolve } from "node:path"
@@ -39,7 +40,7 @@ import { promisify } from "node:util"
 import { collectTools, exporterAction, mergeTools, patchFingerprint, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
 import { bisectItems } from "./bisect.mjs"
 import { repairPins } from "./pinned-deps.mjs"
-import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, closureBudgetMs, closureRetryMs, membersOf, ownKB, soloBuildMs, soloMax, stormKills, stormTripped } from "./memory-rules.mjs"
+import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, closureBudgetMs, closureRetryMs, frugalFallbackEnabled, frugalMaxMB, frugalSupportedToolchain, membersOf, ownKB, soloBuildMs, soloMax, stormKills, stormTripped } from "./memory-rules.mjs"
 
 const x = promisify(execFile)
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -143,6 +144,7 @@ const CI_RECORD = join(EXPORTS, "setup.ci.json")
 const TC_SLUG = src.toolchain.replace(/[^A-Za-z0-9.-]+/g, "_")
 const L4E_DIR = join(APP_ROOT, "infra", "lean4export", TC_SLUG)
 const L4E_BIN = join(L4E_DIR, ".lake", "build", "bin", "lean4export")
+const FRUGAL_FALLBACK = frugalFallbackEnabled()
 const CLOSURE_LEAN = join(APP_ROOT, "scripts", "corpus-closure-batch.lean")
 const SETUP_JSON = join(INFRA, "setup.json")
 mkdirSync(INFRA, { recursive: true })
@@ -790,6 +792,60 @@ async function buildAlone(m) {
   return existsSync(oleanOf(m))
 }
 
+function frugalFingerprint() {
+  const h = createHash("sha256")
+  h.update(`toolchain:${src.toolchain}\n`)
+  for (const rel of ["scripts/build-frugal.sh", "scripts/frugal/Frugal.lean", "scripts/frugal/frugal_text.cpp", "scripts/frugal/lakefile.lean"]) {
+    const p = join(APP_ROOT, rel)
+    if (!existsSync(p)) return null
+    h.update(`${rel}\0`)
+    h.update(readFileSync(p))
+    h.update("\0")
+  }
+  return h.digest("hex").slice(0, 12)
+}
+
+async function ensureFrugal() {
+  const dir = join(APP_ROOT, "infra", "frugal", src.toolchain.replace(/[^A-Za-z0-9.-]+/g, "_"))
+  const bin = join(dir, ".lake", "build", "bin", "frugal")
+  const mark = join(dir, ".frugal-sha")
+  const current = frugalFingerprint()
+  const recorded = existsSync(mark) ? readFileSync(mark, "utf8").trim() : null
+  if (existsSync(bin) && (!current || recorded === current)) return bin
+  if (existsSync(dir) && recorded && current && recorded !== current) {
+    log(`frugal at ${dir} was built from an older version: rebuilding`)
+    rmSync(dir, { recursive: true, force: true })
+  }
+  const r = await run("bash", [join(APP_ROOT, "scripts", "build-frugal.sh"), src.toolchain, dir], { timeoutMs: 30 * 60 * 1000 })
+  if (r.code !== 0 || !existsSync(bin)) {
+    log(`WARNING: frugal build failed for ${src.toolchain} (exit ${r.code}): ${r.tail.slice(-400)}`)
+    return null
+  }
+  if (current) writeAtomic(mark, `${current}\n`)
+  return bin
+}
+
+const FRUGAL_JOB_FILE = join(REPO, ".lake", "build", "emissary-frugal-job.json")
+
+async function buildWithFrugal(m) {
+  const bin = await ensureFrugal()
+  if (!bin) return false
+  const olean = oleanOf(m)
+  const srcRel = [...SRCDIRS.map((d) => `${d}/${pathOfModule(m)}`), pathOfModule(m)].find((p) => sourceInside(REPO, p, existsSync)) || pathOfModule(m)
+  const maxMB = frugalMaxMB(RETRY_FOOTPRINT_MB)
+  mkdirSync(dirname(FRUGAL_JOB_FILE), { recursive: true })
+  writeAtomic(FRUGAL_JOB_FILE, JSON.stringify({ frugal_bin: bin, module: m, olean, src_file: srcRel, max_mb: maxMB }))
+  footprintLimit = RETRY_FOOTPRINT_MB
+  try {
+    const r = await run("python3", [join(APP_ROOT, "scripts", "frugal", "lake_module.py")], { cwd: REPO, timeoutMs: SOLO_BUILD_MS })
+    if (r.code !== 0) log(`WARNING: frugal build of ${m} exited ${r.code}`)
+    return r.code === 0 && existsSync(olean)
+  } finally {
+    footprintLimit = baseFootprint
+    rmSync(FRUGAL_JOB_FILE, { force: true })
+  }
+}
+
 async function build(modules) {
   const hasMathlib = await mathlibCache()
   // Only the modules that carry entries (and, through lake, what they import).
@@ -820,10 +876,10 @@ async function build(modules) {
         rescued = true
         continue
       }
-      avoid.add(m)
       const retryKill = oomKilled.get(m)
       oomKilled.delete(m)
       if (!retryKill) {
+        avoid.add(m)
         // failed alone, but not killed: a compile error or a timeout, not memory. Not written down as too big (that would block its importers for good). An error in its own file means it does
         // not compile at this commit, and the probe at the end of the round never reaches a module left out here (aintlib, 9 Nov 2026: ModularCurves.EllipticCurve.ProjectiveSpaceTwist).
         const err = brokenAlone(aloneResult, pathOfModule(m), SRCDIRS, OWN)
@@ -838,7 +894,24 @@ async function build(modules) {
         blocker = blockedBy(avoid, modules)
         continue
       }
-      const peak = Math.max(k.mb, retryKill.mb)
+      let peak = Math.max(k.mb, retryKill.mb)
+      if (FRUGAL_FALLBACK) {
+        if (!frugalSupportedToolchain(src.toolchain)) {
+          log(`memory: frugal fallback skipped for ${m} (toolchain ${src.toolchain} is outside verified v4.33-v4.34)`)
+        } else {
+          log(`memory: ${m} exceeded ${RETRY_FOOTPRINT_MB} MB alone (killed at ${peak} MB); trying frugal rolling-parts fallback`)
+          if (await buildWithFrugal(m)) {
+            oomKilled.delete(m)
+            log(`memory: ${m} compiled via frugal fallback`)
+            rescued = true
+            continue
+          }
+          const frugalKill = oomKilled.get(m)
+          oomKilled.delete(m)
+          if (frugalKill) peak = Math.max(peak, frugalKill.mb)
+        }
+      }
+      avoid.add(m)
       toobig.set(m, { peakMB: peak, capMB: RETRY_FOOTPRINT_MB })
       saveOom(toobig)
       blocker = blockedBy(avoid, modules)
