@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import copy
+import io
+import json
 from pathlib import Path
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 BUMP_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BUMP_DIR))
@@ -23,7 +27,7 @@ def make_clean_intake(enabled: bool = True, paused: bool = False) -> dict:
             "paused": paused,
             "max_concurrent_sources": 1,
             "max_daily_dispatches": 2,
-            "default_target": "sandbox",
+            "default_target": "prod",
         },
         "sources": {
             "flt-anthropic": {
@@ -33,10 +37,10 @@ def make_clean_intake(enabled: bool = True, paused: bool = False) -> dict:
                 "commit": FLT_COMMIT,
                 "retry_nonce": 0,
                 "options": {
-                    "frugal_fallback": "auto",
-                    "per_module_export": "on",
-                    "split_check": "auto",
-                    "heavy_swap_gb": 48,
+                    "frugal_fallback": "off",
+                    "per_module_export": "off",
+                    "split_check": "off",
+                    "heavy_swap_gb": 0,
                     "parts_size": 300,
                     "only_modules": [],
                 },
@@ -54,6 +58,7 @@ def make_clean_world() -> dict:
         "tengoku_ingested": {},
         "open_prs": [],
         "active_runs": [],
+        "active_runner_jobs": 0,
         "recent_cannon_dispatches_24h": 0,
         "ledgers": {},
         "emissary_sources": {
@@ -86,6 +91,7 @@ def make_clean_world() -> dict:
             },
         },
         "setup_completed_sources": set(),
+        "workflow_inputs": copy.deepcopy(cp.DEFAULT_WORKFLOW_INPUTS),
     }
 
 
@@ -114,16 +120,18 @@ class TestCannonPoll(unittest.TestCase):
         self.assertFalse(ch5.go)
         self.assertIn("self-bump is reserved", ch5.reason)
 
-    def test_channel_1_vetoes_alone_when_already_in_tengoku_main(self) -> None:
+    def test_channel_1_vetoes_alone_when_already_in_tengoku_main_and_supports_partial_only_modules(self) -> None:
         intake = make_clean_intake(enabled=True, paused=False)
         world = make_clean_world()
-        world["tengoku_ingested"]["flt-anthropic"] = {"commit": FLT_COMMIT}
+        world["tengoku_ingested"]["flt-anthropic"] = {
+            "commit": FLT_COMMIT,
+            "modules": ["Definitions.Def_AbstractHeckeOperator"],
+        }
 
         flt = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
         self.assertFalse(flt.fire)
-        votes = {v.channel: v.go for v in flt.votes}
         self.assertEqual(
-            votes,
+            {v.channel: v.go for v in flt.votes},
             {
                 "ch1_tengoku_main": False,
                 "ch2_open_prs": True,
@@ -133,16 +141,35 @@ class TestCannonPoll(unittest.TestCase):
             },
         )
 
-    def test_channel_2_vetoes_alone_when_pr_is_open(self) -> None:
+        # When setup is completed (`bump-sharded.yml`) and `only_modules` targets an unmerged module, Channel 1 votes GO;
+        # once that module is present in `manifest.jsonl`, Channel 1 vetoes.
+        world["setup_completed_sources"] = {"flt-anthropic"}
+        intake["sources"]["flt-anthropic"]["options"]["only_modules"] = ["Theorems.Thm_fermat_last_theorem"]
+        flt_ext = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
+        self.assertTrue(flt_ext.fire)
+        self.assertEqual(flt_ext.action, "bump-sharded.yml")
+
+        world["tengoku_ingested"]["flt-anthropic"]["modules"].append("Theorems.Thm_fermat_last_theorem")
+        flt_done = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
+        self.assertFalse(flt_done.fire)
+        self.assertFalse(next(v for v in flt_done.votes if v.channel == "ch1_tengoku_main").go)
+
+    def test_channel_2_vetoes_alone_when_pr_is_open_without_prefix_collision(self) -> None:
         intake = make_clean_intake(enabled=True, paused=False)
         world = make_clean_world()
-        world["open_prs"] = [{"repo": "competemath/tengoku", "number": 921, "title": "intake: flt-anthropic part 1/12", "headRefName": "intake/flt-anthropic-1"}]
+        # A PR for `flt` must NOT false-veto `flt-anthropic`!
+        world["open_prs"] = [{"repo": "competemath/tengoku", "number": 500, "title": "intake: flt part 1", "headRefName": "intake/flt-1"}]
+        flt_clean = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
+        self.assertTrue(flt_clean.fire)
 
+        # A PR for `flt-anthropic` vetoes Channel 2 alone.
+        world["open_prs"].append(
+            {"repo": "competemath/tengoku", "number": 921, "title": "extend: flt-anthropic part 20", "headRefName": "extend/flt-anthropic-20"}
+        )
         flt = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
         self.assertFalse(flt.fire)
-        votes = {v.channel: v.go for v in flt.votes}
         self.assertEqual(
-            votes,
+            {v.channel: v.go for v in flt.votes},
             {
                 "ch1_tengoku_main": True,
                 "ch2_open_prs": False,
@@ -152,7 +179,7 @@ class TestCannonPoll(unittest.TestCase):
             },
         )
 
-    def test_channel_3_vetoes_alone_on_pause_active_job_concurrency_or_daily_budget(self) -> None:
+    def test_channel_3_vetoes_alone_on_pause_active_job_headroom_concurrency_or_daily_budget(self) -> None:
         # 3a: Global pause
         intake_paused = make_clean_intake(enabled=True, paused=True)
         flt_paused = self._decision_for(cp.evaluate_poll(intake_paused, make_clean_world()), "flt-anthropic")
@@ -176,8 +203,44 @@ class TestCannonPoll(unittest.TestCase):
         self.assertFalse(flt_run.fire)
         self.assertFalse(next(v for v in flt_run.votes if v.channel == "ch3_runner_and_budget").go)
 
-        # 3c: Second ready source in the same tick is vetoed by `max_concurrent_sources = 1`
+        # 3c: Multi-shard run consuming >= 12 active runner jobs (even though len(active_runs) == 1!)
+        world_jobs = make_clean_world()
+        world_jobs["active_runs"] = [{"workflowName": "independent-check", "displayTitle": "independent-check main"}]
+        world_jobs["active_runner_jobs"] = cp.MAX_ACTIVE_ORG_JOBS
+        flt_jobs = self._decision_for(cp.evaluate_poll(intake, world_jobs), "flt-anthropic")
+        self.assertFalse(flt_jobs.fire)
+        self.assertEqual(
+            {v.channel: v.go for v in flt_jobs.votes},
+            {
+                "ch1_tengoku_main": True,
+                "ch2_open_prs": True,
+                "ch3_runner_and_budget": False,
+                "ch4_ledger": True,
+                "ch5_registration_and_caps": True,
+            },
+        )
+        self.assertIn("active/queued jobs", next(v for v in flt_jobs.votes if v.channel == "ch3_runner_and_budget").reason)
+
+        # 3d: 24h daily dispatch budget reached (`recent_cannon_dispatches_24h == max_daily_dispatches`)
+        world_daily = make_clean_world()
+        world_daily["recent_cannon_dispatches_24h"] = 2
+        flt_daily = self._decision_for(cp.evaluate_poll(intake, world_daily), "flt-anthropic")
+        self.assertFalse(flt_daily.fire)
+        self.assertEqual(
+            {v.channel: v.go for v in flt_daily.votes},
+            {
+                "ch1_tengoku_main": True,
+                "ch2_open_prs": True,
+                "ch3_runner_and_budget": False,
+                "ch4_ledger": True,
+                "ch5_registration_and_caps": True,
+            },
+        )
+        self.assertIn("24h dispatch budget reached", next(v for v in flt_daily.votes if v.channel == "ch3_runner_and_budget").reason)
+
+        # 3e: Even if `intake.json` requests `max_concurrent_sources = 2`, server-side `HARD_MAX_CONCURRENT_SOURCES = 1` blocks a second source
         intake_two = make_clean_intake(enabled=True, paused=False)
+        intake_two["global"]["max_concurrent_sources"] = 2
         intake_two["sources"]["pfr"] = copy.deepcopy(intake_two["sources"]["flt-anthropic"])
         intake_two["sources"]["pfr"]["commit"] = SECOND_COMMIT
         decs_two = cp.evaluate_poll(intake_two, make_clean_world())
@@ -201,7 +264,6 @@ class TestCannonPoll(unittest.TestCase):
             "updated_at": "2026-12-25T00:00:00Z",
         }
 
-        # Day 2 tick with identical commit + options + retry_nonce=0 -> Channel 4 vetoes alone!
         flt_locked = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
         self.assertFalse(flt_locked.fire)
         self.assertEqual(
@@ -215,53 +277,138 @@ class TestCannonPoll(unittest.TestCase):
             },
         )
 
-        # Maintainer increments `retry_nonce` to 1 -> Channel 4 unlocks!
         intake["sources"]["flt-anthropic"]["retry_nonce"] = 1
         flt_retried = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
         self.assertTrue(flt_retried.fire)
 
-        # Once ledger records `succeeded` at `FLT_COMMIT`, bumping `retry_nonce` does NOT refire!
-        world["ledgers"]["flt-anthropic"]["status"] = "succeeded"
+        world["ledgers"]["flt-anthropic"]["status"] = "completed"
         flt_done = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
         self.assertFalse(flt_done.fire)
 
-    def test_channel_5_vetoes_alone_on_unregistered_source_commit_drift_or_cap_breach(self) -> None:
-        # 5a: Hardcoded server-side cap breach (`heavy_swap_gb = 128 > 64`)
-        intake_cap = make_clean_intake(enabled=True, paused=False)
-        intake_cap["sources"]["flt-anthropic"]["options"]["heavy_swap_gb"] = 128
-        flt_cap = self._decision_for(cp.evaluate_poll(intake_cap, make_clean_world()), "flt-anthropic")
-        self.assertFalse(flt_cap.fire)
-        self.assertEqual(
-            {v.channel: v.go for v in flt_cap.votes},
-            {
-                "ch1_tengoku_main": True,
-                "ch2_open_prs": True,
-                "ch3_runner_and_budget": True,
-                "ch4_ledger": True,
-                "ch5_registration_and_caps": False,
-            },
-        )
+    def test_channel_5_vetoes_alone_on_unregistered_source_commit_drift_cap_breach_or_unsupported_workflow_option(self) -> None:
+        # 5a: Hardcoded server-side cap breach (`parts_size = 501 > 500` and `heavy_swap_gb = 128 > 64`)
+        for field, bad_val in (("heavy_swap_gb", 128), ("parts_size", 501), ("parts_size", 0)):
+            intake_cap = make_clean_intake(enabled=True, paused=False)
+            world_bump = make_clean_world()
+            world_bump["setup_completed_sources"] = {"flt-anthropic"}
+            intake_cap["sources"]["flt-anthropic"]["options"][field] = bad_val
+            flt_cap = self._decision_for(cp.evaluate_poll(intake_cap, world_bump), "flt-anthropic")
+            self.assertFalse(flt_cap.fire)
+            self.assertEqual(
+                {v.channel: v.go for v in flt_cap.votes},
+                {
+                    "ch1_tengoku_main": True,
+                    "ch2_open_prs": True,
+                    "ch3_runner_and_budget": True,
+                    "ch4_ledger": True,
+                    "ch5_registration_and_caps": False,
+                },
+            )
 
-        # 5b: Commit in `dead-drop` differs from signed `sources.json` commit
+        # 5b: Option that the target workflow's `workflow_dispatch.inputs` cannot yet honor is fail-closed vetoed
+        intake_unsup = make_clean_intake(enabled=True, paused=False)
+        intake_unsup["sources"]["flt-anthropic"]["options"]["per_module_export"] = "on"
+        flt_unsup = self._decision_for(cp.evaluate_poll(intake_unsup, make_clean_world()), "flt-anthropic")
+        self.assertFalse(flt_unsup.fire)
+        self.assertIn("not yet accepted by setup-auto.yml inputs", next(v for v in flt_unsup.votes if v.channel == "ch5_registration_and_caps").reason)
+
+        # Once the workflow declares `per_module_export` in `workflow_inputs`, Channel 5 votes GO and `build_dispatch_command` forwards it!
+        world_with_input = make_clean_world()
+        world_with_input["workflow_inputs"]["setup-auto.yml"].add("per_module_export")
+        flt_sup = self._decision_for(cp.evaluate_poll(intake_unsup, world_with_input), "flt-anthropic")
+        self.assertTrue(flt_sup.fire)
+        cmd = cp.build_dispatch_command(flt_sup, intake_unsup, workflow_inputs=world_with_input["workflow_inputs"])
+        self.assertIn("per_module_export=on", cmd)
+        self.assertIn("dry_run=false", cmd)
+
+        # 5c: Commit drift & missing Tengoku registry
         intake_drift = make_clean_intake(enabled=True, paused=False)
         intake_drift["sources"]["flt-anthropic"]["commit"] = "f" * 40
-        flt_drift = self._decision_for(cp.evaluate_poll(intake_drift, make_clean_world()), "flt-anthropic")
-        self.assertFalse(flt_drift.fire)
-        self.assertFalse(next(v for v in flt_drift.votes if v.channel == "ch5_registration_and_caps").go)
+        self.assertFalse(self._decision_for(cp.evaluate_poll(intake_drift, make_clean_world()), "flt-anthropic").fire)
 
-        # 5c: Registered in emissary-archangel but missing from tengoku `schemas/sources.json`
         world_missing_tg = make_clean_world()
         del world_missing_tg["tengoku_registry"]["corpora"]["flt-anthropic"]
         flt_no_tg = self._decision_for(cp.evaluate_poll(make_clean_intake(True, False), world_missing_tg), "flt-anthropic")
         self.assertFalse(flt_no_tg.fire)
         self.assertIn("tengoku schemas/sources.json", next(v for v in flt_no_tg.votes if v.channel == "ch5_registration_and_caps").reason)
 
+    def test_dispatch_decision_and_execute_mode_forward_bump_sharded_options_and_write_running_ledger_lock(self) -> None:
+        intake = make_clean_intake(enabled=True, paused=False)
+        intake["sources"]["flt-anthropic"]["options"]["heavy_swap_gb"] = 48
+        intake["sources"]["flt-anthropic"]["options"]["parts_size"] = 250
+        intake["sources"]["flt-anthropic"]["options"]["only_modules"] = ["Theorems.Thm_fermat_last_theorem"]
+        world = make_clean_world()
+        world["setup_completed_sources"] = {"flt-anthropic"}
+
+        flt = self._decision_for(cp.evaluate_poll(intake, world), "flt-anthropic")
+        self.assertTrue(flt.fire)
+        self.assertEqual(flt.action, "bump-sharded.yml")
+
+        # Missing `DEAD_DROP_LEDGER_TOKEN` fails closed BEFORE `gh workflow run` is ever invoked!
+        with mock.patch("subprocess.run") as m_run:
+            with self.assertRaises(RuntimeError):
+                cp.dispatch_decision(flt, intake, workflow_inputs=world["workflow_inputs"], ledger_token="")
+            m_run.assert_not_called()
+
+        # With `DEAD_DROP_LEDGER_TOKEN`, writes `running` lock to `dead-drop/ledger/flt-anthropic.json`, then dispatches `bump-sharded.yml`
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs):
+            recorded_cmds.append(cmd)
+            if "contents/ledger/flt-anthropic.json?ref=main" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 404: Not Found")
+            if "-X" in cmd and "PUT" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"content":{"sha":"new"}}', stderr="")
+            if cmd[:4] == ["gh", "workflow", "run", "bump-sharded.yml"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            dispatched_cmd = cp.dispatch_decision(
+                flt,
+                intake,
+                workflow_inputs=world["workflow_inputs"],
+                ledger_token="ghs_test_scoped",
+            )
+
+        self.assertEqual(
+            dispatched_cmd,
+            [
+                "gh",
+                "workflow",
+                "run",
+                "bump-sharded.yml",
+                "-R",
+                "competemath/emissary-archangel",
+                "-f",
+                "key=flt-anthropic",
+                "-f",
+                "parts=250",
+                "-f",
+                "heavy=swap_gb=48;only_modules=Theorems.Thm_fermat_last_theorem",
+            ],
+        )
+        self.assertEqual(len(recorded_cmds), 3)
+        self.assertIn("PUT", recorded_cmds[1])
+
+        # Also exercise `main(["--execute"])` end-to-end
+        with (
+            mock.patch.object(cp, "load_live_world", return_value=(intake, world)),
+            mock.patch.object(cp, "dispatch_decision", return_value=dispatched_cmd) as m_disp,
+            mock.patch("sys.stdout", new_callable=io.StringIO) as buf,
+        ):
+            rc = cp.main(["--emissary-root", ".", "--execute"])
+        self.assertEqual(rc, 0)
+        m_disp.assert_called_once()
+        out = json.loads(buf.getvalue())
+        self.assertFalse(out["dry_run"])
+        self.assertEqual(out["fired"], ["flt-anthropic"])
+
     def test_every_channel_fails_closed_when_telemetry_is_missing(self) -> None:
         intake = make_clean_intake(enabled=True, paused=False)
         empty_world: dict = {}
         flt = self._decision_for(cp.evaluate_poll(intake, empty_world), "flt-anthropic")
         self.assertFalse(flt.fire)
-        # Every single channel that depends on external telemetry must vote False (VETO), never True!
         for vote in flt.votes:
             self.assertFalse(vote.go, f"{vote.channel} failed open on missing telemetry: {vote}")
 

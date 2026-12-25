@@ -32,16 +32,22 @@ jobs:
     permissions:
       actions: write
       contents: read
+      pull-requests: read
     env:
       GH_TOKEN: ${{ github.token }}
+      DEAD_DROP_LEDGER_TOKEN: ${{ secrets.DEAD_DROP_LEDGER_TOKEN }}
       DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run != 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           filter: blob:none
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
-            scripts/bump
-            data/exports
+            /scripts/bump/
+            /sources.json
+            /.github/workflows/setup-auto.yml
+            /.github/workflows/bump-sharded.yml
+            /data/exports/*/setup.ci.json
           persist-credentials: false
       - name: Evaluate 5-channel anti-refire gate against competemath/dead-drop
         run: |
