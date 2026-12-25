@@ -34,9 +34,14 @@ _NODE_UNICODE_CHECK_JS = (
 )
 
 
-def _fallback_python_plain(comp: str) -> bool:
+def is_plain_lean_ident(comp: str) -> bool:
+    """In-process Lean identifier check (`Name.toString` inside NDJSON declaration names; never spawns a subprocess)."""
     if not comp:
         return False
+    if comp.isascii():
+        return bool(_ASCII_PLAIN_RE.fullmatch(comp))
+    return _fallback_python_plain(comp)
+def _fallback_python_plain(comp: str) -> bool:
     c0 = comp[0]
     if not (c0 == "_" or unicodedata.category(c0).startswith("L")):
         return False
@@ -150,6 +155,8 @@ def export_library(libs: list[str], roots: list[str], exporter: str, out_dir: st
     for parts, full_path in discovered:
         module = escaped_module_of_parts(parts)
         files.setdefault(module, full_path)
+    discovered.clear()
+    del discovered
 
     missing = [r for r in roots if r not in files]
     if missing:

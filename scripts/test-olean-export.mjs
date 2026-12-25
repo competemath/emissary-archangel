@@ -272,6 +272,14 @@ check("stock scripts/patch-lean4export.py matches pinned SHA-256 digest (byte-fo
         ) === JSON.stringify(["Demo.Main"]),
     )
 
+    // 1b. Unreadable `.exporter-mode` path (e.g., a directory where `existsSync` is true but `readFileSync` throws EISDIR) -> returns false instead of throwing
+    mkdirSync(markPath, { recursive: true })
+    check(
+      "provenance cache: unreadable .exporter-mode (EISDIR) returns false cleanly instead of throwing",
+      !exportsProvenanceMatches(markPath, "per-module"),
+    )
+    rmSync(markPath, { recursive: true, force: true })
+
     // 2. Mismatched `.exporter-mode` (`off` from a prior stock run) -> must regenerate
     writeFileSync(markPath, "off\n")
     check(

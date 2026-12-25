@@ -26,10 +26,10 @@ import sys
 from typing import Any
 
 if __package__:
-    from .export_modules import classify_non_ascii_components, escaped_module_of_parts, is_plain_component
+    from .export_modules import classify_non_ascii_components, escaped_module_of_parts, is_plain_lean_ident
 else:
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-    from export_modules import classify_non_ascii_components, escaped_module_of_parts, is_plain_component
+    from export_modules import classify_non_ascii_components, escaped_module_of_parts, is_plain_lean_ident
 
 FRUGAL_PART_RE = re.compile(r"^p\d+$")
 TRUE_INTRO_NODE = ("s", ("s", None, "True"), "intro")
@@ -88,7 +88,7 @@ def lean_name_to_str(node: tuple[Any, ...] | None) -> str:
             comps.append(str(val))
         else:
             s = str(val)
-            if not escape or "»" in s or is_plain_component(s):
+            if not escape or "»" in s or is_plain_lean_ident(s):
                 comps.append(s)
             else:
                 comps.append(f"«{s}»")
@@ -1112,6 +1112,8 @@ def run_gate2_pipeline(
             unescaped_to_parts.setdefault(".".join(parts), parts)
             log_name = escaped_module_of_parts(logical_parts(parts))
             logical_to_phys.setdefault(log_name, []).append(parts)
+        discovered_phys.clear()
+        del discovered_phys, seen_phys
     else:
         # Pre-populated cache mode (for unit tests without a Lean binary): read `<Mod>.ndjson` (+ optional `<Mod>.summary.json`) in cache_dir.
         for fn in sorted(os.listdir(cache_real)):

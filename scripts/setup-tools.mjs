@@ -241,9 +241,14 @@ export function oleanExportAction({ binExists, gate2Batchable, recorded, current
 }
 
 // Check whether `data/exports/<key>/.exporter-mode` matches `expectedMode` (e.g. "per-module").
+// Read errors (directory, race deletion, EACCES) cleanly return `false` so exports regenerate instead of aborting setup.
 export function exportsProvenanceMatches(exporterModeMarkPath, expectedMode = "per-module") {
   if (!exporterModeMarkPath || !existsSync(exporterModeMarkPath)) return false
-  return readFileSync(exporterModeMarkPath, "utf8").trim() === expectedMode
+  try {
+    return readFileSync(exporterModeMarkPath, "utf8").trim() === expectedMode
+  } catch {
+    return false
+  }
 }
 
 // Determine which built modules must be (re)exported under `EMISSARY_PER_MODULE_EXPORT=on`:
