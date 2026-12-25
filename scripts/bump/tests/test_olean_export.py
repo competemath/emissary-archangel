@@ -294,12 +294,12 @@ class TestOleanExport(unittest.TestCase):
             b3 = NdjsonBuilder()
             w3 = b3.const(b3.dotted("Root.Widget"))
             b3.add_def(b3.dotted("Root.rightVal"), w3, b3.const(b3.dotted("Root.Widget.mk")))
-            # A partial helper in Root.Right: must be skipped in .ndjson
-            b3.add_def(b3.dotted("Root.partialHelper"), w3, b3.const(b3.dotted("Root.rightVal")), safety="partial")
-            # A compiler-generated `._unsafe_rec` def (`safety == "unsafe"`): stock lean4export on v4.34.0-rc2
-            # emits it into .ndjson, so Gate2Stitcher must retain it for 0-diff parity!
+            # An `unsafe def` helper in Root.Right: skipped by stock `dumpConstant` (`!exportUnsafe`) and Gate2Stitcher
+            b3.add_def(b3.dotted("Root.unsafeHelper"), w3, b3.const(b3.dotted("Root.rightVal")), safety="unsafe")
+            # A compiler-generated `._unsafe_rec` def (`safety == "partial"` in Lean 4 `Declaration.lean`):
+            # stock `lean4export --only-listed` emits it into .ndjson, so Gate2Stitcher retains it for 0-diff parity!
             unsafe_rec_n = b3.name("_private", "Root", "Right", 0, "Root", "rightVal", "_unsafe_rec")
-            b3.add_def(unsafe_rec_n, w3, b3.const(b3.dotted("Root.rightVal")), safety="unsafe")
+            b3.add_def(unsafe_rec_n, w3, b3.const(b3.dotted("Root.rightVal")), safety="partial")
             (cache / "Root.Right.ndjson").write_text(b3.text(), encoding="utf-8")
 
             # Module 4: Root.Top (theorem whose statement mentions Root.leftVal and whose PROOF mentions Root.rightVal + unsafe_rec)
@@ -313,25 +313,25 @@ class TestOleanExport(unittest.TestCase):
             b4.add_thm(b4.dotted("Root.main_thm"), stmt, heavy_proof)
             (cache / "Root.Top.ndjson").write_text(b4.text(), encoding="utf-8")
 
-            # Module 5: Root.OnlyPartial (only a partial def -> names.json written, no .ndjson written)
+            # Module 5: Root.OnlyUnsafe (only an `unsafe def` -> names.json written, no .ndjson written)
             b5 = NdjsonBuilder()
             s5 = b5.sort(0)
-            b5.add_def(b5.dotted("Root.loop"), s5, s5, safety="partial")
-            (cache / "Root.OnlyPartial.ndjson").write_text(b5.text(), encoding="utf-8")
+            b5.add_def(b5.dotted("Root.unsafeOnly"), s5, s5, safety="unsafe")
+            (cache / "Root.OnlyUnsafe.ndjson").write_text(b5.text(), encoding="utf-8")
 
             rep = ege.run_gate2_pipeline(
                 lib_dirs=[],
                 cache_dir=str(cache),
                 out_dir=str(out),
-                targets=["Root.Top", "Root.OnlyPartial"],
+                targets=["Root.Top", "Root.OnlyUnsafe"],
                 roots=["Root"],
                 closure_scope="roots",
                 from_cache_only=True,
             )
             self.assertEqual(rep["exported"], 1)
-            self.assertEqual(rep["empty_declarations"], ["Root.OnlyPartial"])
-            self.assertTrue((out / "Root.OnlyPartial.names.json").is_file())
-            self.assertFalse((out / "Root.OnlyPartial.ndjson").exists())
+            self.assertEqual(rep["empty_declarations"], ["Root.OnlyUnsafe"])
+            self.assertTrue((out / "Root.OnlyUnsafe.names.json").is_file())
+            self.assertFalse((out / "Root.OnlyUnsafe.ndjson").exists())
 
             names_top = json.loads((out / "Root.Top.names.json").read_text(encoding="utf-8"))
             want_names = {
@@ -357,7 +357,7 @@ class TestOleanExport(unittest.TestCase):
             self.assertIn("Root.Widget.mk", sigs)
             self.assertIn("Root.Widget.rec", sigs)
             self.assertIn("_private.Root.Right.0.Root.rightVal._unsafe_rec", sigs)
-            self.assertNotIn("Root.partialHelper", sigs)
+            self.assertNotIn("Root.unsafeHelper", sigs)
             for kind, body, cnames in pm_top.decls:
                 if "Root.main_thm" in cnames:
                     self.assertEqual(kind, "thm")

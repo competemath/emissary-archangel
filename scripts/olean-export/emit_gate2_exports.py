@@ -628,7 +628,9 @@ class Gate2Stitcher:
         kind, body, cnames = pm.decls[decl_idx]
         if any(cn in self.emitted_consts for cn in cnames):
             return
-        if kind == "def" and body.get("safety") == "partial":
+        if kind == "def" and body.get("safety") == "unsafe":
+            return
+        if kind in ("axiom", "opaque") and body.get("isUnsafe", False):
             return
 
         for cn in cnames:
@@ -1410,8 +1412,8 @@ def run_gate2_pipeline(
                 cname, ready = work.pop()
                 if cname not in listed_set or cname in stitcher.emitted_consts:
                     continue
-                is_part, _ = const_flags.get(cname, (False, False))
-                if is_part:
+                _, is_uns = const_flags.get(cname, (False, False))
+                if is_uns:
                     continue
                 p = const_to_phys_parts.get(cname)
                 if p is None:

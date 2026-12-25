@@ -60,9 +60,10 @@ def exportOne (files : Array System.FilePath) (elideThmValues : Bool := false) (
       modify fun st => { st with elideThmValues := true }
     dumpMetadata
     for c in mod.constNames do
-      -- `partial` helpers are not part of the logic and no kernel takes them; stock lean4export never
-      -- reaches them either (unsafe ones are already skipped by `dumpConstant`)
-      if (consts[c]?.map (·.isPartial)).getD false then continue
+      -- `--batch` (for nanoda/splitter, elideThmValues=false) skips `partial` helpers; `--gate2-batch`
+      -- (elideThmValues=true) retains `partial` defs (`._unsafe_rec` has `safety == .partial`) to match
+      -- stock `lean4export --only-listed` and Gate 2's `ReplayCore`, while `dumpConstant` skips `isUnsafe`.
+      if !elideThmValues && (consts[c]?.map (·.isPartial)).getD false then continue
       modify (fun st => { st with noMDataExprs := {} })
       dumpConstant c
   return parts.map (·.2)
