@@ -37,7 +37,7 @@ import { basename, dirname, join, relative, resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { collectTools, exporterAction, mergeTools, oleanExportAction, patchFingerprint, resolvePerModuleExportMode, selectExporterForTools, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
+import { PLAIN_COMPONENT, collectTools, exporterAction, exportsProvenanceMatches, mergeTools, modulesNeedingPerModuleExport, oleanExportAction, patchFingerprint, resolvePerModuleExportMode, selectExporterForTools, brokenLine, errorLineKeeper, brokenAlone, sourceInside, retrying, rootOfRepoPath, transientDownload } from "./setup-tools.mjs"
 import { bisectItems } from "./bisect.mjs"
 import { repairPins } from "./pinned-deps.mjs"
 import { aloneFirstMs, availableFrom, buildAttempts, closureBigModules, closureBudgetMs, closureRetryMs, frugalFallbackEnabled, frugalMaxMB, frugalSupportedToolchain, membersOf, ownKB, soloBuildMs, soloMax, stormKills, stormTripped } from "./memory-rules.mjs"
@@ -290,8 +290,7 @@ function runToFile(cmd, args, outPath, { cwd = APP_ROOT, timeoutMs = 4 * 3600 * 
 }
 // A path component that is not a plain identifier (formal-conjectures' arXiv directories,
 // `Arxiv/1102.4662/`) is a module-name component only when written `«1102.4662»`: Lean reads
-// `A.1102.4662.C` as four components and the import fails. Same rule both ways.
-const PLAIN_COMPONENT = /^[\p{L}_][\p{L}\p{N}_'!?]*$/u
+// `A.1102.4662.C` as four components and the import fails. Same rule both ways (shared via setup-tools.mjs).
 const moduleOfPath = (p) =>
   p
     .replace(/\.lean$/, "")
@@ -1100,10 +1099,14 @@ async function closures(modules) {
   const unbuilt = new Set(modules.filter((m) => !existsSync(oleanOf(m))))
   if (unbuilt.size) log(`closures: ${unbuilt.size} modules have no .olean — skipped: ${[...unbuilt].slice(0, 6).join(", ")}${unbuilt.size > 6 ? ", …" : ""}`)
   if (PER_MODULE_EXPORT === "on") {
-    const provenanceOk = existsSync(EXPORTER_MODE_MARK) && readFileSync(EXPORTER_MODE_MARK, "utf8").trim() === "per-module"
-    const need = modules.filter(
-      (m) => !unbuilt.has(m) && (!provenanceOk || !existsSync(join(EXPORTS, `${m}.names.json`)) || !existsSync(join(EXPORTS, `${m}.ndjson`))),
-    )
+    const provenanceOk = exportsProvenanceMatches(EXPORTER_MODE_MARK, "per-module")
+    const need = modulesNeedingPerModuleExport({
+      modules,
+      isBuilt: (m) => !unbuilt.has(m),
+      exportsDir: EXPORTS,
+      exporterModeMarkPath: EXPORTER_MODE_MARK,
+      requireNames: true,
+    })
     if (!need.length) return log("closures (per-module olean-export=on): all present")
     if (!provenanceOk) log("closures (per-module olean-export=on): regenerating built modules to guarantee per-module provenance")
     log(`closures+exports (per-module olean-export=on): ${need.length} built module(s), one .olean at a time`)
@@ -1241,8 +1244,13 @@ async function exports(modules) {
   const failed = []
   const brokenHere = loadBroken()
   if (PER_MODULE_EXPORT === "on") {
-    const provenanceOk = existsSync(EXPORTER_MODE_MARK) && readFileSync(EXPORTER_MODE_MARK, "utf8").trim() === "per-module"
-    const pendingBuilt = modules.filter((m) => (!provenanceOk || !existsSync(join(EXPORTS, `${m}.ndjson`))) && existsSync(oleanOf(m)))
+    const pendingBuilt = modulesNeedingPerModuleExport({
+      modules,
+      isBuilt: (m) => existsSync(oleanOf(m)),
+      exportsDir: EXPORTS,
+      exporterModeMarkPath: EXPORTER_MODE_MARK,
+      requireNames: false,
+    })
     if (pendingBuilt.length) {
       log(`exports (per-module olean-export=on): stitching ${pendingBuilt.length} remaining built module(s)`)
       await runPerModuleExport(pendingBuilt, { outDir: EXPORTS, closureScope: "roots", required: true })

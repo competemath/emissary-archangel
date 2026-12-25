@@ -23,29 +23,16 @@ import os
 import re
 import subprocess
 import sys
-import unicodedata
 from typing import Any
+
+if __package__:
+    from .export_modules import classify_non_ascii_components, escaped_module_of_parts, is_plain_component
+else:
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    from export_modules import classify_non_ascii_components, escaped_module_of_parts, is_plain_component
 
 FRUGAL_PART_RE = re.compile(r"^p\d+$")
 TRUE_INTRO_NODE = ("s", ("s", None, "True"), "intro")
-
-
-def is_plain_component(comp: str) -> bool:
-    """Match setup-source.mjs `PLAIN_COMPONENT = /^[\\p{L}_][\\p{L}\\p{N}_'!?]*$/u`."""
-    if not comp:
-        return False
-    c0 = comp[0]
-    if not (c0 == "_" or unicodedata.category(c0).startswith("L")):
-        return False
-    for ch in comp[1:]:
-        cat = unicodedata.category(ch)
-        if not (cat.startswith(("L", "N")) or ch in "_'!?"):
-            return False
-    return True
-
-
-def escaped_module_of_parts(parts: tuple[str, ...] | list[str]) -> str:
-    return ".".join(p if is_plain_component(p) else f"«{p}»" for p in parts)
 
 
 def unescaped_parts_of_module(mod: str) -> tuple[str, ...]:
@@ -1096,6 +1083,8 @@ def run_gate2_pipeline(
     logical_to_phys: dict[str, list[tuple[str, ...]]] = {}
 
     if not from_cache_only:
+        discovered_phys: list[tuple[tuple[str, ...], list[str]]] = []
+        seen_phys: set[tuple[str, ...]] = set()
         for ld in lib_dirs:
             ld_real = os.path.realpath(ld)
             if not os.path.isdir(ld_real):
@@ -1108,17 +1097,21 @@ def run_gate2_pipeline(
                     parts = tuple(rel_no_ext.split(os.sep))
                     if len(parts) >= 2 and parts[-2] == "_frugal" and parts[-1] == "slice":
                         continue
-                    if parts in phys_files:
+                    if parts in seen_phys:
                         continue
+                    seen_phys.add(parts)
                     base = os.path.join(dirpath, fn)
                     extra = [p for p in (base + ".server", base + ".private") if os.path.isfile(p)]
-                    if len(extra) == 1:
-                        raise SystemExit(f"emit_gate2_exports: {escaped_module_of_parts(parts)} has only one of .olean.server / .olean.private")
-                    phys_files[parts] = [base] + extra
-                    escaped_to_parts.setdefault(escaped_module_of_parts(parts), parts)
-                    unescaped_to_parts.setdefault(".".join(parts), parts)
-                    log_name = escaped_module_of_parts(logical_parts(parts))
-                    logical_to_phys.setdefault(log_name, []).append(parts)
+                    discovered_phys.append((parts, [base] + extra))
+        classify_non_ascii_components(seg for parts, _ in discovered_phys for seg in parts)
+        for parts, full_files in discovered_phys:
+            if len(full_files) == 2:
+                raise SystemExit(f"emit_gate2_exports: {escaped_module_of_parts(parts)} has only one of .olean.server / .olean.private")
+            phys_files[parts] = full_files
+            escaped_to_parts.setdefault(escaped_module_of_parts(parts), parts)
+            unescaped_to_parts.setdefault(".".join(parts), parts)
+            log_name = escaped_module_of_parts(logical_parts(parts))
+            logical_to_phys.setdefault(log_name, []).append(parts)
     else:
         # Pre-populated cache mode (for unit tests without a Lean binary): read `<Mod>.ndjson` (+ optional `<Mod>.summary.json`) in cache_dir.
         for fn in sorted(os.listdir(cache_real)):

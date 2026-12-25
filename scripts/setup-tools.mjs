@@ -6,6 +6,7 @@
 //   collectTools({ exec, env, nodeVersion, toolchain, l4eDir, patchRecorded })  -> { lean, lake, elan, lean4export, node, runnerImage }
 //   mergeTools([tools, ...])                                                  -> the same shape; a field the inputs disagree on holds every value, " | " apart
 import { createHash } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
 export const TOOL_FIELDS = ["lean", "lake", "elan", "lean4export", "node", "runnerImage"]
@@ -182,6 +183,10 @@ export function errorLineKeeper() {
   }
 }
 
+// Shared plain-identifier rule used by `setup-source.mjs` and `scripts/olean-export/*.py`
+// so filesystem path components map to identical Lean guillemet-escaped module names everywhere.
+export const PLAIN_COMPONENT = /^[\p{L}_][\p{L}\p{N}_'!?]*$/u
+
 // Why a module built alone did not build, if it is a fault of its own file. A build that ran out of its time limit (exit 124) says nothing: it may have printed an error and might have finished with more time.
 export function brokenAlone(result, path, srcdirs, own = null) {
   return result.code === 124 ? null : brokenLine(path, srcdirs, `${result.errors}\n${result.tail}`, own)
@@ -196,11 +201,12 @@ export function parsePerModuleExportMode(raw) {
   return PER_MODULE_EXPORT_MODES.includes(v) ? v : null
 }
 
-// Per-module olean-export requires Lean >= v4.15 (readModuleDataParts / Export.lean layout).
-// Toolchains below v4.15 cleanly route back to stock export (`off`).
+// Per-module olean-export requires Lean >= v4.15 (readModuleDataParts / Export.lean layout)
+// on a full release or release-candidate (`-rcN`) toolchain string.
+// Toolchains below v4.15, nightly builds, or malformed strings cleanly route back to stock export (`off`).
 export function oleanExportSupportedToolchain(tc) {
   if (typeof tc !== "string") return false
-  const m = tc.trim().match(/(?:^|:)v(\d+)\.(\d+)\.\d+/)
+  const m = tc.trim().match(/^(?:leanprover\/lean4:)?v(\d+)\.(\d+)\.\d+(?:-rc\d+)?$/)
   if (!m) return false
   const major = Number(m[1]), minor = Number(m[2])
   return major > 4 || (major === 4 && minor >= 15)
@@ -232,4 +238,24 @@ export function oleanExportAction({ binExists, gate2Batchable, recorded, current
   if (!gate2Batchable) return "rebuild-clean"
   if (typeof recorded === "string" && recorded.trim() && current && recorded.trim() !== current) return "rebuild-clean"
   return "reuse"
+}
+
+// Check whether `data/exports/<key>/.exporter-mode` matches `expectedMode` (e.g. "per-module").
+export function exportsProvenanceMatches(exporterModeMarkPath, expectedMode = "per-module") {
+  if (!exporterModeMarkPath || !existsSync(exporterModeMarkPath)) return false
+  return readFileSync(exporterModeMarkPath, "utf8").trim() === expectedMode
+}
+
+// Determine which built modules must be (re)exported under `EMISSARY_PER_MODULE_EXPORT=on`:
+// reuses cached `.names.json` / `.ndjson` ONLY when `.exporter-mode` matches `"per-module"`;
+// regenerates all built modules whenever `.exporter-mode` is missing or records another mode (e.g. `"off"`).
+export function modulesNeedingPerModuleExport({ modules, isBuilt, exportsDir, exporterModeMarkPath, requireNames = true }) {
+  const provenanceOk = exportsProvenanceMatches(exporterModeMarkPath, "per-module")
+  return modules.filter((m) => {
+    if (!isBuilt(m)) return false
+    if (!provenanceOk) return true
+    if (requireNames && !existsSync(join(exportsDir, `${m}.names.json`))) return true
+    if (!existsSync(join(exportsDir, `${m}.ndjson`))) return true
+    return false
+  })
 }

@@ -7,14 +7,17 @@ set -euo pipefail
 TC=${1:-leanprover/lean4:v4.34.0-rc2}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEST=${2:-$ROOT/infra/olean-export}
+if ! [[ "$TC" =~ ^(leanprover/lean4:)?v([0-9]+)\.([0-9]+)\.[0-9]+(-rc[0-9]+)?$ ]]; then
+  echo "olean-export requires a release or -rc Lean >= v4.15 toolchain (got $TC)"; exit 2
+fi
+major=${BASH_REMATCH[2]}; minor=${BASH_REMATCH[3]}
+if ! { [ "$major" -gt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -ge 15 ]; }; }; then
+  echo "olean-export requires Lean >= v4.15 (got $TC)"; exit 2
+fi
 [ -d "$DEST/.git" ] || git clone -q https://github.com/leanprover/lean4export "$DEST"
 cd "$DEST"
 git fetch -q --all 2>/dev/null || true
 git checkout -q -- . 2>/dev/null || true   # discard earlier patch edits before switching commits
-mm=$(echo "$TC" | sed -E 's/.*v([0-9]+\.[0-9]+).*/\1/'); major=${mm%%.*}; minor=${mm##*.}
-if ! { [ "$major" -gt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -ge 15 ]; }; }; then
-  echo "olean-export requires Lean >= v4.15 (got $TC)"; exit 2
-fi
 c=""; used=""
 for h in $(git log --format=%h --all -- lean-toolchain); do
   if [ "$(git show "$h:lean-toolchain" 2>/dev/null | tr -d '[:space:]')" = "$TC" ]; then c=$h; used=$minor; break; fi

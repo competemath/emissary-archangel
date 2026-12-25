@@ -7,7 +7,10 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   PER_MODULE_EXPORT_MODES,
+  PLAIN_COMPONENT,
   collectTools,
+  exportsProvenanceMatches,
+  modulesNeedingPerModuleExport,
   oleanExportAction,
   oleanExportSupportedToolchain,
   parsePerModuleExportMode,
@@ -48,14 +51,23 @@ check(
 
 // Toolchain support floor (>= v4.15) & mode resolution
 check(
-  "oleanExportSupportedToolchain requires Lean >= v4.15 and rejects older or malformed toolchains",
+  "oleanExportSupportedToolchain requires full release or -rcN Lean >= v4.15 and rejects older, nightly, or malformed toolchains",
   oleanExportSupportedToolchain("leanprover/lean4:v4.15.0") &&
     oleanExportSupportedToolchain("leanprover/lean4:v4.34.0-rc2") &&
     oleanExportSupportedToolchain("leanprover/lean4:v4.35.0") &&
+    oleanExportSupportedToolchain("v4.15.0-rc1") &&
     oleanExportSupportedToolchain("leanprover/lean4:v5.0.0") &&
     !oleanExportSupportedToolchain("leanprover/lean4:v4.14.0") &&
     !oleanExportSupportedToolchain("leanprover/lean4:v4.3.0") &&
     !oleanExportSupportedToolchain("leanprover/lean4:v3.51.1") &&
+    !oleanExportSupportedToolchain("leanprover/lean4:nightly-2026-01-01") &&
+    !oleanExportSupportedToolchain("leanprover/lean4:nightly-2026-01-01:v4.34.0") &&
+    !oleanExportSupportedToolchain("foo/leanprover/lean4:v4.34.0") &&
+    !oleanExportSupportedToolchain("prefix:v4.34.0") &&
+    !oleanExportSupportedToolchain("leanprover/lean4:v4.34.0-extra") &&
+    !oleanExportSupportedToolchain("leanprover/lean4:v4.34.0-beta1") &&
+    !oleanExportSupportedToolchain("v4.34.0+dirty") &&
+    !oleanExportSupportedToolchain("leanprover/lean4:v4.34.0 garbage") &&
     !oleanExportSupportedToolchain("") &&
     !oleanExportSupportedToolchain(null),
 )
@@ -234,12 +246,98 @@ check("stock scripts/patch-lean4export.py matches pinned SHA-256 digest (byte-fo
   }
 }
 
+// Behavioral tests for `.exporter-mode` cache reuse vs regeneration AND shared V8 Unicode component escaping.
+{
+  const tmp = mkdtempSync(join(tmpdir(), "olean-export-provenance-"))
+  try {
+    const exportsDir = join(tmp, "exports")
+    const markPath = join(exportsDir, ".exporter-mode")
+    mkdirSync(exportsDir, { recursive: true })
+    writeFileSync(join(exportsDir, "Demo.Main.names.json"), "{}")
+    writeFileSync(join(exportsDir, "Demo.Main.ndjson"), "{}\n")
+    writeFileSync(join(exportsDir, "Demo.Partial.names.json"), "{}")
+
+    // 1. Missing `.exporter-mode` marker -> must regenerate even when `.names.json` + `.ndjson` exist
+    check(
+      "provenance cache: missing .exporter-mode triggers regeneration of existing exports",
+      !exportsProvenanceMatches(markPath, "per-module") &&
+        JSON.stringify(
+          modulesNeedingPerModuleExport({
+            modules: ["Demo.Main", "Demo.Unbuilt"],
+            isBuilt: (m) => m !== "Demo.Unbuilt",
+            exportsDir,
+            exporterModeMarkPath: markPath,
+            requireNames: true,
+          }),
+        ) === JSON.stringify(["Demo.Main"]),
+    )
+
+    // 2. Mismatched `.exporter-mode` (`off` from a prior stock run) -> must regenerate
+    writeFileSync(markPath, "off\n")
+    check(
+      "provenance cache: mismatched .exporter-mode ('off') triggers regeneration under per-module=on",
+      !exportsProvenanceMatches(markPath, "per-module") &&
+        JSON.stringify(
+          modulesNeedingPerModuleExport({
+            modules: ["Demo.Main"],
+            isBuilt: () => true,
+            exportsDir,
+            exporterModeMarkPath: markPath,
+            requireNames: true,
+          }),
+        ) === JSON.stringify(["Demo.Main"]),
+    )
+
+    // 3. Matching `.exporter-mode` (`per-module`) -> reuses complete exports and schedules only incomplete modules
+    writeFileSync(markPath, "per-module\n")
+    check(
+      "provenance cache: matching .exporter-mode ('per-module') reuses complete exports and exports only missing files",
+      exportsProvenanceMatches(markPath, "per-module") &&
+        JSON.stringify(
+          modulesNeedingPerModuleExport({
+            modules: ["Demo.Main", "Demo.Partial", "Demo.Unbuilt"],
+            isBuilt: (m) => m !== "Demo.Unbuilt",
+            exportsDir,
+            exporterModeMarkPath: markPath,
+            requireNames: true,
+          }),
+        ) === JSON.stringify(["Demo.Partial"]),
+    )
+
+    // 4. Shared V8 Unicode PLAIN_COMPONENT parity between setup-tools.mjs and export_modules.py / emit_gate2_exports.py
+    const samples = [
+      ["Arxiv", "1102.4662", "Main"],
+      ["Foo'?", "Bar!"],
+      ["Algèbre", "100%", "α_1", "𞤀𞤤𞤬𞤢"],
+    ]
+    const jsEscaped = samples.map((parts) => parts.map((c) => (PLAIN_COMPONENT.test(c) ? c : `«${c}»`)).join("."))
+    const pyOut = execFileSync(
+      "python3",
+      [
+        "-c",
+        "import json, sys; sys.path.insert(0, sys.argv[1]); from export_modules import classify_non_ascii_components, escaped_module_of_parts; samples = json.loads(sys.argv[2]); classify_non_ascii_components(c for p in samples for c in p); print(json.dumps([escaped_module_of_parts(p) for p in samples]))",
+        join(here, "olean-export"),
+        JSON.stringify(samples),
+      ],
+      { encoding: "utf8" },
+    )
+    check(
+      "shared Unicode PLAIN_COMPONENT: export_modules.py matches setup-source.mjs across ASCII, guillemet, and newer Unicode scripts",
+      JSON.stringify(JSON.parse(pyOut.trim())) === JSON.stringify(jsEscaped),
+      { py: JSON.parse(pyOut.trim()), js: jsEscaped },
+    )
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
 const setupSrc = readFileSync(join(here, "setup-source.mjs"), "utf8")
 check(
-  "setup-source.mjs caches olean-export separately under infra/olean-export/<TC_SLUG> and tracks .exporter-mode provenance",
+  "setup-source.mjs caches olean-export separately under infra/olean-export/<TC_SLUG> and delegates provenance checks to modulesNeedingPerModuleExport",
   /join\(APP_ROOT, "infra", "olean-export", TC_SLUG\)/.test(setupSrc) &&
     /join\(APP_ROOT, "infra", "lean4export", TC_SLUG\)/.test(setupSrc) &&
     /EXPORTER_MODE_MARK = join\(EXPORTS, "\.exporter-mode"\)/.test(setupSrc) &&
+    /modulesNeedingPerModuleExport\(/.test(setupSrc) &&
     /resolvePerModuleExportMode\(/.test(setupSrc) &&
     /selectExporterForTools\(/.test(setupSrc),
 )

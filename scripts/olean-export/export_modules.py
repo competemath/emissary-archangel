@@ -11,16 +11,30 @@ scripts/olean-export/patch_lean4export.py; `--jobs` of them run side by side, ea
 share of the modules one at a time.
 """
 import argparse
+from collections.abc import Iterable
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import unicodedata
+from urllib.parse import quote
+
+_ASCII_PLAIN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'!?]*$")
+_NON_ASCII_PLAIN_CACHE: dict[str, bool] = {}
+_SETUP_TOOLS_MJS = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "setup-tools.mjs"))
+_NODE_UNICODE_CHECK_JS = (
+    "import { readFileSync } from 'node:fs';"
+    "const payload = JSON.parse(readFileSync(0, 'utf8'));"
+    "const mod = await import(payload.moduleUrl);"
+    "const out = {};"
+    "for (const s of payload.items) out[s] = mod.PLAIN_COMPONENT.test(s);"
+    "process.stdout.write(JSON.stringify(out));"
+)
 
 
-def is_plain_component(comp: str) -> bool:
-    """Match setup-source.mjs `PLAIN_COMPONENT = /^[\\p{L}_][\\p{L}\\p{N}_'!?]*$/u`."""
+def _fallback_python_plain(comp: str) -> bool:
     if not comp:
         return False
     c0 = comp[0]
@@ -31,6 +45,46 @@ def is_plain_component(comp: str) -> bool:
         if not (cat.startswith(("L", "N")) or ch in "_'!?"):
             return False
     return True
+
+
+def classify_non_ascii_components(components: Iterable[str]) -> None:
+    """Batch-classify non-ASCII path segments via `setup-tools.mjs`'s `PLAIN_COMPONENT` on Node's V8 runtime
+    so Python and Node never diverge across Unicode versions before indexing paths."""
+    pending = sorted({c for c in components if c and not c.isascii() and c not in _NON_ASCII_PLAIN_CACHE})
+    if not pending:
+        return
+    if os.path.isfile(_SETUP_TOOLS_MJS):
+        module_url = "file://" + quote(_SETUP_TOOLS_MJS)
+        try:
+            proc = subprocess.run(
+                ["node", "--input-type=module", "-e", _NODE_UNICODE_CHECK_JS],
+                input=json.dumps({"moduleUrl": module_url, "items": pending}),
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+            verdicts = json.loads(proc.stdout)
+            for comp in pending:
+                _NON_ASCII_PLAIN_CACHE[comp] = bool(verdicts.get(comp, False))
+            return
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    for comp in pending:
+        _NON_ASCII_PLAIN_CACHE[comp] = _fallback_python_plain(comp)
+
+
+def is_plain_component(comp: str) -> bool:
+    """Match setup-source.mjs `PLAIN_COMPONENT = /^[\\p{L}_][\\p{L}\\p{N}_'!?]*$/u` using shared V8 Unicode properties."""
+    if not comp:
+        return False
+    if comp.isascii():
+        return bool(_ASCII_PLAIN_RE.fullmatch(comp))
+    cached = _NON_ASCII_PLAIN_CACHE.get(comp)
+    if cached is not None:
+        return cached
+    classify_non_ascii_components((comp,))
+    return _NON_ASCII_PLAIN_CACHE[comp]
 
 
 def escaped_module_of_parts(parts: list[str] | tuple[str, ...]) -> str:
@@ -75,7 +129,7 @@ def export_library(libs: list[str], roots: list[str], exporter: str, out_dir: st
     exe = _validate_executable(exporter)
 
     # Every compiled module on disk (the first directory that has a module wins, as on a search path).
-    files: dict[str, str] = {}
+    discovered: list[tuple[list[str], str]] = []
     for lib in libs:
         lib_real = os.path.realpath(lib)
         if not os.path.isdir(lib_real):
@@ -89,8 +143,13 @@ def export_library(libs: list[str], roots: list[str], exporter: str, out_dir: st
                 # Ignore transient frugal slice scratch modules if any were left behind.
                 if len(parts) >= 2 and parts[-2] == "_frugal" and parts[-1] == "slice":
                     continue
-                module = escaped_module_of_parts(parts)
-                files.setdefault(module, os.path.join(dirpath, n))
+                discovered.append((parts, os.path.join(dirpath, n)))
+
+    classify_non_ascii_components(seg for parts, _ in discovered for seg in parts)
+    files: dict[str, str] = {}
+    for parts, full_path in discovered:
+        module = escaped_module_of_parts(parts)
+        files.setdefault(module, full_path)
 
     missing = [r for r in roots if r not in files]
     if missing:
