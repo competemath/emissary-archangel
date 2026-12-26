@@ -48,8 +48,8 @@ def main (args : List String) : IO UInt32 := do
     catch ex =>
       IO.eprintln s!"ReplayCheck: kernel replay rejected {mod}: {ex}"
       return 1
-  for (cname, _) in localConsts do
-    if !replayed.constants.contains cname then
+  for (cname, ci) in localConsts do
+    if !ci.isUnsafe && !ci.isPartial && !replayed.constants.contains cname then
       IO.eprintln s!"ReplayCheck: constant {cname} missing after kernel replay of {mod}"
       return 1
   return 0

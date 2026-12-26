@@ -1624,7 +1624,7 @@ where
     | .case tid x xty cs => .case tid x xty (cs.map fun
         | .ctor info b => .ctor info (retargetBody b)
         | .default b => .default (retargetBody b))
-    | b => b
+    | b@(.ret _) | b@(.jmp ..) | b@(.unreachable) => b
 else
 /-- On Lean <= v4.37, `IR.Expr.fap`/`pap` carry no module name, so nothing needs retargeting. -/
 def retargetIRModule (env : Environment) (_oldMod _newMod : Name) : Environment := env
