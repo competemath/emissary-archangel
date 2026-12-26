@@ -49,7 +49,7 @@ HEAVY_DEFAULTS = {
     "colab_patch": "",
 }
 EVO_BRANCH_RE = re.compile(r"^(?:main|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
-COLAB_PATCH_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}$")
+COLAB_PATCH_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}(?:@[0-9a-f]{64})?$")
 MAX_BUILD_TIMEOUT_MIN = 170  # the shard job has 345 minutes; its setup and Gate 2 come out of them
 
 
@@ -87,7 +87,7 @@ def parse_heavy(raw: str) -> dict:
                 raise ValueError(f"heavy: target_branch must be main or evolution/v4.XX.Y, not {v[:40]!r}")
         elif k == "colab_patch":
             if v != "" and not COLAB_PATCH_RE.fullmatch(v):
-                raise ValueError(f"heavy: colab_patch must be <bump_id>/<key>, not {v[:40]!r}")
+                raise ValueError(f"heavy: colab_patch must be <bump_id>/<key>[@<sha256>], not {v[:80]!r}")
         else:
             if len(v) > 60000 or re.search(r"[\s;&|<>()`$\"\\*]", v):
                 raise ValueError("heavy: only_modules is a comma list of module names, without spaces or shell characters")

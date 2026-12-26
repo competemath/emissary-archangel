@@ -645,6 +645,12 @@ class TestCannonPoll(unittest.TestCase):
         self.assertIn("target_toolchain=leanprover/lean4:v4.37.1", cmd)
         self.assertIn("preservation_floor_bps=9999", cmd)
 
+        # Channel 1 fails closed when tengoku main toolchain lookup failed (None / empty)
+        world["tengoku_main_toolchain"] = None
+        dec_missing_tc = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertFalse(dec_missing_tc.fire)
+        self.assertFalse(next(v for v in dec_missing_tc.votes if v.channel == "ch1_tengoku_main").go)
+
         # Channel 1 vetoes once tengoku main is already on v4.37.1
         world["tengoku_main_toolchain"] = "leanprover/lean4:v4.37.1"
         dec_done = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")

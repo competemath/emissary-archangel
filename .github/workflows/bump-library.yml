@@ -118,7 +118,11 @@ jobs:
           # scripts/bump/tolerant_build.py: every module goes through the toolchain's own frontend and its olean is written even
           # when the file has errors (a failing proof costs that declaration, not the module and everything downstream);
           # modules whose source and imports are unchanged since the last round are not rebuilt
-          build() { python3 scripts/bump/tolerant_build.py --lib lib --roots "$ROOTS" --log "build-$1.log" --report "tb-$1.json" --jobs 4 --cache lib/.bump-cache --frugal-fallback "$FRUGAL_FALLBACK"; python3 scripts/trial-library-build.py analyze lib "$KEY" "pass-$1" "build-$1.log" | grep -E "^- (Modules|Ledger|Modules that no longer)"; }
+          FRUGAL_BIN=""
+          if [ "$FRUGAL_FALLBACK" != "off" ] && [ -x scripts/build-frugal.sh ]; then
+            bash scripts/build-frugal.sh "$TOOLCHAIN" /tmp/frugal-bin && FRUGAL_BIN="/tmp/frugal-bin/frugal" || echo "::warning::frugal build skipped on $TOOLCHAIN"
+          fi
+          build() { python3 scripts/bump/tolerant_build.py --lib lib --roots "$ROOTS" --log "build-$1.log" --report "tb-$1.json" --jobs 4 --cache lib/.bump-cache --frugal-fallback "$FRUGAL_FALLBACK" --frugal-bin "$FRUGAL_BIN"; python3 scripts/trial-library-build.py analyze lib "$KEY" "pass-$1" "build-$1.log" | grep -E "^- (Modules|Ledger|Modules that no longer)"; }
           prev=$OLD_MATHLIB; n=0; final=""
           while read -r tag toolchain; do
             n=$((n+1)); echo "=== step $n: Mathlib $tag ($toolchain)"
@@ -147,13 +151,18 @@ jobs:
           done < plan.txt
           echo "final state: build-$final.log"; cp "build-$final.log" build1.log; cp "pass-$final.json" pass1.json; cp "tb-$final.json" tb-final.json
           if [ -n "$COLAB_PATCH" ]; then
-            [[ "$COLAB_PATCH" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}$ ]] || { echo "::error::invalid colab_patch: $COLAB_PATCH"; exit 1; }
-            bump_id="${COLAB_PATCH%%/*}"; pkey="${COLAB_PATCH#*/}"
+            [[ "$COLAB_PATCH" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}(@[0-9a-f]{64})?$ ]] || { echo "::error::invalid colab_patch: $COLAB_PATCH"; exit 1; }
+            cp_no_sha="${COLAB_PATCH%@*}"
+            pinned_sha=""; [[ "$COLAB_PATCH" == *@* ]] && pinned_sha="${COLAB_PATCH#*@}"
+            bump_id="${cp_no_sha%%/*}"; pkey="${cp_no_sha#*/}"
             [ "$pkey" = "$KEY" ] || { echo "::error::colab_patch key ($pkey) != library key ($KEY)"; exit 1; }
             base_commit=$(python3 -c "import json, os; print(json.load(open('sources.json'))['sources'][os.environ['KEY']]['commit'])")
             mkdir -p colab-drop
             curl --proto '=https' --tlsv1.2 -sSfL "https://raw.githubusercontent.com/competemath/dead-drop/main/patches/$bump_id/$pkey.patch" -o "colab-drop/$pkey.patch"
             curl --proto '=https' --tlsv1.2 -sSfL "https://raw.githubusercontent.com/competemath/dead-drop/main/patches/$bump_id/$pkey.meta.json" -o "colab-drop/$pkey.meta.json"
+            if [ -n "$pinned_sha" ]; then
+              echo "$pinned_sha  colab-drop/$pkey.patch" | sha256sum -c - || { echo "::error::colab patch sha256 mismatch against controller-pinned digest $pinned_sha"; exit 1; }
+            fi
             python3 - <<'PY'
           import json
           from pathlib import Path

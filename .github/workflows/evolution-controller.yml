@@ -160,9 +160,13 @@ jobs:
           sys.path.insert(0, "scripts/evolution")
           import parity_proof, safe_patch
 
-          def gh_api_pages(endpoint):
+          def gh_api_pages(endpoint, allow_404=False):
               r = subprocess.run(["gh", "api", "--paginate", endpoint], capture_output=True, text=True, check=False)
-              if r.returncode != 0 or not r.stdout.strip():
+              if r.returncode != 0:
+                  if allow_404 and "404" in (r.stderr or ""):
+                      return []
+                  raise RuntimeError(f"gh api failed ({r.returncode}) for {endpoint}: {(r.stderr or '')[:200]}")
+              if not r.stdout.strip():
                   return []
               rows = []
               dec = json.JSONDecoder()
@@ -248,7 +252,7 @@ jobs:
           # 4. Discover validated Colab patches in competemath/dead-drop/patches/<bump_id>/ when enabled
           available_colab_patches = {}
           if os.environ.get("ALLOW_COLAB", "true") == "true":
-              dd_entries = gh_api_pages(f"repos/competemath/dead-drop/contents/patches/{bump_id}")
+              dd_entries = gh_api_pages(f"repos/competemath/dead-drop/contents/patches/{bump_id}", allow_404=True)
               for entry in dd_entries:
                   nm = str(entry.get("name") or "")
                   if not nm.endswith(".meta.json"):
@@ -367,14 +371,14 @@ jobs:
               if wf == "bump-sharded.yml":
                   heavy = f"frugal_fallback={item.get('frugal_fallback', 'auto')};target_branch={evo_branch}"
                   if item.get("colab_patch_sha256"):
-                      heavy += f";colab_patch={bump_id}/{key}"
+                      heavy += f";colab_patch={bump_id}/{key}@{item['colab_patch_sha256']}"
                   cmd.extend(["-f", f"heavy={heavy}"])
               else:
                   cmd.extend(["-f", f"frugal_fallback={item.get('frugal_fallback', 'auto')}", "-f", f"target_branch={evo_branch}"])
                   if int(item.get("planned_hops") or 1) > 1:
                       cmd.extend(["-f", "chain=auto", "-f", f"step={step_minors}"])
                   if item.get("colab_patch_sha256"):
-                      cmd.extend(["-f", f"colab_patch={bump_id}/{key}"])
+                      cmd.extend(["-f", f"colab_patch={bump_id}/{key}@{item['colab_patch_sha256']}"])
               subprocess.run(cmd, check=True)
               print("Dispatched:", " ".join(cmd))
           PY

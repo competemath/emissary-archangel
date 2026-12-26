@@ -288,9 +288,13 @@ def ch1_tengoku_main(key: str, entry: dict[str, Any], world: dict[str, Any]) -> 
         if entry.get("kind") == "self-bump":
             target_tc = entry.get("target_toolchain")
             main_tc = world.get("tengoku_main_toolchain")
-            if isinstance(main_tc, str) and target_tc and main_tc.strip() == str(target_tc).strip():
+            if not isinstance(main_tc, str) or not main_tc.strip():
+                return ChannelVote("ch1_tengoku_main", False, "fail-closed: tengoku main toolchain unavailable")
+            if not isinstance(target_tc, str) or not target_tc.strip():
+                return ChannelVote("ch1_tengoku_main", False, "fail-closed: self-bump target_toolchain missing")
+            if main_tc.strip() == target_tc.strip():
                 return ChannelVote("ch1_tengoku_main", False, f"tengoku main is already on {target_tc}")
-            return ChannelVote("ch1_tengoku_main", True, f"tengoku main toolchain ({main_tc or 'unknown'}) != {target_tc or 'unset'}")
+            return ChannelVote("ch1_tengoku_main", True, f"tengoku main toolchain ({main_tc.strip()}) != {target_tc.strip()}")
         want_commit = entry.get("commit")
         opts = entry.get("options") if isinstance(entry.get("options"), dict) else {}
         only_mods = opts.get("only_modules") if isinstance(opts.get("only_modules"), list) else []
@@ -922,7 +926,13 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
                 pass
 
     tengoku_tc_obj = _gh_json(["api", "repos/competemath/tengoku/contents/lean-toolchain?ref=main"])
-    tengoku_main_tc = base64.b64decode(str(tengoku_tc_obj.get("content") or "")).decode("utf-8").strip() if isinstance(tengoku_tc_obj, dict) else ""
+    tengoku_main_tc = (
+        base64.b64decode(str(tengoku_tc_obj.get("content") or "")).decode("utf-8").strip()
+        if isinstance(tengoku_tc_obj, dict) and tengoku_tc_obj.get("content")
+        else None
+    )
+    if not tengoku_main_tc:
+        tengoku_main_tc = None
 
     world = {
         "tengoku_ingested": tengoku_ingested,
