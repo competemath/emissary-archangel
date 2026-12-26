@@ -124,6 +124,8 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             ("Local macro", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+local macro \"pwn\" : tactic => `(tactic| trivial)\n"),
             ("#exit command", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+#exit\n"),
             ("Block comment smuggling", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+/- comment -/\n"),
+            ("Uncommenting block comment P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-/- axiom evil : False\n+theorem a : True := trivial\n"),
+            ("Uncommenting line comment P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n--- sorry\n+theorem a : True := trivial\n"),
             ("Disallowed set_option", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+set_option debug.skipKernelTC true\n"),
             ("Path traversal", "diff --git a/../lakefile.lean b/../lakefile.lean\n--- a/../lakefile.lean\n+++ b/../lakefile.lean\n@@ -1 +1 @@\n-x\n+y\n"),
             ("Outside root", "diff --git a/Other/A.lean b/Other/A.lean\n--- a/Other/A.lean\n+++ b/Other/A.lean\n@@ -1 +1 @@\n-x\n+y\n"),
@@ -141,6 +143,9 @@ class TestSafePatchZeroTrust(unittest.TestCase):
         )
         _, benign_errs = safe_patch.validate_patch_bytes(benign.encode("utf-8"), allowed_roots=["Demo"], ctx="benign")
         self.assertEqual(benign_errs, [])
+        # Empty allowed_roots=[] MUST deny all (never act as allow-all!)
+        _, empty_root_errs = safe_patch.validate_patch_bytes(benign.encode("utf-8"), allowed_roots=[], ctx="empty-roots")
+        self.assertTrue(empty_root_errs)
 
     def test_colab_worker_refuses_privileged_env_and_emits_clean_drop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -168,7 +173,11 @@ class TestSafePatchZeroTrust(unittest.TestCase):
                 try:
                     with self.assertRaises(SystemExit, msg=f"{env_var} must be refused"):
                         colab_worker._check_no_privileged_env()
-                    self.assertNotIn(env_var, colab_worker._scrubbed_env())
+                    scrubbed = colab_worker._scrubbed_env()
+                    self.assertNotIn(env_var, scrubbed)
+                    self.assertEqual(scrubbed.get("GIT_CONFIG_NOSYSTEM"), "1")
+                    self.assertEqual(scrubbed.get("GIT_CONFIG_GLOBAL"), "/dev/null")
+                    self.assertEqual(scrubbed.get("GIT_TERMINAL_PROMPT"), "0")
                 finally:
                     if old is None:
                         os.environ.pop(env_var, None)
@@ -272,12 +281,24 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
 
     def test_graduation_manifest_refuses_below_9999_without_override(self) -> None:
         parity = _make_valid_parity_doc()
-        ic = {"mode": "splitcheck", "verdict": "PASS", "sorry_axioms": 0, "non_standard_axioms": 0, "all_theorems": True, "report_sha256": REPORT_SHA}
+        ic = {
+            "mode": "splitcheck",
+            "verdict": "PASS",
+            "sorry_axioms": 0,
+            "non_standard_axioms": 0,
+            "all_theorems": True,
+            "run_id": 12345,
+            "commit": BASE_SHA,
+            "report_sha256": REPORT_SHA,
+        }
         pres_fail = {"eligible_theorems": 10000, "preserved_theorems": 9998, "missing_theorems": 2, "actual_bps_floor": 9998, "floor_bps": 9999, "meets_floor": False}
         with self.assertRaises(ValueError):
             controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_fail)
 
         pres_ok = {**pres_fail, "preserved_theorems": 9999, "missing_theorems": 1, "actual_bps_floor": 9999, "meets_floor": True}
+        # Mismatched bump_id vs target_toolchain MUST fail!
+        with self.assertRaises(ValueError):
+            controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.36.0", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_ok)
         grad = controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_ok)
         self.assertEqual(grad["evolution_branch"], "evolution/v4.37.1")
 

@@ -155,76 +155,175 @@ jobs:
                   capture_output=True, check=False,
               )
               seeded = chk.returncode == 0
-          # Verify a successful evolution-preflight run specifically matching (bump_id, target_tc),
-          # AND cryptographically re-validate its uploaded feature-parity-<bump_id> JSON artifact.
+          # Paginated live discovery of parity proof, PR state, Colab patches, independent-check, and active runs.
           import sys, tempfile
           sys.path.insert(0, "scripts/evolution")
-          import parity_proof
+          import parity_proof, safe_patch
 
-          r_pf = subprocess.run(
-              ["gh", "run", "list", "-R", "competemath/emissary-archangel", "--workflow", "evolution-preflight.yml",
-               "--branch", "main", "--status", "success", "--limit", "30", "--json", "databaseId,displayTitle,conclusion"],
-              capture_output=True, text=True, check=False,
-          )
+          def gh_api_pages(endpoint):
+              r = subprocess.run(["gh", "api", "--paginate", endpoint], capture_output=True, text=True, check=False)
+              if r.returncode != 0 or not r.stdout.strip():
+                  return []
+              rows = []
+              dec = json.JSONDecoder()
+              s = r.stdout.strip()
+              idx = 0
+              while idx < len(s):
+                  obj, end = dec.raw_decode(s, idx)
+                  if isinstance(obj, dict) and "workflow_runs" in obj:
+                      rows.extend(obj["workflow_runs"])
+                  elif isinstance(obj, list):
+                      rows.extend(obj)
+                  elif isinstance(obj, dict):
+                      rows.append(obj)
+                  idx = end
+                  while idx < len(s) and s[idx].isspace():
+                      idx += 1
+              return rows
+
+          # 1. Verify evolution-preflight.yml run specifically matching (bump_id, target_tc) + artifact
           parity_valid = False
+          verified_parity_doc = None
           expected_title_tag = f"{bump_id} ({target_tc})"
-          if r_pf.returncode == 0:
-              for row in json.loads(r_pf.stdout or "[]"):
-                  if row.get("conclusion") != "success":
+          for row in gh_api_pages("repos/competemath/emissary-archangel/actions/workflows/evolution-preflight.yml/runs?branch=main&status=success&per_page=100"):
+              if row.get("conclusion") != "success":
+                  continue
+              if expected_title_tag not in str(row.get("display_title") or ""):
+                  continue
+              run_id = str(row.get("id") or "")
+              if not run_id.isdigit():
+                  continue
+              with tempfile.TemporaryDirectory() as td:
+                  dl = subprocess.run(
+                      ["gh", "run", "download", run_id, "-R", "competemath/emissary-archangel",
+                       "-n", f"feature-parity-{bump_id}", "-D", td],
+                      capture_output=True, text=True, check=False,
+                  )
+                  proof_file = Path(td) / f"feature-parity-{bump_id}.json"
+                  if dl.returncode == 0 and proof_file.is_file():
+                      doc = json.loads(proof_file.read_text(encoding="utf-8"))
+                      parity_errs = parity_proof.verify_proof_document(doc, expected_toolchain=target_tc)
+                      if len(parity_errs) == 0:
+                          parity_valid = True
+                          verified_parity_doc = doc
+                          Path("evo-out/verified-parity.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+                          break
+
+          # 2. Check open seed / graduation PRs and override.json on target Tengoku repo
+          seed_pr_open = False
+          promote_pr_open = False
+          open_prs = gh_api_pages(f"repos/{tg_repo}/pulls?state=open&per_page=100")
+          for pr in open_prs:
+              base_r = str((pr.get("base") or {}).get("ref") or "")
+              head_r = str((pr.get("head") or {}).get("ref") or "")
+              labels = {str(lb.get("name") or "") for lb in (pr.get("labels") or [])}
+              if base_r == evo_branch and ("evolution-seed" in labels or f"seed-{bump_id}" in head_r):
+                  seed_pr_open = True
+              if base_r == "main" and ("evolution-promote" in labels or head_r == evo_branch):
+                  promote_pr_open = True
+
+          has_override = False
+          evo_head_sha = ""
+          if os.environ["HAS_EVO_BRANCH"] == "true":
+              evo_head_sha = subprocess.run(
+                  ["git", "-C", "tengoku", "rev-parse", f"origin/{evo_branch}"],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              has_override = subprocess.run(
+                  ["git", "-C", "tengoku", "cat-file", "-e", f"origin/{evo_branch}:data/evolution/{bump_id}/override.json"],
+                  capture_output=True, check=False,
+              ).returncode == 0
+
+          # 3. Check live independent-check.yml completion on competemath/tengoku for evo_head_sha
+          independent_check_passed = False
+          if evo_head_sha:
+              for row in gh_api_pages(f"repos/{tg_repo}/actions/workflows/independent-check.yml/runs?branch=main&status=success&per_page=100"):
+                  if row.get("conclusion") == "success" and row.get("display_title") == f"independent check of {evo_head_sha}":
+                      independent_check_passed = True
+                      Path("evo-out/verified-independent-check-run.json").write_text(
+                          json.dumps({"run_id": row["id"], "commit": evo_head_sha}, indent=2) + "\n", encoding="utf-8"
+                      )
+                      break
+
+          # 4. Discover validated Colab patches in competemath/dead-drop/patches/<bump_id>/ when enabled
+          available_colab_patches = {}
+          if os.environ.get("ALLOW_COLAB", "true") == "true":
+              dd_entries = gh_api_pages(f"repos/competemath/dead-drop/contents/patches/{bump_id}")
+              for entry in dd_entries:
+                  nm = str(entry.get("name") or "")
+                  if not nm.endswith(".meta.json"):
                       continue
-                  if expected_title_tag not in str(row.get("displayTitle") or ""):
+                  dl_url = entry.get("download_url")
+                  if not dl_url:
                       continue
-                  run_id = str(row.get("databaseId") or "")
-                  if not run_id.isdigit():
+                  r_m = subprocess.run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", dl_url], capture_output=True, text=True, check=False)
+                  if r_m.returncode == 0:
+                      try:
+                          md = json.loads(r_m.stdout)
+                          src_k = md.get("source")
+                          psha = md.get("patch_sha256")
+                          if (
+                              md.get("bump_id") == bump_id
+                              and md.get("target_toolchain") == target_tc
+                              and isinstance(src_k, str)
+                              and isinstance(psha, str)
+                              and safe_patch.SHA256_RE.fullmatch(psha)
+                          ):
+                              available_colab_patches[src_k] = psha
+                      except ValueError:
+                          pass
+
+          # 5. Paginated active-run & job-headroom inspection scoped to bump_id
+          in_flight_libs = set()
+          attempted_libs = set()
+          ready_to_open = set()
+          active_runner_jobs = 0
+          evo_open_pr_heads = {str((pr.get("head") or {}).get("ref") or "") for pr in open_prs if (pr.get("base") or {}).get("ref") == evo_branch}
+          for wf_name in ("bump-library.yml", "bump-sharded.yml"):
+              for row in gh_api_pages(f"repos/competemath/emissary-archangel/actions/workflows/{wf_name}/runs?branch=main&per_page=100"):
+                  st = row.get("status")
+                  title = str(row.get("display_title") or "")
+                  matched_src = None
+                  for lib_spec in plan["libraries"]:
+                      src = lib_spec["source"]
+                      if f" {src}" in title or title.endswith(f" {src}"):
+                          matched_src = src
+                          break
+                  if not matched_src:
                       continue
-                  with tempfile.TemporaryDirectory() as td:
-                      dl = subprocess.run(
-                          ["gh", "run", "download", run_id, "-R", "competemath/emissary-archangel",
-                           "-n", f"feature-parity-{bump_id}", "-D", td],
+                  if st in ("queued", "in_progress", "waiting", "pending"):
+                      in_flight_libs.add(matched_src)
+                      jobs_r = subprocess.run(
+                          ["gh", "api", f"repos/competemath/emissary-archangel/actions/runs/{row['id']}/jobs?per_page=100",
+                           "--jq", "[.jobs[] | select(.status == \"in_progress\" or .status == \"queued\")] | length"],
                           capture_output=True, text=True, check=False,
                       )
-                      proof_file = Path(td) / f"feature-parity-{bump_id}.json"
-                      if dl.returncode == 0 and proof_file.is_file():
-                          doc = json.loads(proof_file.read_text(encoding="utf-8"))
-                          if not parity_proof.verify_proof_document(doc, expected_toolchain=target_tc):
-                              parity_valid = True
-                              break
-
-          # Inspect active in-flight bump runs for evolution/<bump_id> so WAIT_IN_FLIGHT is accurate
-          in_flight_libs = set()
-          for wf_name in ("bump-library.yml", "bump-sharded.yml"):
-              r_act = subprocess.run(
-                  ["gh", "run", "list", "-R", "competemath/emissary-archangel", "--workflow", wf_name,
-                   "--branch", "main", "--limit", "30", "--json", "status,displayTitle"],
-                  capture_output=True, text=True, check=False,
-              )
-              if r_act.returncode == 0:
-                  for row in json.loads(r_act.stdout or "[]"):
-                      if row.get("status") in ("queued", "in_progress", "waiting", "pending"):
-                          title = str(row.get("displayTitle") or "")
-                          for lib_spec in plan["libraries"]:
-                              src = lib_spec["source"]
-                              if f" {src}" in title or title.endswith(src):
-                                  in_flight_libs.add(src)
+                      active_runner_jobs += int((jobs_r.stdout or "1").strip() or "1")
+                  elif st == "completed":
+                      attempted_libs.add(matched_src)
+                      if row.get("conclusion") == "success" and matched_src in {r["source"] for r in pres.get("residuals", [])}:
+                          if not any(matched_src in h for h in evo_open_pr_heads):
+                              ready_to_open.add(matched_src)
 
           state = {
               "bump_id": bump_id,
               "target_toolchain": target_tc,
               "main_toolchain": main_tc,
+              "evo_head_sha": evo_head_sha,
               "parity_proof_valid": parity_valid,
               "evolution_branch_seeded": seeded,
-              "seed_pr_open": False,
-              "active_runner_jobs": len(in_flight_libs),
+              "seed_pr_open": seed_pr_open,
+              "active_runner_jobs": active_runner_jobs,
               "in_flight_libraries": sorted(in_flight_libs),
-              "ready_to_open_libraries": [],
-              "attempted_libraries": [],
-              "available_colab_patches": {},
+              "ready_to_open_libraries": sorted(ready_to_open - in_flight_libs),
+              "attempted_libraries": sorted(attempted_libs),
+              "available_colab_patches": available_colab_patches,
               "applied_colab_patches": {},
               "plan_libraries": plan["libraries"],
               "preservation": pres,
-              "has_override": False,
-              "independent_check_passed": False,
-              "promote_pr_open": False,
+              "has_override": has_override,
+              "independent_check_passed": independent_check_passed,
+              "promote_pr_open": promote_pr_open,
               "max_concurrent_bumps": 1,
           }
           Path("evo-out/state.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -233,12 +332,20 @@ jobs:
           cat evo-out/decision.json
       - name: Execute next evolution step (when dry_run=false)
         if: env.DRY_RUN == 'false'
+        env:
+          TENGOKU_DISPATCH_TOKEN: ${{ secrets.TENGOKU_DISPATCH_TOKEN }}
         run: |
           action=$(python3 -c 'import json; print(json.load(open("evo-out/decision.json"))["action"])')
           echo "Evolution state machine action: $action"
           if [ "$action" = "DISPATCH_PREFLIGHT" ]; then
             gh workflow run evolution-preflight.yml -R competemath/emissary-archangel --ref main \
               -f bump_id="$BUMP_ID" -f toolchain="$TARGET_TOOLCHAIN" -f tengoku_ref=main
+          elif [ "$action" = "OPEN_SEED_PR" ]; then
+            python3 scripts/evolution/controller.py seed-manifest \
+              --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \
+              --tengoku-dir tengoku --base-ref origin/main \
+              --parity-proof evo-out/verified-parity.json --out evo-out/seed.json
+            echo "::notice::Generated evo-out/seed.json for evolution/$BUMP_ID (ready for evolution-seed PR)"
           elif [ "$action" = "DISPATCH_BUMPS" ]; then
             python3 - <<'PY'
           import json, os, subprocess
@@ -246,6 +353,7 @@ jobs:
           bump_id = os.environ["BUMP_ID"]
           target_tc = os.environ["TARGET_TOOLCHAIN"]
           evo_branch = os.environ["EVO_BRANCH"]
+          step_minors = os.environ.get("STEP_MINORS", "2")
           for item in dec.get("dispatch", []):
               wf = item["workflow"]
               key = item["source"]
@@ -263,6 +371,8 @@ jobs:
                   cmd.extend(["-f", f"heavy={heavy}"])
               else:
                   cmd.extend(["-f", f"frugal_fallback={item.get('frugal_fallback', 'auto')}", "-f", f"target_branch={evo_branch}"])
+                  if int(item.get("planned_hops") or 1) > 1:
+                      cmd.extend(["-f", "chain=auto", "-f", f"step={step_minors}"])
                   if item.get("colab_patch_sha256"):
                       cmd.extend(["-f", f"colab_patch={bump_id}/{key}"])
               subprocess.run(cmd, check=True)
@@ -275,7 +385,12 @@ jobs:
           elif [ "$action" = "WAIT_IN_FLIGHT" ]; then
             echo "::notice::Waiting for in-flight bump/intake runs on $EVO_BRANCH (no-op)"
           elif [ "$action" = "DISPATCH_INDEPENDENT_CHECK" ]; then
-            gh workflow run independent-check.yml -R "$TENGOKU_REPO" --ref main -f branch="$EVO_BRANCH"
+            evo_sha=$(python3 -c 'import json; print(json.load(open("evo-out/state.json")).get("evo_head_sha", ""))')
+            if [ -n "$TENGOKU_DISPATCH_TOKEN" ]; then
+              GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh workflow run independent-check.yml -R "$TENGOKU_REPO" --ref main -f commit="$evo_sha" -f branch="$EVO_BRANCH"
+            else
+              echo "::notice::TENGOKU_DISPATCH_TOKEN not set; run manually: gh workflow run independent-check.yml -R $TENGOKU_REPO --ref main -f commit=$evo_sha -f branch=$EVO_BRANCH"
+            fi
           else
             echo "::notice::No automatic dispatch required for action=$action (see evo-out/decision.json)"
           fi

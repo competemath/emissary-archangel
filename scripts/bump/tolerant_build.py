@@ -348,9 +348,27 @@ class Builder:
                         timeout=max(60.0, self.time_left()),
                     )
                     if fr.returncode == 0 and olean.exists():
-                        code, out = 0, out + "\n" + fr.stdout + fr.stderr
-                        state = "clean"
-                        lines.append(f"info: {rel}:1:0: tolerant_build: rescued OOM module via frugal bounded-memory front end")
+                        ranges_p = Path(f"{olean}.ranges.json")
+                        dump_script = HERE / "DumpRanges.lean"
+                        if not ranges_p.is_file() and dump_script.is_file():
+                            dr = subprocess.run(
+                                ["lean", "--run", str(dump_script), mod, str(olean)],
+                                cwd=self.lib,
+                                env=self.env,
+                                capture_output=True,
+                                text=True,
+                                timeout=min(120.0, max(30.0, self.time_left())),
+                            )
+                            if dr.returncode != 0:
+                                out = out + "\n" + dr.stdout + dr.stderr
+                        if ranges_p.is_file():
+                            code, out = 0, out + "\n" + fr.stdout + fr.stderr
+                            state = "clean"
+                            lines.append(f"info: {rel}:1:0: tolerant_build: rescued OOM module via frugal bounded-memory front end")
+                        else:
+                            for f in self.outputs(olean):
+                                f.unlink(missing_ok=True)
+                            lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue failed to emit .olean.ranges.json sidecar")
                 except subprocess.TimeoutExpired:
                     pass
                 finally:

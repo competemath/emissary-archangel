@@ -51,6 +51,13 @@ REQUIRED_PARITY_TOOLS: tuple[str, ...] = (
 )
 
 
+# Pinned lean4export commits per Lean minor family (prevents mutable upstream drift on known toolchains)
+LEAN4EXPORT_PINS: dict[str, str] = {
+    "v4.34": "483e011449cce37c3f8ad5e2aae434cbb1d2e53c",
+    "v4.37": "df81913eee5519d5a88ae5b0fd701b5298cc29ab",
+}
+
+
 def _run(
     cmd: list[str],
     cwd: Path | None = None,
@@ -64,6 +71,7 @@ def _run(
         capture_output=True,
         text=True,
         timeout=timeout,
+        shell=False,
         check=False,
     )
 
@@ -124,9 +132,14 @@ def _check_olean_export(toolchain: str, work: Path, env: dict[str, str]) -> tupl
 
 
 def _resolve_lean4export_commit(sc_dir: Path, toolchain: str, env: dict[str, str]) -> str:
-    """Select the newest lean4export commit whose lean-toolchain matches `toolchain` (or highest <= minor)."""
+    """Select pinned lean4export commit for known toolchain families, else highest matching <= minor."""
     m = re.search(r"v(\d+)\.(\d+)\.", toolchain)
     major, minor = (int(m.group(1)), int(m.group(2))) if m else (4, 34)
+    pin = LEAN4EXPORT_PINS.get(f"v{major}.{minor}")
+    if pin:
+        chk = _run(["git", "-C", str(sc_dir), "cat-file", "-e", f"{pin}^{{commit}}"], env=env, timeout=30)
+        if chk.returncode == 0:
+            return pin
     r_log = _run(["git", "-C", str(sc_dir), "log", "--format=%H", "--all", "--", "lean-toolchain"], env=env, timeout=60)
     commits = [h.strip() for h in r_log.stdout.splitlines() if h.strip()]
     for h in commits:
@@ -143,36 +156,44 @@ def _resolve_lean4export_commit(sc_dir: Path, toolchain: str, env: dict[str, str
 
 
 def _check_splitcheck(toolchain: str, tengoku_dir: Path, work: Path, env: dict[str, str]) -> tuple[bool, str]:
-    patch_py = tengoku_dir / "tools" / "splitcheck" / "olean_export" / "patch_lean4export.py"
-    if not patch_py.is_file():
-        return False, f"missing {patch_py}"
+    patch_src = tengoku_dir / "tools" / "splitcheck" / "olean_export" / "patch_lean4export.py"
+    if not patch_src.is_file():
+        return False, f"missing {patch_src}"
+    # Stage trusted files inside isolated `work` directory (prevents CLI path taint into subprocess calls)
+    patch_py = work / "patch_lean4export.py"
+    shutil.copy2(patch_src, patch_py)
     sc_dir = work / "splitcheck-l4e"
-    r_clone = _run(["git", "clone", "-q", "https://github.com/leanprover/lean4export.git", str(sc_dir)], env=env, timeout=180)
+    r_clone = _run(["git", "clone", "-q", "https://github.com/leanprover/lean4export.git", "splitcheck-l4e"], cwd=work, env=env, timeout=180)
     if r_clone.returncode != 0:
         return False, f"git clone lean4export failed: {r_clone.stderr[-200:]}"
     commit = _resolve_lean4export_commit(sc_dir, toolchain, env)
-    if not commit:
-        return False, f"no lean4export commit found for {toolchain}"
-    r_co = _run(["git", "-C", str(sc_dir), "checkout", "-q", commit], env=env, timeout=60)
+    if not commit or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return False, f"no valid lean4export commit found for {toolchain}"
+    r_co = _run(["git", "checkout", "-q", commit], cwd=sc_dir, env=env, timeout=60)
     if r_co.returncode != 0:
         return False, f"git checkout {commit[:10]} failed: {r_co.stderr[-200:]}"
     (sc_dir / "lean-toolchain").write_text(toolchain + "\n", encoding="utf-8")
-    r_patch = _run([sys.executable, str(patch_py), str(sc_dir)], env=env, timeout=60)
+    r_patch = _run([sys.executable, "patch_lean4export.py", "splitcheck-l4e"], cwd=work, env=env, timeout=60)
     if r_patch.returncode != 0:
         return False, f"tengoku splitcheck patch_lean4export.py failed: {(r_patch.stdout + r_patch.stderr)[-250:]}"
     r_build = _run(["lake", "build"], cwd=sc_dir, env=env, timeout=600)
     if r_build.returncode != 0:
         return False, f"tengoku splitcheck lean4export build failed: {(r_build.stdout + r_build.stderr)[-250:]}"
-    # Also verify Rust splitcheck test suite when cargo is installed
-    cargo = shutil.which("cargo")
-    bookkeeper = tengoku_dir / "tools" / "splitcheck" / "bookkeeper"
-    if cargo and (bookkeeper / "Cargo.toml").is_file():
+    # Stage bookkeeper into `work/bookkeeper-src` and run cargo tests with isolated CARGO_TARGET_DIR
+    bookkeeper_src = tengoku_dir / "tools" / "splitcheck" / "bookkeeper"
+    if shutil.which("cargo") and (bookkeeper_src / "Cargo.toml").is_file():
+        bk_copy = work / "bookkeeper-src"
+        shutil.copytree(
+            bookkeeper_src,
+            bk_copy,
+            ignore=shutil.ignore_patterns("target", ".git"),
+        )
         cargo_env = {**env, "CARGO_TARGET_DIR": str(work / "bookkeeper-target")}
-        r_cargo = _run([cargo, "test", "--quiet"], cwd=bookkeeper, env=cargo_env, timeout=300)
+        r_cargo = _run(["cargo", "test", "--quiet"], cwd=bk_copy, env=cargo_env, timeout=300)
         if r_cargo.returncode != 0:
             return False, f"bookkeeper cargo test failed: {(r_cargo.stdout + r_cargo.stderr)[-250:]}"
-        return True, "splitcheck lean4export built + bookkeeper cargo tests passed"
-    return True, "splitcheck lean4export patched and built cleanly on target toolchain"
+        return True, f"splitcheck lean4export ({commit[:10]}) built + bookkeeper cargo tests passed"
+    return True, f"splitcheck lean4export ({commit[:10]}) patched and built cleanly on target toolchain"
 
 
 def _check_gate2_vendor(toolchain: str, work: Path, env: dict[str, str]) -> tuple[bool, str]:
@@ -228,17 +249,22 @@ def _check_tengoku_tool(name: str, script_path: Path, work: Path, env: dict[str,
         return False, f"missing script {script_path}"
     tdir = work / f"tool-{name}"
     tdir.mkdir(parents=True, exist_ok=True)
+    staged = tdir / script_path.name
+    shutil.copy2(script_path, staged)
     # Compile the Lean script itself with `lean` to verify 0 errors & 0 warnings on target_toolchain
-    r = _run(["lean", str(script_path)], cwd=tdir, env=env, timeout=240)
+    r = _run(["lean", script_path.name], cwd=tdir, env=env, timeout=240)
+    combined = r.stdout + "\n" + r.stderr
     if r.returncode != 0:
-        return False, f"{script_path.name} failed to compile (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}"
+        return False, f"{script_path.name} failed to compile (rc={r.returncode}): {combined[-300:]}"
+    if re.search(r"(?:^|\n)[^\n]*:\d+:\d+:\s*warning:", combined):
+        return False, f"{script_path.name} emitted compiler warnings on {env.get('LEAN_SYSROOT', 'target')}: {combined[-300:]}"
     if name == "command-keywords":
-        r_run = _run(["lean", "--run", str(script_path), "Init"], cwd=tdir, env=env, timeout=180)
+        r_run = _run(["lean", "--run", script_path.name, "Init"], cwd=tdir, env=env, timeout=180)
         lines = [ln.strip() for ln in r_run.stdout.splitlines() if ln.strip()]
         if r_run.returncode != 0 or len(lines) < 30:
             return False, f"CommandKeywords.lean produced only {len(lines)} keywords (rc={r_run.returncode}): {r_run.stderr[-200:]}"
-        return True, f"compiled cleanly and emitted {len(lines)} parser keywords"
-    return True, f"{script_path.name} compiled cleanly with 0 errors"
+        return True, f"compiled cleanly (0 warnings) and emitted {len(lines)} parser keywords"
+    return True, f"{script_path.name} compiled cleanly with 0 errors and 0 warnings"
 
 
 def compute_proof_digest(payload: dict[str, Any]) -> str:

@@ -162,6 +162,16 @@ def _parse_minor(tc: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _assert_bump_matches_toolchain(bump_id: str, target_toolchain: str) -> None:
+    if not BUMP_ID_RE.fullmatch(bump_id):
+        raise ValueError(f"invalid bump_id: {bump_id!r}")
+    if not TOOLCHAIN_RE.fullmatch(target_toolchain):
+        raise ValueError(f"invalid target_toolchain: {target_toolchain!r}")
+    expected_tc = f"leanprover/lean4:{bump_id}"
+    if target_toolchain != expected_tc:
+        raise ValueError(f"bump_id {bump_id!r} mismatches target_toolchain {target_toolchain!r} (expected {expected_tc!r})")
+
+
 def build_evolution_plan(
     bump_id: str,
     base_toolchain: str,
@@ -173,10 +183,7 @@ def build_evolution_plan(
     allow_colab_patches: bool = True,
 ) -> dict[str, Any]:
     """Classify every intake library into the optimal automated Heavy Cannon route."""
-    if not BUMP_ID_RE.fullmatch(bump_id):
-        raise ValueError(f"invalid bump_id: {bump_id!r}")
-    if not TOOLCHAIN_RE.fullmatch(target_toolchain):
-        raise ValueError(f"invalid target_toolchain: {target_toolchain!r}")
+    _assert_bump_matches_toolchain(bump_id, target_toolchain)
 
     up_set = set(upstream_updated_libs or ())
     base_minor = _parse_minor(base_toolchain) or 34
@@ -238,6 +245,7 @@ def make_seed_manifest(
     parity_doc: dict[str, Any],
 ) -> dict[str, Any]:
     """Create `data/evolution/<bump_id>/seed.json` matching `tengoku/scripts/ci/evolution_check.py`."""
+    _assert_bump_matches_toolchain(bump_id, target_toolchain)
     errs = parity_proof.verify_proof_document(parity_doc, expected_toolchain=target_toolchain)
     if errs:
         raise ValueError("cannot create seed manifest with invalid parity proof: " + "; ".join(errs))
@@ -272,6 +280,7 @@ def make_graduation_manifest(
     allow_override: bool = False,
 ) -> dict[str, Any]:
     """Create `data/evolution/<bump_id>/graduation.json` matching `tengoku/scripts/ci/evolution_check.py`."""
+    _assert_bump_matches_toolchain(bump_id, target_toolchain)
     errs = parity_proof.verify_proof_document(parity_doc, expected_toolchain=target_toolchain)
     if errs:
         raise ValueError("cannot graduate with invalid parity proof: " + "; ".join(errs))
@@ -288,9 +297,13 @@ def make_graduation_manifest(
         or independent_check.get("sorry_axioms") != 0
         or independent_check.get("non_standard_axioms") != 0
         or independent_check.get("all_theorems") is not True
+        or not isinstance(independent_check.get("run_id"), int)
+        or isinstance(independent_check.get("run_id"), bool)
+        or independent_check["run_id"] <= 0
+        or not SHA_RE.fullmatch(str(independent_check.get("commit") or ""))
         or not SHA256_RE.fullmatch(str(independent_check.get("report_sha256") or ""))
     ):
-        raise ValueError("refusing to generate graduation manifest without zero-sorry PASS independent_check")
+        raise ValueError("refusing to generate graduation manifest without verified zero-sorry PASS independent_check (run_id + commit + report_sha256)")
 
     return {
         "schema": 1,

@@ -86,13 +86,41 @@ SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _scrubbed_env() -> dict[str, str]:
-    """Return a minimal allowlisted environment for untrusted library build subprocesses."""
-    return {k: v for k, v in os.environ.items() if k in SAFE_SUBPROCESS_ENV_KEYS}
+def _scrubbed_env(isolated_home: Path | None = None) -> dict[str, str]:
+    """Return a minimal allowlisted environment for untrusted library build subprocesses.
+
+    Explicitly disables Git global/system config and credential helpers and isolates `HOME`
+    (preserving `ELAN_HOME` so installed Lean toolchains remain reachable) so untrusted builds
+    can never read `~/.gitconfig`, `~/.git-credentials`, or user tokens.
+    """
+    env = {k: v for k, v in os.environ.items() if k in SAFE_SUBPROCESS_ENV_KEYS}
+    elan_home = env.get("ELAN_HOME") or str(Path.home() / ".elan")
+    env["ELAN_HOME"] = elan_home
+    if isolated_home is not None:
+        isolated_home.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(isolated_home)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "/bin/true"
+    return env
 
 
-def _sh(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=_scrubbed_env(), capture_output=True, text=True, check=False)
+def _sh(
+    cmd: list[str],
+    cwd: Path | None = None,
+    check: bool = True,
+    isolated_home: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=_scrubbed_env(isolated_home=isolated_home),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
     if check and proc.returncode != 0:
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd[:6])}\n{(proc.stdout + proc.stderr)[-800:]}")
     return proc
@@ -169,13 +197,35 @@ def _module_to_rel_path(mod: str) -> str:
     return "/".join(parts) + ".lean"
 
 
+def _validated_subpath(base: Path, name: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", name) or ".." in name:
+        raise ValueError(f"unsafe directory component: {name!r}")
+    target = (base / name).resolve()
+    base_res = base.resolve()
+    if target != base_res and base_res not in target.parents:
+        raise ValueError(f"path escapes base directory: {name!r}")
+    return target
+
+
 def run_repair_residuals(args: argparse.Namespace) -> int:
+    if not safe_patch.BUMP_ID_RE.fullmatch(args.bump_id):
+        raise SystemExit(f"invalid --bump-id: {args.bump_id!r}")
+    if not safe_patch.TOOLCHAIN_RE.fullmatch(args.toolchain):
+        raise SystemExit(f"invalid --toolchain: {args.toolchain!r}")
+    bump_id = args.bump_id
+    toolchain = args.toolchain
+    jobs = max(1, min(64, int(args.jobs)))
+    timeout_min = max(1, min(360, int(args.timeout_min)))
+    repair_rounds = max(0, min(20, int(args.repair_rounds)))
+    portfolio_rounds = max(0, min(20, int(args.portfolio_rounds)))
+    frugal_fallback = args.frugal_fallback if args.frugal_fallback in ("off", "auto", "on") else "auto"
+
     sources_doc = json.loads((ROOT / "sources.json").read_text(encoding="utf-8"))["sources"]
     key = args.key
     target_modules: list[str] = [m.strip() for m in args.modules.split(",") if m.strip()]
 
     if args.residuals:
-        res_doc = json.loads(Path(args.residuals).read_text(encoding="utf-8"))
+        res_doc = json.loads(Path(args.residuals).resolve().read_text(encoding="utf-8"))
         entries = res_doc.get("residuals") or []
         if not key and entries:
             key = entries[0]["source"]
@@ -185,123 +235,153 @@ def run_repair_residuals(args: argparse.Namespace) -> int:
                     target_modules = list(item.get("failed_modules") or [])
                     break
 
-    if not key or key not in sources_doc:
+    if not key or not safe_patch.KEY_RE.fullmatch(key):
         raise SystemExit(f"unknown or missing library key {key!r} (must exist in sources.json)")
-    meta = sources_doc[key]
-    repo_url = meta["repo"]
-    commit = meta["commit"]
-    roots = list(meta.get("roots") or [])
+    # Resolve canonical key and metadata from sources.json via allowlist lookup (zero raw CLI string flows to subprocess)
+    canonical_key: str | None = None
+    meta: dict[str, Any] | None = None
+    for reg_key, reg_meta in sources_doc.items():
+        if reg_key == key and isinstance(reg_meta, dict):
+            canonical_key = reg_key
+            meta = reg_meta
+            break
+    if canonical_key is None or meta is None:
+        raise SystemExit(f"unknown or missing library key {key!r} (must exist in sources.json)")
+    key = canonical_key
+    repo_url = str(meta["repo"])
+    commit = str(meta["commit"])
+    if not safe_patch.SHA_RE.fullmatch(commit):
+        raise SystemExit(f"sources.json[{key}] has invalid commit SHA {commit!r}")
+    roots = [str(r) for r in (meta.get("roots") or []) if isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", r)]
     if not roots:
-        raise SystemExit(f"sources.json[{key}] has no roots")
+        raise SystemExit(f"sources.json[{key}] has no valid roots")
 
-    work = Path(args.work_dir).resolve() / f"{args.bump_id}-{key}"
+    work_base = Path(args.work_dir).resolve()
+    work_base.mkdir(parents=True, exist_ok=True)
+    work = _validated_subpath(work_base, f"{bump_id}-{key}")
     work.mkdir(parents=True, exist_ok=True)
+    iso_home = work / ".isolated-home"
     lib_dir = work / "lib"
     if not lib_dir.exists():
-        _sh(["git", "clone", "--filter=blob:none", repo_url, str(lib_dir)])
-    _sh(["git", "checkout", "-f", commit], cwd=lib_dir)
+        _sh(["git", "clone", "--filter=blob:none", repo_url, "lib"], cwd=work, isolated_home=iso_home)
+    _sh(["git", "checkout", "-f", commit], cwd=lib_dir, isolated_home=iso_home)
 
-    sub = meta.get("subdir", "")
-    proj_dir = lib_dir / sub if sub else lib_dir
+    sub = str(meta.get("subdir") or "").strip("/")
+    if sub:
+        if ".." in sub.split("/") or not re.fullmatch(r"[A-Za-z0-9_./-]+", sub):
+            raise SystemExit(f"sources.json[{key}] has invalid subdir {sub!r}")
+        proj_rel = f"lib/{sub}"
+        proj_dir = (work / proj_rel).resolve()
+    else:
+        proj_rel = "lib"
+        proj_dir = lib_dir
 
-    # Retarget to target Mathlib/toolchain using existing factory script
+    # Link configured `srcdir` modules into the project layout (matching bump-library.yml / bump-sharded.yml)
+    _sh([sys.executable, str(ROOT / "scripts" / "bump" / "link_srcdir.py"), key, proj_rel], cwd=work, isolated_home=iso_home)
+
+    # Retarget to target Mathlib/toolchain using existing factory script (relative paths under cwd=work)
     _sh(
         [
             sys.executable,
             str(ROOT / "scripts" / "trial-library-build.py"),
             "retarget",
-            str(proj_dir),
-            args.bump_id,
-            args.toolchain,
-        ]
+            proj_rel,
+            bump_id,
+            toolchain,
+        ],
+        cwd=work,
+        isolated_home=iso_home,
     )
-    _sh([sys.executable, str(ROOT / "scripts" / "bump" / "lake_fetch.py"), str(proj_dir)])
+    _sh([sys.executable, str(ROOT / "scripts" / "bump" / "lake_fetch.py"), proj_rel], cwd=work, isolated_home=iso_home)
 
     roots_csv = ",".join(roots)
-    mod_file = work / "only_modules.txt"
-    tb_extra = ["--frugal-fallback", args.frugal_fallback]
-    if target_modules:
-        mod_file.write_text("\n".join(target_modules) + "\n", encoding="utf-8")
-        tb_extra.extend(["--modules", str(mod_file)])
+    target_mod_set = set(target_modules)
 
+    # Build full roots in topological order so dependency closures are always satisfied;
+    # emitted diff is filtered strictly to newly rescued modules (and target_modules if specified).
     def run_tb(tag: str) -> dict[str, Any]:
-        log_p = work / f"build-{tag}.log"
-        rep_p = work / f"tb-{tag}.json"
+        log_name = f"build-{tag}.log"
+        rep_name = f"tb-{tag}.json"
         _sh(
             [
                 sys.executable,
                 str(ROOT / "scripts" / "bump" / "tolerant_build.py"),
                 "--lib",
-                str(proj_dir),
+                proj_rel,
                 "--roots",
                 roots_csv,
                 "--jobs",
-                str(args.jobs),
+                str(jobs),
                 "--timeout",
-                str(args.timeout_min),
+                str(timeout_min),
                 "--log",
-                str(log_p),
+                log_name,
                 "--report",
-                str(rep_p),
+                rep_name,
                 "--cache",
-                str(proj_dir / ".bump-cache"),
-                *tb_extra,
-            ]
+                f"{proj_rel}/.bump-cache",
+                "--frugal-fallback",
+                frugal_fallback,
+            ],
+            cwd=work,
+            isolated_home=iso_home,
         )
-        return json.loads(rep_p.read_text(encoding="utf-8"))
+        return json.loads((work / rep_name).read_text(encoding="utf-8"))
 
     baseline = run_tb("s0")
     baseline_clean = {m for m, st in baseline["status"].items() if st.get("state") == "clean"}
     last_tag = "s0"
-    moves_p = work / "moves.json"
-    state_p = work / "state.json"
-    moves_p.write_text('{"moves":{}}\n', encoding="utf-8")
+    (work / "moves.json").write_text('{"moves":{}}\n', encoding="utf-8")
 
-    for r in range(1, args.repair_rounds + 1):
-        out_p = work / f"repair-{r}.json"
+    for r in range(1, repair_rounds + 1):
+        out_name = f"repair-{r}.json"
         _sh(
             [
                 sys.executable,
                 str(ROOT / "scripts" / "bump" / "engine.py"),
                 "repair",
                 "--lib",
-                str(proj_dir),
+                proj_rel,
                 "--log",
-                str(work / f"build-{last_tag}.log"),
+                f"build-{last_tag}.log",
                 "--roots",
                 roots_csv,
                 "--moves",
-                str(moves_p),
+                "moves.json",
                 "--state",
-                str(state_p),
+                "state.json",
                 "--round",
                 str(r),
                 "--out",
-                str(out_p),
+                out_name,
                 "--deprecations",
-            ]
+            ],
+            cwd=work,
+            isolated_home=iso_home,
         )
-        if not json.loads(out_p.read_text(encoding="utf-8")).get("changed"):
+        if not json.loads((work / out_name).read_text(encoding="utf-8")).get("changed"):
             break
         run_tb(f"r{r}")
         last_tag = f"r{r}"
 
-    for p in range(1, args.portfolio_rounds + 1):
-        out_p = work / f"portfolio-{p}.json"
+    for p in range(1, portfolio_rounds + 1):
+        out_name = f"portfolio-{p}.json"
         _sh(
             [
                 sys.executable,
                 str(ROOT / "scripts" / "bump" / "portfolio.py"),
                 "apply",
                 "--lib",
-                str(proj_dir),
+                proj_rel,
                 "--log",
-                str(work / f"build-{last_tag}.log"),
+                f"build-{last_tag}.log",
                 "--out",
-                str(out_p),
-            ]
+                out_name,
+            ],
+            cwd=work,
+            isolated_home=iso_home,
         )
-        pd = json.loads(out_p.read_text(encoding="utf-8"))
+        pd = json.loads((work / out_name).read_text(encoding="utf-8"))
         if pd.get("theorems_rewritten", 0) + pd.get("superfluous_tactics_deleted", 0) == 0:
             break
         run_tb(f"p{p}")
@@ -310,18 +390,29 @@ def run_repair_residuals(args: argparse.Namespace) -> int:
     final_rep = json.loads((work / f"tb-{last_tag}.json").read_text(encoding="utf-8"))
     final_clean = {m for m, st in final_rep["status"].items() if st.get("state") == "clean"}
     rescued_mods = sorted(final_clean - baseline_clean)
+    if target_mod_set:
+        rescued_mods = [m for m in rescued_mods if m in target_mod_set]
     if not rescued_mods:
         print(f"No additional modules rescued cleanly for {key} (baseline clean={len(baseline_clean)}, final={len(final_clean)}).")
         return 0
 
     rescued_files = [f for f in (_module_to_rel_path(m) for m in rescued_mods) if (proj_dir / f).is_file()]
+    if len(rescued_files) > safe_patch.MAX_FILES_PER_PATCH:
+        print(
+            f"NOTE: capping emitted patch to {safe_patch.MAX_FILES_PER_PATCH} of {len(rescued_files)} rescued files "
+            "(run another round after merging to ship remaining files)."
+        )
+        rescued_files = rescued_files[: safe_patch.MAX_FILES_PER_PATCH]
+        keep_file_set = set(rescued_files)
+        rescued_mods = [m for m in rescued_mods if _module_to_rel_path(m) in keep_file_set]
+
     patch_p, meta_p = emit_validated_patch_drop(
         lib_dir=proj_dir,
         out_dir=Path(args.out_dir).resolve(),
-        bump_id=args.bump_id,
+        bump_id=bump_id,
         source_key=key,
         base_commit=commit,
-        target_toolchain=args.toolchain,
+        target_toolchain=toolchain,
         allowed_roots=roots,
         rescued_files=rescued_files,
         rescued_modules=rescued_mods,
@@ -329,7 +420,7 @@ def run_repair_residuals(args: argparse.Namespace) -> int:
     print(f"Rescued {len(rescued_mods)} module(s) for {key}:")
     print(f"  patch: {patch_p}")
     print(f"  meta:  {meta_p}")
-    print("Open a PR to competemath/dead-drop placing those two files under patches/" + args.bump_id + "/.")
+    print("Open a PR to competemath/dead-drop placing those two files under patches/" + bump_id + "/.")
     return 0
 
 

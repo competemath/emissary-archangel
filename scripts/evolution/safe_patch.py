@@ -126,8 +126,10 @@ def _strip_inline_lean_comment(line: str) -> str:
 
 
 def _is_under_roots(rel: str, allowed_roots: list[str] | None) -> bool:
-    if not allowed_roots:
+    if allowed_roots is None:
         return True
+    if not allowed_roots:
+        return False
     for root in allowed_roots:
         r = root.strip().strip("/")
         if not r:
@@ -231,6 +233,11 @@ def validate_patch_bytes(
                 errs.append(f"{ctx}:{lineno}: hunk before file header")
             in_hunk = True
             hunk_count += 1
+            continue
+        if in_hunk and line.startswith("-"):
+            old_body = line[1:]
+            if "/-" in old_body or "-/" in old_body or re.match(r"^\s*--", old_body):
+                errs.append(f"{ctx}:{lineno}: deleting comment delimiters (uncommenting pre-existing code) is forbidden in Colab patches")
             continue
         if in_hunk and line.startswith("+"):
             body = line[1:]
@@ -479,11 +486,15 @@ def apply_monotonic_rescue(
     }
 
 
-def _read_lines_set(path: str) -> set[str]:
+def _read_lines_set(path: str, *, required: bool = False) -> set[str]:
     if not path:
+        if required:
+            raise ValueError("required baseline file path is empty")
         return set()
     p = Path(path)
     if not p.is_file():
+        if required:
+            raise ValueError(f"required baseline file does not exist: {path}")
         return set()
     return {ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()}
 
@@ -534,6 +545,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": True, "touched_files": touched, "patch_sha256": meta["patch_sha256"]}, indent=2))
         return 0
 
+    if not roots and args.cmd == "apply":
+        print("ERROR: --roots must name at least one library root directory", file=sys.stderr)
+        return 1
+
     try:
         receipt = apply_monotonic_rescue(
             lib_dir=Path(args.lib),
@@ -544,8 +559,8 @@ def main(argv: list[str] | None = None) -> int:
             expected_base_commit=args.base_commit,
             expected_toolchain=args.toolchain,
             allowed_roots=roots,
-            baseline_failed_files=_read_lines_set(args.baseline_failed),
-            baseline_passed_files=_read_lines_set(args.baseline_passed),
+            baseline_failed_files=_read_lines_set(args.baseline_failed, required=True),
+            baseline_passed_files=_read_lines_set(args.baseline_passed, required=False),
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

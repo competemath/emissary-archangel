@@ -226,8 +226,11 @@ def main() -> None:
                 check=True,
             )
         rep = json.loads(Path(f"tb-{res['last']}.json").read_text(encoding="utf-8"))
+        owned_mods = set(names)
         failed_files, passed_files = [], []
         for mod, st in rep.get("status", {}).items():
+            if mod not in owned_mods:
+                continue
             rel = "/".join(tb.split_mod(mod)) + ".lean"
             (passed_files if st.get("state") == "clean" else failed_files).append(rel)
         (drop_dir / "failed.txt").write_text("\n".join(sorted(set(failed_files))) + "\n", encoding="utf-8")
