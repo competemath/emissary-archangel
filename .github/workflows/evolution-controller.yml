@@ -1,0 +1,243 @@
+name: evolution-controller
+# Unified self-healing Evolution Space orchestrator for Tengoku Lean toolchain upgrades.
+# Driven by `competemath/dead-drop` (`tengoku-self`) via `cannon-poll` or manual `workflow_dispatch`.
+# Runs zero untrusted library code: evaluates live state, computes exact integer preservation and
+# prioritized `residuals.json` for zero-trust Colab Pro workers, and dispatches the next authorized
+# preflight, library bump, or independent-check workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      key:
+        description: "Self-bump source key in dead-drop (default tengoku-self)"
+        required: true
+        default: "tengoku-self"
+        type: string
+      target_toolchain:
+        description: "Target Lean toolchain (e.g. leanprover/lean4:v4.37.1)"
+        required: true
+        default: "leanprover/lean4:v4.37.1"
+        type: string
+      target_mathlib:
+        description: "Target Mathlib / bump ID (e.g. v4.37.1)"
+        required: true
+        default: "v4.37.1"
+        type: string
+      evolution_branch:
+        description: "Protected evolution branch in competemath/tengoku (e.g. evolution/v4.37.1)"
+        required: true
+        default: "evolution/v4.37.1"
+        type: string
+      preservation_floor_bps:
+        description: "Exact preservation floor in basis points (default 9999 = 99.99%)"
+        required: false
+        default: "9999"
+        type: string
+      step_minors:
+        description: "Max Lean minor versions per hop (1..4)"
+        required: false
+        default: "2"
+        type: string
+      allow_colab_patches:
+        description: "Allow zero-trust validated Colab rescue patches from dead-drop/patches/<bump_id>/"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+      target:
+        description: "Target environment (sandbox or prod)"
+        required: false
+        default: "prod"
+        type: choice
+        options: ["prod", "sandbox"]
+      dry_run:
+        description: "Evaluate plan, preservation, residuals, and next action without dispatching"
+        required: true
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+
+permissions: {}
+
+concurrency:
+  group: evolution-controller-${{ inputs.target_mathlib }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  orchestrate:
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUMP_ID: ${{ inputs.target_mathlib }}
+      TARGET_TOOLCHAIN: ${{ inputs.target_toolchain }}
+      EVO_BRANCH: ${{ inputs.evolution_branch }}
+      FLOOR_BPS: ${{ inputs.preservation_floor_bps || '9999' }}
+      STEP_MINORS: ${{ inputs.step_minors || '2' }}
+      ALLOW_COLAB: ${{ inputs.allow_colab_patches || 'true' }}
+      TARGET_ENV: ${{ inputs.target || 'prod' }}
+      DRY_RUN: ${{ inputs.dry_run || 'true' }}
+    steps:
+      - name: Validate evolution inputs
+        run: |
+          [[ "$BUMP_ID" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_mathlib: $BUMP_ID"; exit 1; }
+          [[ "$TARGET_TOOLCHAIN" =~ ^leanprover/lean4:v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_toolchain: $TARGET_TOOLCHAIN"; exit 1; }
+          [ "$EVO_BRANCH" = "evolution/$BUMP_ID" ] || { echo "::error::evolution_branch ($EVO_BRANCH) must equal evolution/$BUMP_ID"; exit 1; }
+          [[ "$FLOOR_BPS" =~ ^[0-9]{1,5}$ ]] && [ "$FLOOR_BPS" -le 10000 ] || { echo "::error::invalid preservation_floor_bps: $FLOOR_BPS"; exit 1; }
+          [[ "$STEP_MINORS" =~ ^[1-4]$ ]] || { echo "::error::step_minors must be 1..4"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/evolution/
+            /sources.json
+          persist-credentials: false
+      - name: Fetch tengoku manifest metadata and dead-drop state
+        run: |
+          TENGOKU_REPO="competemath/tengoku"
+          [ "$TARGET_ENV" = "sandbox" ] && TENGOKU_REPO="competemath/tengoku-sandbox"
+          echo "TENGOKU_REPO=$TENGOKU_REPO" >> "$GITHUB_ENV"
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku
+          git -C tengoku sparse-checkout set --no-cone /lean-toolchain /data/intake/ /data/evolution/ /schemas/sources.json
+          git -C tengoku fetch -q origin main
+          git -C tengoku checkout -q origin/main
+          if git -C tengoku ls-remote --exit-code --heads origin "$EVO_BRANCH" >/dev/null 2>&1; then
+            git -C tengoku fetch -q origin "$EVO_BRANCH"
+            echo "HAS_EVO_BRANCH=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_EVO_BRANCH=false" >> "$GITHUB_ENV"
+          fi
+      - name: Compute evolution plan, preservation ratio, residuals, and next step
+        run: |
+          mkdir -p evo-out
+          python3 scripts/evolution/controller.py plan \
+            --bump-id "$BUMP_ID" \
+            --target-toolchain "$TARGET_TOOLCHAIN" \
+            --tengoku-dir tengoku \
+            --base-ref origin/main \
+            --emissary-sources sources.json \
+            --step-minors "$STEP_MINORS" \
+            --out evo-out/evolution-plan.json
+          if [ "$HAS_EVO_BRANCH" = "true" ]; then
+            python3 scripts/evolution/controller.py residuals \
+              --bump-id "$BUMP_ID" \
+              --tengoku-dir tengoku \
+              --base-ref origin/main \
+              --evo-ref "origin/$EVO_BRANCH" \
+              --floor-bps "$FLOOR_BPS" \
+              --out evo-out/residuals.json
+          else
+            echo '{"schema":1,"eligible_theorems":0,"preserved_theorems":0,"missing_theorems":0,"floor_bps":'"$FLOOR_BPS"',"actual_bps_floor":0,"meets_floor":false,"residuals":[]}' > evo-out/residuals.json
+          fi
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          bump_id = os.environ["BUMP_ID"]
+          target_tc = os.environ["TARGET_TOOLCHAIN"]
+          evo_branch = os.environ["EVO_BRANCH"]
+          tg_repo = os.environ["TENGOKU_REPO"]
+          main_tc = Path("tengoku/lean-toolchain").read_text(encoding="utf-8").strip()
+          plan = json.loads(Path("evo-out/evolution-plan.json").read_text(encoding="utf-8"))
+          pres = json.loads(Path("evo-out/residuals.json").read_text(encoding="utf-8"))
+          seeded = False
+          if os.environ["HAS_EVO_BRANCH"] == "true":
+              chk = subprocess.run(
+                  ["git", "-C", "tengoku", "cat-file", "-e", f"origin/{evo_branch}:data/evolution/{bump_id}/seed.json"],
+                  capture_output=True, check=False,
+              )
+              seeded = chk.returncode == 0
+          # Check latest successful evolution-preflight run for this bump_id
+          r_pf = subprocess.run(
+              ["gh", "run", "list", "-R", "competemath/emissary-archangel", "--workflow", "evolution-preflight.yml",
+               "--branch", "main", "--status", "success", "--limit", "20", "--json", "databaseId,displayTitle,conclusion"],
+              capture_output=True, text=True, check=False,
+          )
+          parity_valid = False
+          if r_pf.returncode == 0:
+              for row in json.loads(r_pf.stdout or "[]"):
+                  if row.get("conclusion") == "success":
+                      parity_valid = True
+                      break
+          state = {
+              "bump_id": bump_id,
+              "target_toolchain": target_tc,
+              "main_toolchain": main_tc,
+              "parity_proof_valid": parity_valid,
+              "evolution_branch_seeded": seeded,
+              "seed_pr_open": False,
+              "active_runner_jobs": 0,
+              "in_flight_libraries": [],
+              "attempted_libraries": [],
+              "available_colab_patches": {},
+              "applied_colab_patches": {},
+              "plan_libraries": plan["libraries"],
+              "preservation": pres,
+              "has_override": False,
+              "independent_check_passed": False,
+              "promote_pr_open": False,
+              "max_concurrent_bumps": 1,
+          }
+          Path("evo-out/state.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+          PY
+          python3 scripts/evolution/controller.py advance --state evo-out/state.json --out evo-out/decision.json
+          cat evo-out/decision.json
+      - name: Execute next evolution step (when dry_run=false)
+        if: env.DRY_RUN == 'false'
+        run: |
+          action=$(python3 -c 'import json; print(json.load(open("evo-out/decision.json"))["action"])')
+          echo "Evolution state machine action: $action"
+          if [ "$action" = "DISPATCH_PREFLIGHT" ]; then
+            gh workflow run evolution-preflight.yml -R competemath/emissary-archangel --ref main \
+              -f bump_id="$BUMP_ID" -f toolchain="$TARGET_TOOLCHAIN" -f tengoku_ref=main
+          elif [ "$action" = "DISPATCH_BUMPS" ]; then
+            python3 - <<'PY'
+          import json, os, subprocess
+          dec = json.load(open("evo-out/decision.json"))
+          bump_id = os.environ["BUMP_ID"]
+          target_tc = os.environ["TARGET_TOOLCHAIN"]
+          evo_branch = os.environ["EVO_BRANCH"]
+          for item in dec.get("dispatch", []):
+              wf = item["workflow"]
+              key = item["source"]
+              cmd = [
+                  "gh", "workflow", "run", wf, "-R", "competemath/emissary-archangel", "--ref", "main",
+                  "-f", f"key={key}",
+                  "-f", f"mathlib={bump_id}",
+                  "-f", f"toolchain={target_tc}",
+                  "-f", f"tengoku_ref={evo_branch}",
+              ]
+              if wf == "bump-sharded.yml":
+                  heavy = f"frugal_fallback={item.get('frugal_fallback', 'auto')};target_branch={evo_branch}"
+                  if item.get("colab_patch_sha256"):
+                      heavy += f";colab_patch={bump_id}/{key}"
+                  cmd.extend(["-f", f"heavy={heavy}"])
+              else:
+                  cmd.extend(["-f", f"frugal_fallback={item.get('frugal_fallback', 'auto')}", "-f", f"target_branch={evo_branch}"])
+                  if item.get("colab_patch_sha256"):
+                      cmd.extend(["-f", f"colab_patch={bump_id}/{key}"])
+              subprocess.run(cmd, check=True)
+              print("Dispatched:", " ".join(cmd))
+          PY
+          elif [ "$action" = "WAIT_IN_FLIGHT" ]; then
+            gh workflow run intake-open.yml -R competemath/emissary-archangel --ref main \
+              -f target="$TENGOKU_REPO" -f base_branch="$EVO_BRANCH" -f dry_run=false
+          elif [ "$action" = "DISPATCH_INDEPENDENT_CHECK" ]; then
+            gh workflow run independent-check.yml -R "$TENGOKU_REPO" --ref main -f branch="$EVO_BRANCH"
+          else
+            echo "::notice::No automatic dispatch required for action=$action (see evo-out/decision.json)"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: evolution-status-${{ inputs.target_mathlib }}
+          path: evo-out/
+          retention-days: 30

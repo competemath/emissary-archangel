@@ -127,10 +127,12 @@ unsafe def main (args : List String) : IO Unit := do
       let raw := slice bytes prev sliceEnd
       prev := sliceEnd
       let startLine := (inputCtx.fileMap.toPosition (cmd.getPos?.getD parserState.pos)).line
+      let trimRightWs (s : String) : String :=
+        String.ofList ((s.toList.reverse.dropWhile Char.isWhitespace).reverse)
       -- From the slice, not getTailPos? (which sat one line short on multi-line commands).
-      let endLine := startLine + (raw.trimRight.toList.filter (· == '\n')).length
+      let endLine := startLine + ((trimRightWs raw).toList.filter (· == '\n')).length
       let (kind, text) := match results[i]! with
-        | some (some t) => ("expanded", t.trimRight ++ "\n\n")
+        | some (some t) => ("expanded", trimRightWs t ++ "\n\n")
         | some none => ("unexpanded", raw)
         | none => ("verbatim", raw)
       if kind == "expanded" then nExp := nExp + 1

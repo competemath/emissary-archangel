@@ -621,6 +621,43 @@ class TestCannonPoll(unittest.TestCase):
         for vote in flt.votes:
             self.assertFalse(vote.go, f"{vote.channel} failed open on missing telemetry: {vote}")
 
+    def test_configured_self_bump_routes_to_evolution_controller_and_respects_all_5_channels(self) -> None:
+        intake = make_clean_intake(enabled=False, paused=False)
+        intake["sources"]["tengoku-self"] = {
+            "kind": "self-bump",
+            "enabled": True,
+            "target": "prod",
+            "target_toolchain": "leanprover/lean4:v4.37.1",
+            "target_mathlib": "v4.37.1",
+            "evolution_branch": "evolution/v4.37.1",
+            "preservation_floor_bps": 9999,
+            "step_minors": 2,
+            "allow_colab_patches": True,
+            "retry_nonce": 0,
+        }
+        world = make_clean_world()
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        dec = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertTrue(dec.fire, dec.votes)
+        self.assertEqual(dec.action, "evolution-controller.yml")
+        cmd = cp.build_dispatch_command(dec, intake, workflow_inputs=world["workflow_inputs"])
+        self.assertIn("evolution-controller.yml", cmd)
+        self.assertIn("target_toolchain=leanprover/lean4:v4.37.1", cmd)
+        self.assertIn("preservation_floor_bps=9999", cmd)
+
+        # Channel 1 vetoes once tengoku main is already on v4.37.1
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.37.1"
+        dec_done = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertFalse(dec_done.fire)
+        self.assertFalse(next(v for v in dec_done.votes if v.channel == "ch1_tengoku_main").go)
+
+        # Floor < 9999 without override_reason is vetoed by Channel 5
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        intake["sources"]["tengoku-self"]["preservation_floor_bps"] = 9900
+        dec_low = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertFalse(dec_low.fire)
+        self.assertFalse(next(v for v in dec_low.votes if v.channel == "ch5_registration_and_caps").go)
+
 
 if __name__ == "__main__":
     unittest.main()

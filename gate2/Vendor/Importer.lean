@@ -296,8 +296,11 @@ def handleDecl (j : Json) : ImportM Unit := do
   else
     throw "unrecognized declaration entry"
 
+private def isBlankLine (s : String) : Bool :=
+  s.toList.all Char.isWhitespace
+
 def handleLine (line : String) : ImportM Unit := do
-  if line.trim.isEmpty then pure () else
+  if isBlankLine line then pure () else
   match Json.parse line with
   | .error e => throw s!"json parse error: {e}"
   | .ok j =>

@@ -339,10 +339,12 @@ check("every broken version was caught", caught === Object.keys(mutants).length,
     ["leanprover/lean4:v4.33.1", true],
     ["leanprover/lean4:v4.34.0-rc2", true],
     ["leanprover/lean4:v4.34.0", true],
+    ["leanprover/lean4:v4.35.0", true],
+    ["leanprover/lean4:v4.37.1", true],
+    ["leanprover/lean4:v4.40.0-rc1", true],
     [" leanprover/lean4:v4.33.0 ", true],
     ["leanprover/lean4:v4.29.1", false],
     ["leanprover/lean4:v4.32.0", false],
-    ["leanprover/lean4:v4.35.0", false],
     ["leanprover/lean4:v4.330.0", false],
     ["leanprover/lean4:v4.33.0-nightly", false],
     ["leanprover/lean4:v4.33.0-nightly-2026-10-01", false],
@@ -355,7 +357,7 @@ check("every broken version was caught", caught === Object.keys(mutants).length,
     [null, false],
     [undefined, false],
   ]
-  check("frugalSupportedToolchain: accepts Lean v4.33.x and v4.34.x only", tcCases.every(([tc, want]) => frugalSupportedToolchain(tc) === want), "")
+  check("frugalSupportedToolchain: accepts Lean v4.33+ releases and RCs only", tcCases.every(([tc, want]) => frugalSupportedToolchain(tc) === want), "")
 
   const flagCases = [
     [{}, false],
@@ -388,7 +390,7 @@ check("every broken version was caught", caught === Object.keys(mutants).length,
   const brokenFrugal = {
     "accepts any v4 toolchain": () => tcCases.every(([tc, want]) => (typeof tc === "string" && /^leanprover\/lean4:v4\./.test(tc)) === want),
     "accepts prefix v4.330": () => tcCases.every(([tc, want]) => (typeof tc === "string" && tc.startsWith("leanprover/lean4:v4.33")) === want),
-    "accepts arbitrary pre-release suffixes": () => tcCases.every(([tc, want]) => (typeof tc === "string" && /^leanprover\/lean4:v4\.(?:33|34)\.\d+(?:-[0-9A-Za-z.]+)?$/.test(tc.trim())) === want),
+    "accepts arbitrary pre-release suffixes": () => tcCases.every(([tc, want]) => (typeof tc === "string" && /^leanprover\/lean4:v4\.(?:3[3-9]|[4-9]\d)\.\d+(?:-[0-9A-Za-z.]+)?$/.test(tc.trim())) === want),
     "enabled by default": () => flagCases.every(([env, want]) => (env.EMISSARY_FRUGAL_FALLBACK !== "0") === want),
     "unbounded frugalMaxMB on 57 GB swap round": () => mbCases.every(([lim, , want]) => Math.floor((lim || 14336) / 4) === want),
   }

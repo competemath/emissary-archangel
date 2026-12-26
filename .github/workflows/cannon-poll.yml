@@ -47,6 +47,7 @@ jobs:
             /sources.json
             /.github/workflows/setup-auto.yml
             /.github/workflows/bump-sharded.yml
+            /.github/workflows/evolution-controller.yml
             /data/exports/*/setup.ci.json
           persist-credentials: false
       - name: Evaluate 5-channel anti-refire gate against competemath/dead-drop

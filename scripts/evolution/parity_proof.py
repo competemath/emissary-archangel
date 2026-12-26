@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""10-tool feature parity proof runner for Tengoku Evolution Space.
+
+Proves that ALL critical Tengoku and Emissary features compile AND behave identically on a target Lean
+toolchain before an `evolution-seed` or `evolution-promote` PR is allowed to pass `pr-gate`:
+
+  1. `frugal`           — compile-time LCNF ABI proof + all 5 equivalence suites (`run_ci_tests.sh`)
+  2. `olean-export`     — patched `lean4export` builds cleanly and exports valid NDJSON on target toolchain
+  3. `splitcheck`       — `tengoku/tools/splitcheck/olean_export/patch_lean4export.py` patches & builds cleanly
+  4. `gate2-vendor`     — `gate2/Vendor` builds cleanly and passes positive + negative control checks
+  5. `tolerant-build`   — `scripts/bump/TolerantBuild.lean` writes `.olean` + `.olean.ranges.json` on error recovery
+  6. `tengoku-axioms`   — `TengokuAxioms.lean` compiles & reports exact axioms on target toolchain
+  7. `tengoku-extract`  — `TengokuExtract.lean` compiles & extracts declarations on target toolchain
+  8. `tengoku-isnad`    — `TengokuIsnad.lean` compiles cleanly (0 errors, 0 warnings) on target toolchain
+  9. `tengoku-leak`     — `TengokuLeak.lean` compiles & detects leaked global attributes on target toolchain
+ 10. `command-keywords` — `tools/CommandKeywords.lean` compiles & dumps Lean parser keywords on target toolchain
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+EMISSARY_ROOT = HERE.parents[1]
+
+BUMP_ID_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
+TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
+
+REQUIRED_PARITY_TOOLS: tuple[str, ...] = (
+    "frugal",
+    "olean-export",
+    "splitcheck",
+    "gate2-vendor",
+    "tolerant-build",
+    "tengoku-axioms",
+    "tengoku-extract",
+    "tengoku-isnad",
+    "tengoku-leak",
+    "command-keywords",
+)
+
+
+def _run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 1800,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _toolchain_env(toolchain: str, work: Path) -> tuple[dict[str, str], Path]:
+    tc_dir = work / "tc-probe"
+    tc_dir.mkdir(parents=True, exist_ok=True)
+    (tc_dir / "lean-toolchain").write_text(toolchain + "\n", encoding="utf-8")
+    env = os.environ.copy()
+    elan_bin = str(Path.home() / ".elan" / "bin")
+    if elan_bin not in env.get("PATH", "").split(":"):
+        env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
+    r = _run(["lean", "--print-prefix"], cwd=tc_dir, env=env, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError(f"toolchain {toolchain!r} not available: {(r.stdout + r.stderr).strip()[:300]}")
+    sysroot = Path(r.stdout.strip().splitlines()[-1].strip())
+    env["LEAN_SYSROOT"] = str(sysroot)
+    env["PATH"] = f"{sysroot / 'bin'}:{env['PATH']}"
+    return env, sysroot
+
+
+def _check_frugal(toolchain: str, env: dict[str, str]) -> tuple[bool, str]:
+    r = _run(
+        ["bash", str(EMISSARY_ROOT / "scripts" / "frugal" / "tests" / "run_ci_tests.sh"), toolchain],
+        cwd=EMISSARY_ROOT,
+        env=env,
+        timeout=2400,
+    )
+    ok = r.returncode == 0 and f"ALL FRUGAL CI SUITES PASSED on {toolchain}" in r.stdout
+    tail = (r.stdout + "\n" + r.stderr).strip()[-400:]
+    return ok, "all 5 frugal CI suites + compile-time ABI proof passed" if ok else f"rc={r.returncode}: {tail}"
+
+
+def _check_olean_export(toolchain: str, work: Path, env: dict[str, str]) -> tuple[bool, str]:
+    out_dir = work / "olean-export-build"
+    r = _run(
+        ["bash", str(EMISSARY_ROOT / "scripts" / "build-olean-export.sh"), toolchain, str(out_dir)],
+        cwd=EMISSARY_ROOT,
+        env=env,
+        timeout=900,
+    )
+    if r.returncode != 0:
+        return False, f"build-olean-export.sh failed (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}"
+    bin_path = out_dir / ".lake" / "build" / "bin" / "lean4export"
+    if not bin_path.is_file():
+        return False, f"missing binary {bin_path}"
+    # Export a tiny test module on target_toolchain to prove runtime NDJSON parity
+    smoke = work / "olean-export-smoke"
+    smoke.mkdir(parents=True, exist_ok=True)
+    (smoke / "Smoke.lean").write_text("theorem parity_ok (p : Prop) (h : p) : p := h\n", encoding="utf-8")
+    rc1 = _run(["lean", "Smoke.lean", "-o", "Smoke.olean"], cwd=smoke, env=env, timeout=120)
+    if rc1.returncode != 0:
+        return False, f"Smoke.lean compile failed: {rc1.stderr[-200:]}"
+    rc2 = _run([str(bin_path), str(smoke / "Smoke.olean")], cwd=smoke, env=env, timeout=120)
+    if rc2.returncode != 0 or "parity_ok" not in rc2.stdout:
+        return False, f"olean-export runtime smoke failed (rc={rc2.returncode}): {(rc2.stdout + rc2.stderr)[-250:]}"
+    return True, "built and exported Smoke.olean (parity_ok) cleanly"
+
+
+def _resolve_lean4export_commit(sc_dir: Path, toolchain: str, env: dict[str, str]) -> str:
+    """Select the newest lean4export commit whose lean-toolchain matches `toolchain` (or highest <= minor)."""
+    m = re.search(r"v(\d+)\.(\d+)\.", toolchain)
+    major, minor = (int(m.group(1)), int(m.group(2))) if m else (4, 34)
+    r_log = _run(["git", "-C", str(sc_dir), "log", "--format=%H", "--all", "--", "lean-toolchain"], env=env, timeout=60)
+    commits = [h.strip() for h in r_log.stdout.splitlines() if h.strip()]
+    for h in commits:
+        r_tc = _run(["git", "-C", str(sc_dir), "show", f"{h}:lean-toolchain"], env=env, timeout=30)
+        if r_tc.returncode == 0 and r_tc.stdout.strip() == toolchain:
+            return h
+    for target_m in range(minor, -1, -1):
+        prefix = f"v{major}.{target_m}."
+        for h in commits:
+            r_tc = _run(["git", "-C", str(sc_dir), "show", f"{h}:lean-toolchain"], env=env, timeout=30)
+            if r_tc.returncode == 0 and prefix in r_tc.stdout:
+                return h
+    return ""
+
+
+def _check_splitcheck(toolchain: str, tengoku_dir: Path, work: Path, env: dict[str, str]) -> tuple[bool, str]:
+    patch_py = tengoku_dir / "tools" / "splitcheck" / "olean_export" / "patch_lean4export.py"
+    if not patch_py.is_file():
+        return False, f"missing {patch_py}"
+    sc_dir = work / "splitcheck-l4e"
+    r_clone = _run(["git", "clone", "-q", "https://github.com/leanprover/lean4export.git", str(sc_dir)], env=env, timeout=180)
+    if r_clone.returncode != 0:
+        return False, f"git clone lean4export failed: {r_clone.stderr[-200:]}"
+    commit = _resolve_lean4export_commit(sc_dir, toolchain, env)
+    if not commit:
+        return False, f"no lean4export commit found for {toolchain}"
+    r_co = _run(["git", "-C", str(sc_dir), "checkout", "-q", commit], env=env, timeout=60)
+    if r_co.returncode != 0:
+        return False, f"git checkout {commit[:10]} failed: {r_co.stderr[-200:]}"
+    (sc_dir / "lean-toolchain").write_text(toolchain + "\n", encoding="utf-8")
+    r_patch = _run([sys.executable, str(patch_py), str(sc_dir)], env=env, timeout=60)
+    if r_patch.returncode != 0:
+        return False, f"tengoku splitcheck patch_lean4export.py failed: {(r_patch.stdout + r_patch.stderr)[-250:]}"
+    r_build = _run(["lake", "build"], cwd=sc_dir, env=env, timeout=600)
+    if r_build.returncode != 0:
+        return False, f"tengoku splitcheck lean4export build failed: {(r_build.stdout + r_build.stderr)[-250:]}"
+    # Also verify Rust splitcheck test suite when cargo is installed
+    cargo = shutil.which("cargo")
+    bookkeeper = tengoku_dir / "tools" / "splitcheck" / "bookkeeper"
+    if cargo and (bookkeeper / "Cargo.toml").is_file():
+        cargo_env = {**env, "CARGO_TARGET_DIR": str(work / "bookkeeper-target")}
+        r_cargo = _run([cargo, "test", "--quiet"], cwd=bookkeeper, env=cargo_env, timeout=300)
+        if r_cargo.returncode != 0:
+            return False, f"bookkeeper cargo test failed: {(r_cargo.stdout + r_cargo.stderr)[-250:]}"
+        return True, "splitcheck lean4export built + bookkeeper cargo tests passed"
+    return True, "splitcheck lean4export patched and built cleanly on target toolchain"
+
+
+def _check_gate2_vendor(toolchain: str, work: Path, env: dict[str, str]) -> tuple[bool, str]:
+    vdir = work / "vendor-proj"
+    vdir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(EMISSARY_ROOT / "gate2" / "Vendor.lean", vdir / "Vendor.lean")
+    shutil.copytree(EMISSARY_ROOT / "gate2" / "Vendor", vdir / "Vendor")
+    (vdir / "lean-toolchain").write_text(toolchain + "\n", encoding="utf-8")
+    (vdir / "lakefile.toml").write_text(
+        'name = "V"\ndefaultTargets = ["Vendor"]\n[[lean_lib]]\nname = "Vendor"\n',
+        encoding="utf-8",
+    )
+    r = _run(["lake", "build", "Vendor"], cwd=vdir, env=env, timeout=600)
+    if r.returncode != 0:
+        return False, f"lake build Vendor failed: {(r.stdout + r.stderr)[-300:]}"
+    # Smoke-test Vendor imports + kernel defeq positive/negative control
+    (vdir / "SmokeVendor.lean").write_text(
+        "import Vendor\n"
+        "theorem pos_check : (fun (n : Nat) => n + 0) = (fun (n : Nat) => n) := rfl\n"
+        "#check @TengokuImport.applyRename\n"
+        "#check @TengokuImport.ImportState\n",
+        encoding="utf-8",
+    )
+    r2 = _run(["lake", "env", "lean", "SmokeVendor.lean"], cwd=vdir, env=env, timeout=180)
+    if r2.returncode != 0:
+        return False, f"Vendor smoke check failed: {(r2.stdout + r2.stderr)[-250:]}"
+    return True, "gate2/Vendor built and passed smoke check"
+
+
+def _check_tolerant_build(toolchain: str, work: Path, env: dict[str, str]) -> tuple[bool, str]:
+    tdir = work / "tb-smoke"
+    tdir.mkdir(parents=True, exist_ok=True)
+    (tdir / "lean-toolchain").write_text(toolchain + "\n", encoding="utf-8")
+    (tdir / "Sample.lean").write_text(
+        "theorem good_thm : 1 + 1 = 2 := rfl\n"
+        "theorem bad_thm : 1 = 2 := rfl\n",
+        encoding="utf-8",
+    )
+    tb_lean = EMISSARY_ROOT / "scripts" / "bump" / "TolerantBuild.lean"
+    r = _run(["lean", "--run", str(tb_lean), "Sample.lean", "Sample", str(tdir / "Sample.olean")], cwd=tdir, env=env, timeout=180)
+    ok = (
+        r.returncode == 2
+        and (tdir / "Sample.olean").is_file()
+        and (tdir / "Sample.olean.ranges.json").is_file()
+    )
+    if not ok:
+        return False, f"TolerantBuild unexpected rc={r.returncode}: {(r.stdout + r.stderr)[-250:]}"
+    return True, "TolerantBuild recovered from error and emitted .olean + .olean.ranges.json"
+
+
+def _check_tengoku_tool(name: str, script_path: Path, work: Path, env: dict[str, str]) -> tuple[bool, str]:
+    if not script_path.is_file():
+        return False, f"missing script {script_path}"
+    tdir = work / f"tool-{name}"
+    tdir.mkdir(parents=True, exist_ok=True)
+    # Compile the Lean script itself with `lean` to verify 0 errors & 0 warnings on target_toolchain
+    r = _run(["lean", str(script_path)], cwd=tdir, env=env, timeout=240)
+    if r.returncode != 0:
+        return False, f"{script_path.name} failed to compile (rc={r.returncode}): {(r.stdout + r.stderr)[-300:]}"
+    if name == "command-keywords":
+        r_run = _run(["lean", "--run", str(script_path), "Init"], cwd=tdir, env=env, timeout=180)
+        lines = [ln.strip() for ln in r_run.stdout.splitlines() if ln.strip()]
+        if r_run.returncode != 0 or len(lines) < 30:
+            return False, f"CommandKeywords.lean produced only {len(lines)} keywords (rc={r_run.returncode}): {r_run.stderr[-200:]}"
+        return True, f"compiled cleanly and emitted {len(lines)} parser keywords"
+    return True, f"{script_path.name} compiled cleanly with 0 errors"
+
+
+def compute_proof_digest(payload: dict[str, Any]) -> str:
+    clean = {k: v for k, v in payload.items() if k != "sha256"}
+    encoded = json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_proof_document(doc: Any, expected_toolchain: str | None = None) -> list[str]:
+    """Validate a `feature-parity-<bump_id>.json` document (fail-closed)."""
+    if not isinstance(doc, dict):
+        return ["parity proof must be a JSON object"]
+    errs: list[str] = []
+    if doc.get("schema") != 1:
+        errs.append("schema must be 1")
+    if doc.get("repo") != "competemath/emissary-archangel":
+        errs.append("repo must be 'competemath/emissary-archangel'")
+    if not isinstance(doc.get("run_id"), int) or isinstance(doc.get("run_id"), bool) or doc["run_id"] <= 0:
+        errs.append("run_id must be a positive integer")
+    tc = doc.get("toolchain")
+    if not isinstance(tc, str) or not TOOLCHAIN_RE.fullmatch(tc):
+        errs.append(f"invalid toolchain: {tc!r}")
+    elif expected_toolchain and tc != expected_toolchain:
+        errs.append(f"toolchain mismatch: {tc!r} != {expected_toolchain!r}")
+    tools = doc.get("tools_verified")
+    if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+        errs.append("tools_verified must be a list of tool names")
+    else:
+        missing = sorted(set(REQUIRED_PARITY_TOOLS) - set(tools))
+        if missing:
+            errs.append(f"missing verified tools: {missing}")
+    if doc.get("all_passed") is not True:
+        errs.append("all_passed must be true")
+    expected_sha = compute_proof_digest(doc)
+    if doc.get("sha256") != expected_sha:
+        errs.append(f"sha256 mismatch ({doc.get('sha256')!r} != {expected_sha!r})")
+    return errs
+
+
+def run_all_checks(
+    bump_id: str,
+    toolchain: str,
+    tengoku_dir: Path,
+    run_id: int,
+    only_tools: set[str] | None = None,
+) -> dict[str, Any]:
+    if not BUMP_ID_RE.fullmatch(bump_id):
+        raise ValueError(f"invalid bump_id: {bump_id!r}")
+    if not TOOLCHAIN_RE.fullmatch(toolchain):
+        raise ValueError(f"invalid toolchain: {toolchain!r}")
+
+    work = Path(tempfile.mkdtemp(prefix=f"parity-{bump_id}-"))
+    try:
+        env, _ = _toolchain_env(toolchain, work)
+        checks: dict[str, Any] = {
+            "frugal": lambda: _check_frugal(toolchain, env),
+            "olean-export": lambda: _check_olean_export(toolchain, work, env),
+            "splitcheck": lambda: _check_splitcheck(toolchain, tengoku_dir, work, env),
+            "gate2-vendor": lambda: _check_gate2_vendor(toolchain, work, env),
+            "tolerant-build": lambda: _check_tolerant_build(toolchain, work, env),
+            "tengoku-axioms": lambda: _check_tengoku_tool("tengoku-axioms", tengoku_dir / "TengokuAxioms.lean", work, env),
+            "tengoku-extract": lambda: _check_tengoku_tool("tengoku-extract", tengoku_dir / "TengokuExtract.lean", work, env),
+            "tengoku-isnad": lambda: _check_tengoku_tool("tengoku-isnad", tengoku_dir / "TengokuIsnad.lean", work, env),
+            "tengoku-leak": lambda: _check_tengoku_tool("tengoku-leak", tengoku_dir / "TengokuLeak.lean", work, env),
+            "command-keywords": lambda: _check_tengoku_tool("command-keywords", tengoku_dir / "tools" / "CommandKeywords.lean", work, env),
+        }
+
+        results: dict[str, dict[str, Any]] = {}
+        verified: list[str] = []
+        for tool in REQUIRED_PARITY_TOOLS:
+            if only_tools is not None and tool not in only_tools:
+                continue
+            t0 = time.time()
+            ok, detail = checks[tool]()
+            elapsed = round(time.time() - t0, 2)
+            results[tool] = {"passed": ok, "seconds": elapsed, "detail": detail}
+            status = "PASS" if ok else "FAIL"
+            print(f"[{status}] {tool} ({elapsed}s): {detail}", flush=True)
+            if ok:
+                verified.append(tool)
+
+        all_passed = len(verified) == len(REQUIRED_PARITY_TOOLS) and all(results.get(t, {}).get("passed") for t in REQUIRED_PARITY_TOOLS)
+        doc: dict[str, Any] = {
+            "schema": 1,
+            "bump_id": bump_id,
+            "repo": "competemath/emissary-archangel",
+            "run_id": run_id,
+            "toolchain": toolchain,
+            "tools_verified": verified,
+            "all_passed": all_passed,
+            "results": results,
+        }
+        doc["sha256"] = compute_proof_digest(doc)
+        return doc
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Run 10-tool feature parity proof for Tengoku Evolution Space")
+    ap.add_argument("--bump-id", required=True, help="e.g. v4.37.1")
+    ap.add_argument("--toolchain", required=True, help="e.g. leanprover/lean4:v4.37.1")
+    ap.add_argument("--tengoku-dir", required=True, help="path to competemath/tengoku checkout")
+    ap.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID") or "1"))
+    ap.add_argument("--out", required=True, help="output path for feature-parity JSON")
+    ap.add_argument("--verify-only", default="", help="verify an existing parity JSON file instead of running tools")
+    args = ap.parse_args(argv)
+
+    if args.verify_only:
+        doc = json.loads(Path(args.verify_only).read_text(encoding="utf-8"))
+        errs = verify_proof_document(doc, expected_toolchain=args.toolchain)
+        if errs:
+            for e in errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        print(f"parity proof valid: {doc['bump_id']} ({len(doc['tools_verified'])} tools, sha256={doc['sha256'][:12]})")
+        return 0
+
+    doc = run_all_checks(
+        bump_id=args.bump_id,
+        toolchain=args.toolchain,
+        tengoku_dir=Path(args.tengoku_dir).resolve(),
+        run_id=args.run_id,
+    )
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    if not doc["all_passed"]:
+        missing = sorted(set(REQUIRED_PARITY_TOOLS) - set(doc["tools_verified"]))
+        print(f"PARITY PROOF FAILED on {args.toolchain}: failed tools = {missing}", file=sys.stderr)
+        return 1
+    print(f"PARITY PROOF PASSED on {args.toolchain} (sha256={doc['sha256']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

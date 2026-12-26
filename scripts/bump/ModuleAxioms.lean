@@ -53,10 +53,14 @@ def check (mods : NameSet) : CoreM UInt32 := do
   IO.println s!"axioms: {checked} declarations checked, {bad} with non-standard axioms"
   return 0
 
+/-- Trim leading and trailing whitespace without depending on Lean's String.trim vs String.trimAscii API changes. -/
+private def trimWs (s : String) : String :=
+  String.ofList (((s.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse)
+
 unsafe def main (argv : List String) : IO UInt32 := do
   enableInitializersExecution
   let [file] := argv | IO.eprintln "usage: ModuleAxioms.lean <modules.txt>"; return 2
-  let names := ((← IO.FS.lines file).toList.map String.trim).filter (· != "") |>.map listModuleName
+  let names := ((← IO.FS.lines file).toList.map trimWs).filter (· != "") |>.map listModuleName
   initSearchPath (← findSysroot)
   let env ← importModules (names.toArray.map fun m => { module := m }) {} (trustLevel := 0) (loadExts := true)
   let ctx : Core.Context := { fileName := "<ModuleAxioms>", fileMap := default, maxHeartbeats := 0 }

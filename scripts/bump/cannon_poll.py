@@ -102,6 +102,10 @@ MONITORED_REPOS = (
     "competemath/tengoku-sandbox",
 )
 
+BUMP_ID_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
+TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
+EVO_BRANCH_RE = re.compile(r"^evolution/(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
+
 DEFAULT_WORKFLOW_INPUTS: dict[str, set[str]] = {
     "setup-auto.yml": {"key", "mode", "shards", "tengoku_ref", "force", "dry_run"},
     "bump-sharded.yml": {
@@ -130,6 +134,17 @@ DEFAULT_WORKFLOW_INPUTS: dict[str, set[str]] = {
         "fill_from",
         "fill_unrecorded",
         "imports",
+    },
+    "evolution-controller.yml": {
+        "key",
+        "target_toolchain",
+        "target_mathlib",
+        "evolution_branch",
+        "preservation_floor_bps",
+        "step_minors",
+        "allow_colab_patches",
+        "target",
+        "dry_run",
     },
 }
 
@@ -162,12 +177,26 @@ def _effective_target(entry: dict[str, Any], default_target: Any = "sandbox") ->
 
 
 def compute_config_hash(entry: dict[str, Any], default_target: Any = "sandbox") -> str:
-    """Deterministic SHA-256 over the effective intake configuration (`commit`, effective `target`, `options`)."""
-    canonical_payload = {
-        "commit": entry.get("commit"),
-        "target": _effective_target(entry, default_target),
-        "options": entry.get("options"),
-    }
+    """Deterministic SHA-256 over the effective intake configuration."""
+    if entry.get("kind") == "self-bump":
+        canonical_payload: dict[str, Any] = {
+            "kind": "self-bump",
+            "target": _effective_target(entry, default_target),
+            "target_toolchain": entry.get("target_toolchain"),
+            "target_mathlib": entry.get("target_mathlib"),
+            "evolution_branch": entry.get("evolution_branch"),
+            "preservation_floor_bps": entry.get("preservation_floor_bps", 9999),
+            "step_minors": entry.get("step_minors", 2),
+            "allow_colab_patches": entry.get("allow_colab_patches", True),
+            "upstream_updated_libs": entry.get("upstream_updated_libs", []),
+            "options": entry.get("options"),
+        }
+    else:
+        canonical_payload = {
+            "commit": entry.get("commit"),
+            "target": _effective_target(entry, default_target),
+            "options": entry.get("options"),
+        }
     encoded = json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
@@ -256,6 +285,12 @@ def ch1_tengoku_main(key: str, entry: dict[str, Any], world: dict[str, Any]) -> 
         tengoku_ingested = world.get("tengoku_ingested")
         if not isinstance(tengoku_ingested, dict):
             return ChannelVote("ch1_tengoku_main", False, "fail-closed: tengoku main intake state unavailable")
+        if entry.get("kind") == "self-bump":
+            target_tc = entry.get("target_toolchain")
+            main_tc = world.get("tengoku_main_toolchain")
+            if isinstance(main_tc, str) and target_tc and main_tc.strip() == str(target_tc).strip():
+                return ChannelVote("ch1_tengoku_main", False, f"tengoku main is already on {target_tc}")
+            return ChannelVote("ch1_tengoku_main", True, f"tengoku main toolchain ({main_tc or 'unknown'}) != {target_tc or 'unset'}")
         want_commit = entry.get("commit")
         opts = entry.get("options") if isinstance(entry.get("options"), dict) else {}
         only_mods = opts.get("only_modules") if isinstance(opts.get("only_modules"), list) else []
@@ -308,7 +343,12 @@ def ch2_open_prs(key: str, entry: dict[str, Any], world: dict[str, Any]) -> Chan
             branch = str(pr.get("headRefName") or "")
             repo = str(pr.get("repo") or "")
             num = pr.get("number")
-            if _source_matches_title_or_branch(key, title, branch):
+            if entry.get("kind") == "self-bump":
+                evo_br = str(entry.get("evolution_branch") or "")
+                bump_id = str(entry.get("target_mathlib") or "")
+                if evo_br and (branch == evo_br or (bump_id and f"evolution-promote: {bump_id}" in title.lower())):
+                    return ChannelVote("ch2_open_prs", False, f"evolution PR already open ({repo}#{num}: {title[:80]})")
+            elif _source_matches_title_or_branch(key, title, branch):
                 return ChannelVote("ch2_open_prs", False, f"open PR already active ({repo}#{num}: {title[:80]})")
         return ChannelVote("ch2_open_prs", True, "no open PR for source")
     except Exception as exc:
@@ -408,7 +448,7 @@ def ch4_ledger(key: str, entry: dict[str, Any], cfg_hash: str, world: dict[str, 
         ):
             return ChannelVote("ch4_ledger", False, "fail-closed: invalid ledger status or retry_nonce")
 
-        want_commit = entry.get("commit")
+        want_commit = entry.get("target_toolchain") if entry.get("kind") == "self-bump" else entry.get("commit")
         want_nonce = entry.get("retry_nonce", 0)
 
         if status == "running" and last_commit == want_commit and last_nonce >= want_nonce:
@@ -475,7 +515,47 @@ def ch5_registration_and_caps(
             return ChannelVote("ch5_registration_and_caps", False, "invalid source key or entry object")
         kind = entry.get("kind")
         if kind == "self-bump":
-            return ChannelVote("ch5_registration_and_caps", False, "self-bump is reserved and hard-blocked")
+            if entry.get("enabled") is not True:
+                return ChannelVote("ch5_registration_and_caps", False, "self-bump is reserved and disabled (enabled != true)")
+            target = _effective_target(entry, default_target)
+            if not isinstance(target, str) or target not in ("sandbox", "prod"):
+                return ChannelVote("ch5_registration_and_caps", False, f"self-bump is reserved: invalid target {target!r}")
+            t_tc = entry.get("target_toolchain")
+            t_ml = entry.get("target_mathlib")
+            evo_br = entry.get("evolution_branch")
+            if (
+                not isinstance(t_tc, str)
+                or not TOOLCHAIN_RE.fullmatch(t_tc)
+                or not isinstance(t_ml, str)
+                or not BUMP_ID_RE.fullmatch(t_ml)
+                or evo_br != f"evolution/{t_ml}"
+            ):
+                return ChannelVote(
+                    "ch5_registration_and_caps",
+                    False,
+                    "self-bump is reserved and requires valid target_toolchain, target_mathlib, and matching evolution_branch",
+                )
+            floor_bps = entry.get("preservation_floor_bps", 9999)
+            if not isinstance(floor_bps, int) or isinstance(floor_bps, bool) or not (0 <= floor_bps <= 10000):
+                return ChannelVote("ch5_registration_and_caps", False, "self-bump preservation_floor_bps must be integer 0..10000")
+            if floor_bps < 9999:
+                ov = entry.get("override_reason")
+                if not isinstance(ov, str) or len(ov.strip()) < 20:
+                    return ChannelVote(
+                        "ch5_registration_and_caps",
+                        False,
+                        "self-bump below 99.99% requires explicit override_reason (>= 20 chars) and mikaelbashir14096545 review",
+                    )
+            step_m = entry.get("step_minors", 2)
+            if not isinstance(step_m, int) or isinstance(step_m, bool) or not (1 <= step_m <= 4):
+                return ChannelVote("ch5_registration_and_caps", False, "self-bump step_minors must be integer 1..4")
+            nonce = entry.get("retry_nonce", 0)
+            if not isinstance(nonce, int) or isinstance(nonce, bool) or not (0 <= nonce <= HARD_MAX_RETRY_NONCE):
+                return ChannelVote("ch5_registration_and_caps", False, f"retry_nonce out of bounds (0..{HARD_MAX_RETRY_NONCE})")
+            wf_map = world.get("workflow_inputs")
+            if not isinstance(wf_map, dict) or "evolution-controller.yml" not in wf_map:
+                return ChannelVote("ch5_registration_and_caps", False, "self-bump is reserved: evolution-controller.yml unavailable")
+            return ChannelVote("ch5_registration_and_caps", True, f"self-bump validated for {evo_br} ({t_tc}, floor={floor_bps} bps)")
         if kind != "library":
             return ChannelVote("ch5_registration_and_caps", False, f"unsupported kind: {kind!r}")
         if entry.get("enabled") is not True:
@@ -597,7 +677,7 @@ def evaluate_poll(intake_cfg: Any, world: dict[str, Any]) -> list[SourceDecision
         entry_dict = entry if isinstance(entry, dict) else {}
         cfg_hash = (
             compute_config_hash(entry_dict, default_target=default_target)
-            if entry_dict.get("kind") == "library"
+            if entry_dict.get("kind") in ("library", "self-bump")
             else None
         )
 
@@ -614,7 +694,10 @@ def evaluate_poll(intake_cfg: Any, world: dict[str, Any]) -> list[SourceDecision
         if unanimous_go:
             dispatched += 1
             target_repo = "competemath/emissary-archangel"
-            action = "bump-sharded.yml" if key in setup_ready else "setup-auto.yml"
+            if entry_dict.get("kind") == "self-bump":
+                action = "evolution-controller.yml"
+            else:
+                action = "bump-sharded.yml" if key in setup_ready else "setup-auto.yml"
 
         decisions.append(
             SourceDecision(
@@ -838,8 +921,12 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
             except (OSError, ValueError):
                 pass
 
+    tengoku_tc_obj = _gh_json(["api", "repos/competemath/tengoku/contents/lean-toolchain?ref=main"])
+    tengoku_main_tc = base64.b64decode(str(tengoku_tc_obj.get("content") or "")).decode("utf-8").strip() if isinstance(tengoku_tc_obj, dict) else ""
+
     world = {
         "tengoku_ingested": tengoku_ingested,
+        "tengoku_main_toolchain": tengoku_main_tc,
         "open_prs": open_prs,
         "active_runs": active_runs,
         "active_runner_jobs": active_runner_jobs,
@@ -863,19 +950,48 @@ def build_dispatch_command(
     if not KEY_RE.match(key):
         raise ValueError(f"refusing invalid source key: {key!r}")
     action = decision.action
-    if action not in ("setup-auto.yml", "bump-sharded.yml"):
+    if action not in ("setup-auto.yml", "bump-sharded.yml", "evolution-controller.yml"):
         raise ValueError(f"unsupported dispatch action: {action!r}")
     target_repo = decision.target_repo or "competemath/emissary-archangel"
     if target_repo != "competemath/emissary-archangel":
         raise ValueError(f"unsupported dispatch repository: {target_repo!r}")
 
     entry = intake_cfg["sources"][key]
-    opts = entry["options"]
     default_target = _resolve_default_target(intake_cfg.get("global"))
     raw_target = _effective_target(entry, default_target)
     if not isinstance(raw_target, str) or raw_target not in ("sandbox", "prod"):
         raise ValueError(f"refusing dispatch for {key}: invalid target: {raw_target!r}")
     eff_target = raw_target
+
+    if action == "evolution-controller.yml":
+        return [
+            "gh",
+            "workflow",
+            "run",
+            action,
+            "-R",
+            target_repo,
+            "-f",
+            f"key={key}",
+            "-f",
+            f"target_toolchain={entry['target_toolchain']}",
+            "-f",
+            f"target_mathlib={entry['target_mathlib']}",
+            "-f",
+            f"evolution_branch={entry['evolution_branch']}",
+            "-f",
+            f"preservation_floor_bps={int(entry.get('preservation_floor_bps', 9999))}",
+            "-f",
+            f"step_minors={int(entry.get('step_minors', 2))}",
+            "-f",
+            f"allow_colab_patches={'true' if entry.get('allow_colab_patches', True) else 'false'}",
+            "-f",
+            f"target={eff_target}",
+            "-f",
+            "dry_run=false",
+        ]
+
+    opts = entry["options"]
     wf_map = workflow_inputs if workflow_inputs is not None else DEFAULT_WORKFLOW_INPUTS
     wf_inputs = set(wf_map.get(action) or DEFAULT_WORKFLOW_INPUTS[action])
 
@@ -984,7 +1100,7 @@ def record_running_ledger_entry(
 
     payload_doc = {
         "source": key,
-        "last_commit": entry["commit"],
+        "last_commit": entry["target_toolchain"] if entry.get("kind") == "self-bump" else entry["commit"],
         "config_hash": cfg_hash,
         "retry_nonce": int(entry.get("retry_nonce", 0)),
         "status": "running",

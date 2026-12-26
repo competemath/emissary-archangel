@@ -512,6 +512,59 @@ if printf '%s\n' "$closure_out" | grep -q '_frugal'; then
 fi
 echo "  ok lake-int (stock -> frugal rolling parts -> stock + leanchecker + corpus-closure-batch)"
 
+echo "=== Suite 5: Multi-link snapshot resume + dropTheoremSnapshots ABI parity ==="
+SNAP="$WORK/snap-abi"
+mkdir -p "$SNAP"
+python3 - "$SNAP/Many.lean" <<'PY'
+import sys
+lines = [
+    "namespace SnapAbi",
+    "def baseVal (n : Nat) : Nat := match n with | 0 => 1 | k + 1 => baseVal k + 2",
+    "structure Box where x : Nat",
+    "def mkBox (n : Nat) : Box := ⟨baseVal n⟩",
+]
+for i in range(40):
+    lines.append(f"theorem thm_{i} (n : Nat) : baseVal n + {i} = {i} + baseVal n := Nat.add_comm _ _")
+lines += [
+    "theorem finalThm : (mkBox 2).x = 5 := rfl",
+    "end SnapAbi",
+]
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PY
+cat > "$SNAP/Downstream.lean" <<'EOF'
+import Many
+theorem checkDefEq : SnapAbi.baseVal 3 = 7 := by
+  simp [SnapAbi.baseVal]
+theorem checkFinal : (SnapAbi.mkBox 2).x = 5 := SnapAbi.finalThm
+EOF
+set +e
+(cd "$SNAP" && FRUGAL_CUT_STEPS=0 FRUGAL_KEEP_SNAPSHOTS=1 "$FR" Many.lean -o ref.olean --module Many > ref.log 2>&1)
+s5_ref=$?
+(cd "$SNAP" && run_until_done drop.log env FRUGAL_CUT_STEPS=0 FRUGAL_KEEP_SNAPSHOTS=0 FRUGAL_MAX_COMMANDS=12 "$FR" Many.lean -o Many.olean --module Many)
+s5_drop=$?
+set -e
+if [ "$s5_ref" -ne 0 ] || [ "$s5_drop" -ne 0 ] || [ ! -f "$SNAP/ref.olean" ] || [ ! -f "$SNAP/Many.olean" ]; then
+  fail_case "[snap-abi]: multi-link resume + dropTheoremSnapshots failed (ref=$s5_ref drop=$s5_drop)"
+  cat "$SNAP/drop.log" || true
+else
+  if ! grep -q 'carried on from link 2' "$SNAP/drop.log"; then
+    fail_case "[snap-abi]: expected multi-link CompactedRegion resume (link >= 2) in drop.log"
+    cat "$SNAP/drop.log" || true
+  elif ! "$LEAN_BIN/lean" --run "$TESTS/Inspect.lean" "$SNAP/Many.olean" "$SNAP/ref.olean" SnapAbi.baseVal SnapAbi.mkBox SnapAbi.thm_0 SnapAbi.thm_39 SnapAbi.finalThm > "$SNAP/inspect.log" 2>&1; then
+    fail_case "[snap-abi]: Inspect.lean mismatch between kept vs dropped theorem snapshots"
+    cat "$SNAP/inspect.log" || true
+  elif ! check_leanchecker "$SNAP/Many.olean" Many; then
+    fail_case "[snap-abi]: leanchecker rejected Many.olean"
+  elif ! (cd "$SNAP" && LEAN_PATH="$SNAP" "$LEAN_BIN/lean" Downstream.lean -o Downstream.olean > downstream.log 2>&1); then
+    fail_case "[snap-abi]: downstream realization of SnapAbi.baseVal failed after dropTheoremSnapshots"
+    cat "$SNAP/downstream.log" || true
+  elif ! check_leanchecker "$SNAP/Downstream.olean" Downstream; then
+    fail_case "[snap-abi]: leanchecker rejected Downstream.olean"
+  else
+    echo "  ok snap-abi (multi-link CompactedRegion save/load + dropTheoremSnapshots + downstream def realization)"
+  fi
+fi
+
 if [ "$bad" -ne 0 ]; then
   echo "FAILED: $bad failure(s) on $TC"
   exit 1

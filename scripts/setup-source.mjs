@@ -913,7 +913,7 @@ async function build(modules) {
       let peak = Math.max(k.mb, retryKill.mb)
       if (FRUGAL_FALLBACK) {
         if (!frugalSupportedToolchain(src.toolchain)) {
-          log(`memory: frugal fallback skipped for ${m} (toolchain ${src.toolchain} is outside verified v4.33-v4.34)`)
+          log(`memory: frugal fallback skipped for ${m} (toolchain ${src.toolchain} is outside supported Lean v4.33+ releases/RCs)`)
         } else {
           log(`memory: ${m} exceeded ${RETRY_FOOTPRINT_MB} MB alone (killed at ${peak} MB); trying frugal rolling-parts fallback`)
           if (await buildWithFrugal(m)) {

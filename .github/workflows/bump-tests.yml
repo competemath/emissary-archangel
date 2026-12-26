@@ -5,9 +5,9 @@ name: bump-tests
 on:
   push:
     branches: [main]
-    paths: ["scripts/**", ".github/workflows/bump-tests.yml", ".github/workflows/bump-sharded.yml", ".github/workflows/bump-library.yml", ".github/workflows/intake-open.yml", ".github/workflows/bump-shard.yml", ".github/workflows/translate-all.yml", ".github/workflows/translate.yml"]
+    paths: ["scripts/**", "colab/**", ".github/workflows/bump-tests.yml", ".github/workflows/bump-sharded.yml", ".github/workflows/bump-library.yml", ".github/workflows/intake-open.yml", ".github/workflows/bump-shard.yml", ".github/workflows/translate-all.yml", ".github/workflows/translate.yml", ".github/workflows/evolution-preflight.yml", ".github/workflows/evolution-controller.yml"]
   pull_request:
-    paths: ["scripts/**", ".github/workflows/bump-tests.yml", ".github/workflows/bump-sharded.yml", ".github/workflows/bump-library.yml", ".github/workflows/intake-open.yml", ".github/workflows/bump-shard.yml", ".github/workflows/translate-all.yml", ".github/workflows/translate.yml"]
+    paths: ["scripts/**", "colab/**", ".github/workflows/bump-tests.yml", ".github/workflows/bump-sharded.yml", ".github/workflows/bump-library.yml", ".github/workflows/intake-open.yml", ".github/workflows/bump-shard.yml", ".github/workflows/translate-all.yml", ".github/workflows/translate.yml", ".github/workflows/evolution-preflight.yml", ".github/workflows/evolution-controller.yml"]
 permissions: {}
 defaults:
   run:
@@ -22,10 +22,12 @@ jobs:
         with:
           sparse-checkout: |
             scripts
+            colab
             .github/workflows
           persist-credentials: false
-      - name: unit tests of scripts/bump
+      - name: unit tests of scripts/bump and scripts/evolution
         run: |
           set -o pipefail  # `| tail` would otherwise hide a failing test
           # -u: stdout unbuffered, so the summary and a failing test's name end the output and survive the tail (#183: buffered output came last and hid them)
+          python3 -u -m unittest discover -s scripts/evolution/tests -v
           python3 -u -m unittest discover -s scripts/bump/tests 2>&1 | tail -15

@@ -126,8 +126,8 @@ def budget(open_now: int, opened_24h: int, max_open: int, daily_cap: int, per_ti
 class Gh:
     """The calls that touch GitHub, in one place so a test can replace them."""
 
-    def __init__(self, target: str, factory: str, author: str):
-        self.target, self.factory, self.author = target, factory, author
+    def __init__(self, target: str, factory: str, author: str, base_branch: str = MAIN):
+        self.target, self.factory, self.author, self.base_branch = target, factory, author, base_branch
 
     @staticmethod
     def run(*a: str) -> subprocess.CompletedProcess:
@@ -140,7 +140,7 @@ class Gh:
         return json.loads(r.stdout)
 
     def prs(self) -> list[dict]:
-        return self.json("pr", "list", "-R", self.target, "--state", "all", "--limit", "2000", "--json", "number,state,headRefName,title")
+        return self.json("pr", "list", "-R", self.target, "--base", self.base_branch, "--state", "all", "--limit", "2000", "--json", "number,state,headRefName,title")
 
     def runs(self) -> list[dict]:
         rows: list[dict] = []
@@ -153,7 +153,7 @@ class Gh:
         return len(self.json("pr", "list", "-R", self.target, "--state", "all", "--search", q, "--limit", "1000", "--json", "number"))
 
     def exists(self, path: str) -> bool:
-        r = self.run("api", f"repos/{self.target}/contents/{path}?ref=main", "--silent")
+        r = self.run("api", f"repos/{self.target}/contents/{path}?ref={self.base_branch}", "--silent")
         if r.returncode == 0:
             return True
         if "404" in r.stderr:
@@ -162,7 +162,7 @@ class Gh:
 
     def tree_last_part(self, key: str) -> int | None:
         """The highest part number in the tree's data/intake/<key>/parts, or None when there is none (a library that came in one bundle, or is not there)."""
-        r = self.run("api", f"repos/{self.target}/contents/data/intake/{key}/parts?ref=main", "--jq", "[.[].name]")
+        r = self.run("api", f"repos/{self.target}/contents/data/intake/{key}/parts?ref={self.base_branch}", "--jq", "[.[].name]")
         if r.returncode:
             if "404" in r.stderr:
                 return None
@@ -174,8 +174,10 @@ class Gh:
         return self.exists(f"Tengoku/{pascal(key)}") and not self.exists(f"data/intake/{key}/manifest.jsonl")
 
 
-def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool = False) -> subprocess.CompletedProcess:
+def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool = False, base_branch: str = MAIN) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(Path(__file__).with_name("open_intake_pr.py")), "--key", key, "--run", str(act["run"]), "--repo", target, "--mode", "proposed", "--part", str(act["part"])]
+    if base_branch != MAIN:
+        cmd += ["--base-branch", base_branch]
     if act["depends_on"]:
         cmd += ["--depends-on", act["depends_on"]]
     env = None
@@ -212,7 +214,8 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
             print("DRY", line)
             opened.append(key)
             continue
-        r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first)
+        base_br = getattr(a, "base_branch", MAIN) or MAIN
+        r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first) if base_br == MAIN else opener(a.target, key, what, a.auto_merge, a.auto_merge_first, base_branch=base_br)
         tail = (r.stdout.strip().splitlines() or [""])[-1]
         if r.returncode == 0:
             print("opened", line, "->", tail)
@@ -251,8 +254,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--auto-merge", action="store_true")
     ap.add_argument("--auto-merge-first", action="store_true", help="also arm auto-merge on a library's FIRST part (LANE_AUTOMERGE_FIRST; needs Tengoku/All.lean unowned in CODEOWNERS)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--base-branch", default=MAIN, help="target branch in --target (main or evolution/v4.XX.Y)")
     a = ap.parse_args(argv)
-    res = tick(a, Gh(a.target, a.factory, a.author))
+    if a.base_branch != MAIN and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
+        sys.exit(f"--base-branch must be main or evolution/v4.XX.Y, got {a.base_branch!r}")
+    res = tick(a, Gh(a.target, a.factory, a.author, base_branch=a.base_branch))
     print(json.dumps(res, indent=1))
     return 1 if res["failed"] else 0
 

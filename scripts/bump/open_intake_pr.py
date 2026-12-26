@@ -140,7 +140,10 @@ def main() -> None:
     ap.add_argument("--part", type=int, help="send this part of a library cut into parts (1 = the intake PR, later ones extend PRs)")
     ap.add_argument("--depends-on", help="extend PRs: the PR of the part before (`#N` or its URL), named in the description as `Depends-On: #N`")
     ap.add_argument("--auto-merge", action="store_true", help="arm auto-merge (the merge queue) on the PR once it is open; the caller passes it for extend parts when the lane is on")
+    ap.add_argument("--base-branch", default="main", help="target branch in --repo (main or evolution/v4.XX.Y)")
     a = ap.parse_args()
+    if a.base_branch != "main" and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
+        sys.exit(f"--base-branch must be main or evolution/v4.XX.Y, got {a.base_branch!r}")
     if a.part is not None and a.part < 1:
         sys.exit("--part counts from 1")
     if a.auto_merge and not (a.part and a.part > 1) and os.environ.get("LANE_AUTOMERGE_FIRST") != "true":
@@ -176,13 +179,14 @@ def main() -> None:
     tenv = target_env(dict(os.environ))
     sh("git", "clone", "-q", "--filter=blob:none", "--no-checkout", f"https://github.com/{a.repo}", str(repo), env=tenv)
     sh("git", "sparse-checkout", "set", "--no-cone", "/Tengoku/All.lean", f"/Tengoku/{ns}.lean", f"/Tengoku/{ns}/", f"/data/intake/{a.key}/", cwd=str(repo))
-    sh("git", "checkout", "-q", "main", cwd=str(repo), env=tenv)
+    sh("git", "checkout", "-q", a.base_branch, cwd=str(repo), env=tenv)
     in_tree = (repo / "Tengoku" / ns).exists() or (repo / "Tengoku" / f"{ns}.lean").exists()
     if extend and not (in_tree and (repo / "data" / "intake" / a.key / "manifest.jsonl").exists()):
-        sys.exit(f"{a.repo} does not have {a.key} yet: part 1 (the intake PR) must be in before part {a.part}")
+        sys.exit(f"{a.repo} ({a.base_branch}) does not have {a.key} yet: part 1 (the intake PR) must be in before part {a.part}")
     if not extend and in_tree:
-        sys.exit(f"{a.repo} already has Tengoku/{ns}: a library is intaken once")
-    branch = f"intake/{a.key}-{a.run}{suffix}"
+        sys.exit(f"{a.repo} ({a.base_branch}) already has Tengoku/{ns}: a library is intaken once")
+    evo_tag = "" if a.base_branch == "main" else f"{a.base_branch.split('/', 1)[1]}-"
+    branch = f"intake/{evo_tag}{a.key}-{a.run}{suffix}"
     sh("git", "checkout", "-q", "-b", branch, cwd=str(repo))
     place(stage, repo, a.key, ns, a.part)
     n_files = sum(1 for _ in (stage / "Tengoku" / ns).rglob("*.lean"))
@@ -212,7 +216,7 @@ def main() -> None:
         print(f"dry run: nothing pushed (the clone is {repo})")
         return
     sh("git", "push", "-q", "origin", branch, cwd=str(repo), env=tenv)
-    url = sh("gh", "pr", "create", "-R", a.repo, "--base", "main", "--head", branch, "--title", msg, "--body", body, env=tenv)
+    url = sh("gh", "pr", "create", "-R", a.repo, "--base", a.base_branch, "--head", branch, "--title", msg, "--body", body, env=tenv)
     print(url)
     if a.auto_merge:
         r = subprocess.run(["gh", "pr", "merge", url, "--auto", "--merge"], capture_output=True, text=True, env=tenv)

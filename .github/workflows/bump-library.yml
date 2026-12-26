@@ -27,6 +27,9 @@ on:
       scope: { description: "RECUT: the `leak:` and `root:` lines of the merge queue's leak report (separated by `;`): those registrations are made local and those root-namespace declarations move to Tengoku.<Library> (scripts/bump/scope_rewrite.py)", default: "" }
       parts: { description: "PARTS: cut each bundle into parts of at most this many modules (scripts/bump/bundle_layers.py), each attested as bundle-<key>-<mode>-part-NNN.tar, for a library too big for one intake PR (the queue builds ~3 s a module in 40 minutes: 300). 0 = no parts, and then the opener cannot open the run (it opens part archives only: formal-conjectures run 42392708632, 7 Nov, 'has no archive …-part-001.tar'), so the default cuts parts", default: "300" }
       from_tree: { description: "PARTS, on a recut after some parts merged: cut only the modules the tree does not have yet (the library's Tengoku/<Ns>.lean on tengoku main), numbered from the next part, so the new parts extend what merged (scripts/bump/bundle_layers.py --tree-umbrella)", default: "" }
+      frugal_fallback: { description: "OOM-only bounded-memory rescue via frugal (off | auto | on)", default: "off" }
+      target_branch: { description: "Target branch on competemath/tengoku for intake-open (main or evolution/v4.XX.Y)", default: "main" }
+      colab_patch: { description: "Optional zero-trust Colab rescue patch drop in competemath/dead-drop/patches (<bump_id>/<key>)", default: "" }
 permissions: {}
 defaults:
   run:
@@ -48,6 +51,8 @@ jobs:
       IMPORTS: ${{ inputs.imports }}
       RECORDS: ${{ inputs.records }}
       TENGOKU_REF: ${{ inputs.tengoku_ref }}
+      FRUGAL_FALLBACK: ${{ inputs.frugal_fallback || 'off' }}
+      COLAB_PATCH: ${{ inputs.colab_patch || '' }}
     steps:
       - name: Free disk (Mathlib's build is several GB)
         run: |
@@ -113,7 +118,7 @@ jobs:
           # scripts/bump/tolerant_build.py: every module goes through the toolchain's own frontend and its olean is written even
           # when the file has errors (a failing proof costs that declaration, not the module and everything downstream);
           # modules whose source and imports are unchanged since the last round are not rebuilt
-          build() { python3 scripts/bump/tolerant_build.py --lib lib --roots "$ROOTS" --log "build-$1.log" --report "tb-$1.json" --jobs 4 --cache lib/.bump-cache; python3 scripts/trial-library-build.py analyze lib "$KEY" "pass-$1" "build-$1.log" | grep -E "^- (Modules|Ledger|Modules that no longer)"; }
+          build() { python3 scripts/bump/tolerant_build.py --lib lib --roots "$ROOTS" --log "build-$1.log" --report "tb-$1.json" --jobs 4 --cache lib/.bump-cache --frugal-fallback "$FRUGAL_FALLBACK"; python3 scripts/trial-library-build.py analyze lib "$KEY" "pass-$1" "build-$1.log" | grep -E "^- (Modules|Ledger|Modules that no longer)"; }
           prev=$OLD_MATHLIB; n=0; final=""
           while read -r tag toolchain; do
             n=$((n+1)); echo "=== step $n: Mathlib $tag ($toolchain)"
@@ -141,6 +146,37 @@ jobs:
             final=$last; prev=$tag
           done < plan.txt
           echo "final state: build-$final.log"; cp "build-$final.log" build1.log; cp "pass-$final.json" pass1.json; cp "tb-$final.json" tb-final.json
+          if [ -n "$COLAB_PATCH" ]; then
+            [[ "$COLAB_PATCH" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}$ ]] || { echo "::error::invalid colab_patch: $COLAB_PATCH"; exit 1; }
+            bump_id="${COLAB_PATCH%%/*}"; pkey="${COLAB_PATCH#*/}"
+            [ "$pkey" = "$KEY" ] || { echo "::error::colab_patch key ($pkey) != library key ($KEY)"; exit 1; }
+            base_commit=$(python3 -c "import json, os; print(json.load(open('sources.json'))['sources'][os.environ['KEY']]['commit'])")
+            mkdir -p colab-drop
+            curl --proto '=https' --tlsv1.2 -sSfL "https://raw.githubusercontent.com/competemath/dead-drop/main/patches/$bump_id/$pkey.patch" -o "colab-drop/$pkey.patch"
+            curl --proto '=https' --tlsv1.2 -sSfL "https://raw.githubusercontent.com/competemath/dead-drop/main/patches/$bump_id/$pkey.meta.json" -o "colab-drop/$pkey.meta.json"
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "scripts/bump")
+          import tolerant_build as tb
+          rep = json.loads(Path("tb-final.json").read_text(encoding="utf-8"))
+          failed, passed = [], []
+          for mod, st in rep.get("status", {}).items():
+              rel = "/".join(tb.split_mod(mod)) + ".lean"
+              if st.get("state") == "clean":
+                  passed.append(rel)
+              else:
+                  failed.append(rel)
+          Path("colab-drop/failed.txt").write_text("\n".join(sorted(set(failed))) + "\n", encoding="utf-8")
+          Path("colab-drop/passed.txt").write_text("\n".join(sorted(set(passed))) + "\n", encoding="utf-8")
+          PY
+            python3 scripts/evolution/safe_patch.py apply --lib lib --patch "colab-drop/$pkey.patch" --meta "colab-drop/$pkey.meta.json" \
+              --bump-id "$bump_id" --source "$KEY" --base-commit "$base_commit" --toolchain "$TOOLCHAIN" --roots "$ROOTS" \
+              --baseline-failed colab-drop/failed.txt --baseline-passed colab-drop/passed.txt --receipt colab-drop/receipt.json
+            build "colab-rescue"
+            cp build-colab-rescue.log build1.log; cp pass-colab-rescue.json pass1.json; cp tb-colab-rescue.json tb-final.json
+          fi
           git -C lib diff --stat | tail -3; git -C lib diff > ../repairs.patch
       - name: The old exports (a library set up across runners keeps them in a release, not in git; the others have them already)
         working-directory: emissary

@@ -169,7 +169,13 @@ def main() -> None:
     ap.add_argument("--repair-rounds", type=int, default=4)
     ap.add_argument("--portfolio-rounds", type=int, default=3)
     ap.add_argument("--snapshot", default="../round-snapshot")
+    ap.add_argument("--frugal-fallback", default="off")
+    ap.add_argument("--colab-patch", default="", help="optional zero-trust Colab rescue patch drop (<bump_id>/<key>)")
+    ap.add_argument("--key", default="", help="registered source key (used with --colab-patch)")
+    ap.add_argument("--toolchain", default="", help="target Lean toolchain (used with --colab-patch)")
     a = ap.parse_args()
+    if a.frugal_fallback not in ("off", "auto", "on"):
+        raise SystemExit(f"build_rounds: --frugal-fallback must be off, auto, or on, got {a.frugal_fallback!r}")
     lib = Path(a.lib)
     roots = [r for r in a.roots.split(",") if r]
     names = [ln.strip() for ln in Path(a.own or a.modules).read_text().splitlines() if ln.strip()]
@@ -182,7 +188,7 @@ def main() -> None:
 
     def build(name: str) -> int:
         cmd = [py, str(HERE / "tolerant_build.py"), "--lib", a.lib, "--roots", a.roots, "--modules", a.modules, "--log", f"build-{name}.log", "--report", f"tb-{name}.json",
-               "--jobs", "4", "--cache", str(lib / ".bump-cache"), "--timeout", a.timeout, "--deadline", str(a.deadline), *own]
+               "--jobs", "4", "--cache", str(lib / ".bump-cache"), "--timeout", a.timeout, "--deadline", str(a.deadline), "--frugal-fallback", a.frugal_fallback, *own]
         return subprocess.run(cmd).returncode
 
     def bounded(cmd: list[str]) -> None:
@@ -201,6 +207,48 @@ def main() -> None:
         return d["theorems_rewritten"] + d.get("superfluous_tactics_deleted", 0) != 0
 
     res = run_rounds(build, edit, lambda: save(lib, paths, extra, snap), lambda: put_back(lib, snap), a.repair_rounds, a.portfolio_rounds, deadline=a.deadline)
+    if a.colab_patch:
+        import re as _re
+        if not _re.fullmatch(r"v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}", a.colab_patch):
+            raise SystemExit(f"invalid --colab-patch: {a.colab_patch!r}")
+        bump_id, pkey = a.colab_patch.split("/", 1)
+        if a.key and pkey != a.key:
+            raise SystemExit(f"--colab-patch key {pkey!r} != --key {a.key!r}")
+        sources_p = Path("sources.json")
+        base_commit = json.loads(sources_p.read_text(encoding="utf-8"))["sources"][pkey]["commit"]
+        drop_dir = Path("colab-drop")
+        drop_dir.mkdir(exist_ok=True)
+        for ext in (".patch", ".meta.json"):
+            subprocess.run(
+                ["curl", "--proto", "=https", "--tlsv1.2", "-sSfL",
+                 f"https://raw.githubusercontent.com/competemath/dead-drop/main/patches/{bump_id}/{pkey}{ext}",
+                 "-o", str(drop_dir / f"{pkey}{ext}")],
+                check=True,
+            )
+        rep = json.loads(Path(f"tb-{res['last']}.json").read_text(encoding="utf-8"))
+        failed_files, passed_files = [], []
+        for mod, st in rep.get("status", {}).items():
+            rel = "/".join(tb.split_mod(mod)) + ".lean"
+            (passed_files if st.get("state") == "clean" else failed_files).append(rel)
+        (drop_dir / "failed.txt").write_text("\n".join(sorted(set(failed_files))) + "\n", encoding="utf-8")
+        (drop_dir / "passed.txt").write_text("\n".join(sorted(set(passed_files))) + "\n", encoding="utf-8")
+        save(lib, paths, extra, snap)
+        subprocess.run(
+            [py, str(HERE.parent / "evolution" / "safe_patch.py"), "apply",
+             "--lib", a.lib, "--patch", str(drop_dir / f"{pkey}.patch"), "--meta", str(drop_dir / f"{pkey}.meta.json"),
+             "--bump-id", bump_id, "--source", pkey, "--base-commit", base_commit, "--toolchain", a.toolchain,
+             "--roots", a.roots, "--baseline-failed", str(drop_dir / "failed.txt"),
+             "--baseline-passed", str(drop_dir / "passed.txt"), "--receipt", str(drop_dir / "receipt.json")],
+            check=True,
+        )
+        rc_colab = build("colab")
+        if rc_colab == OUT_OF_TIME:
+            put_back(lib, snap)
+            res["stopped"] = "colab rescue round ran out of time and was undone"
+        elif rc_colab == 0:
+            res["last"] = "colab"
+        else:
+            raise SystemExit(f"tolerant_build failed with exit {rc_colab} in colab rescue round")
     shutil.rmtree(snap, ignore_errors=True)
     shutil.copy(f"build-{res['last']}.log", "build-final.log")
     shutil.copy(f"tb-{res['last']}.json", "tb-final.json")

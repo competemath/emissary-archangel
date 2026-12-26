@@ -48,6 +48,9 @@ jobs:
       run_shards: ${{ steps.run.outputs.run_shards }}
       swap_gb: ${{ steps.heavy.outputs.swap_gb }}
       build_timeout_min: ${{ steps.heavy.outputs.build_timeout_min }}
+      frugal_fallback: ${{ steps.heavy.outputs.frugal_fallback }}
+      target_branch: ${{ steps.heavy.outputs.target_branch }}
+      colab_patch: ${{ steps.heavy.outputs.colab_patch }}
     steps:
       - name: This repository (scripts, the library's setup) and tengoku's entries for it
         run: |
@@ -151,6 +154,8 @@ jobs:
       gate2_skip: ${{ inputs.gate2_skip }}
       swap_gb: ${{ needs.plan.outputs.swap_gb }}
       build_timeout_min: ${{ needs.plan.outputs.build_timeout_min }}
+      frugal_fallback: ${{ needs.plan.outputs.frugal_fallback || 'off' }}
+      colab_patch: ${{ needs.plan.outputs.colab_patch || '' }}
     permissions: { contents: read, actions: read }  # bump-shard.yml asks for it for a build-once; a plain bump's shards never use it
   # A shard killed for memory: the whole plan again with swap, once (rerun_killed.py). A run that already has `heavy`, or is a resume, never starts another.
   rerun-with-swap:

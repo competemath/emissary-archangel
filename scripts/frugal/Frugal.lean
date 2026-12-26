@@ -812,7 +812,7 @@ def mkStmtDef (p : Expr) : TermElabM (Option Expr) := do
       if let some v := d.value? then used := collectFVars used (← instantiateMVars v)
       kept := kept.push d.toExpr
   let fvars := kept.reverse
-  let type ← instantiateMVars (← mkForallFVars fvars (mkSort levelZero) (usedLetOnly := false))
+  let type ← instantiateMVars (← mkForallFVars fvars (mkSort Level.zero) (usedLetOnly := false))
   let value ← instantiateMVars (← mkLambdaFVars fvars p (usedLetOnly := false))
   if type.hasMVar || type.hasFVar || value.hasMVar || value.hasFVar then return none
   -- the piece is kept only here (the statement holds its name), so store it with equal sub-terms once
@@ -1177,18 +1177,120 @@ def runPiece (cfg : Cfg) (p : Piece) (pre : Environment) (bad : NameSet) : Front
    silently do something else. Definitions, inductive types, structures, instances keep their snapshots.
    FRUGAL_KEEP_SNAPSHOTS=1 turns this off.
 
-   The fields are private, so the environment is looked at through a structure of the same shape; this depends
-   on the order of `Lean.Environment`'s fields in this version of Lean (4.33-4.34). -/
-structure EnvFields where
-  base : NonScalar
-  serverBaseExts : NonScalar
-  checked : NonScalar
-  asyncConstsMap : NonScalar
-  asyncCtx : NonScalar
-  importRealizationCtx : NonScalar
-  localRealizationCtxMap : NonScalar
-  allRealizations : NonScalar
-  isExporting : Bool
+   The fields are private, so the environment is looked at through a generated mirror structure `EnvFields`.
+   Rather than hardcoding one Lean version's field list (which silently breaks when `Lean.Environment` gains
+   fields across releases — e.g., 9 fields in v4.34 vs 15 fields in v4.37.1), the elaborator command below
+   inspects `Lean.Environment`'s real LCNF constructor layout at compile time, generates `EnvFields` with the
+   exact runtime representation, and fails compilation unless:
+     1. `EnvFields` and `Lean.Environment` have byte-for-byte identical LCNF `ctorInfo` and `fieldInfo`;
+     2. `localRealizationCtxMap` is an object slot whose projection type is `Environment → NameMap _`;
+     3. `Lean.declRangeExt` and `_private.Lean.Namespace.0.Lean.namespacesExt` match the types expected by
+        `moveRangesImpl`, `partIsGlobal`, and `partShared`. -/
+section EnvAbiProof
+
+private def frugalCtorFieldEq : Lean.Compiler.LCNF.CtorFieldInfo → Lean.Compiler.LCNF.CtorFieldInfo → Bool
+  | .object i .., .object j .. => i == j
+  | .usize i .., .usize j .. => i == j
+  | .scalar s1 o1 .., .scalar s2 o2 .. => s1 == s2 && o1 == o2
+  | .erased, .erased => true
+  | _, _ => false
+
+private def frugalDeclRangeExtName : Name := ``Lean.declRangeExt
+
+private def frugalNamespacesExtName : Name :=
+  (Name.str (Name.num (Name.str (Name.str (Name.str .anonymous "_private") "Lean") "Namespace") 0) "Lean").str "namespacesExt"
+
+open Lean Elab Command Meta in
+elab "frugal_gen_env_fields" : command => do
+  let env ← getEnv
+  let sinfo := getStructureInfo env ``Lean.Environment
+  let some (.inductInfo ind) := env.find? ``Lean.Environment
+    | throwError "frugal ABI guard: Lean.Environment is not an inductive type"
+  let [ctorName] := ind.ctors
+    | throwError "frugal ABI guard: Lean.Environment must have exactly one constructor"
+  let some (.ctorInfo ctor) := env.find? ctorName
+    | throwError "frugal ABI guard: missing constructor info for {ctorName}"
+  unless ctor.numParams == 0 do
+    throwError "frugal ABI guard: Lean.Environment constructor has unexpected params ({ctor.numParams})"
+  let envLayout ← liftCoreM <| Lean.Compiler.LCNF.getCtorLayout ctorName
+  if ctor.numFields != envLayout.fieldInfo.size || sinfo.fieldNames.size != envLayout.fieldInfo.size then
+    throwError "frugal ABI guard: Lean.Environment field count mismatch (ctor={ctor.numFields}, fieldNames={sinfo.fieldNames.size}, layout={envLayout.fieldInfo.size})"
+  let ctorFields ← liftTermElabM <| forallTelescopeReducing ctor.type fun xs _ => do
+    let mut out : Array (Name × Expr) := #[]
+    for x in xs do
+      let ld ← x.fvarId!.getDecl
+      out := out.push (ld.userName, ld.type)
+    return out
+  if ctorFields.size != envLayout.fieldInfo.size then
+    throwError "frugal ABI guard: constructor telescope size ({ctorFields.size}) != layout size ({envLayout.fieldInfo.size})"
+  let mut fieldStxs : Array (TSyntax `Lean.Parser.Command.structSimpleBinder) := #[]
+  let mut localRealizationIdx : Option Nat := none
+  -- IMPORTANT: iterate in `ctor` / `sinfo.fieldNames` order (`sinfo.fieldInfo` is sorted by `Name.quickLt`, NOT ctor order!).
+  for i in [0:sinfo.fieldNames.size] do
+    let fieldName := sinfo.fieldNames[i]!
+    let (ctorParamName, ctorParamType) := ctorFields[i]!
+    unless ctorParamName == fieldName do
+      throwError "frugal ABI guard: field {i} name mismatch (sinfo.fieldNames={fieldName}, ctor={ctorParamName})"
+    let fi := envLayout.fieldInfo[i]!
+    let tyStx : Term ← match fi with
+      | .object .. => `(NonScalar)
+      | .usize .. => `(USize)
+      | .scalar 1 .. => `(UInt8)
+      | .scalar 2 .. => `(UInt16)
+      | .scalar 4 .. => `(UInt32)
+      | .scalar 8 .. => `(UInt64)
+      | .scalar sz .. => throwError "frugal ABI guard: unsupported scalar size {sz} for field {fieldName}"
+      | .erased => `(True)
+      | _ => throwError "frugal ABI guard: unsupported LCNF field layout for field {fieldName}"
+    if fieldName == `localRealizationCtxMap then
+      match fi with
+      | .object .. => pure ()
+      | _ => throwError "frugal ABI guard: localRealizationCtxMap is not an object field"
+      unless ctorParamType.isAppOf ``Lean.NameMap do
+        throwError "frugal ABI guard: localRealizationCtxMap constructor type is not Lean.NameMap (got {ctorParamType})"
+      localRealizationIdx := some i
+    let fname := mkIdent fieldName
+    fieldStxs := fieldStxs.push (← `(Lean.Parser.Command.structSimpleBinder| $fname:ident : $tyStx))
+  let some lrIdx := localRealizationIdx
+    | throwError "frugal ABI guard: Lean.Environment has no localRealizationCtxMap field"
+  -- Verify `Lean.declRangeExt` and `_private.Lean.Namespace.0.Lean.namespacesExt` types for unsafeCast sites
+  let some drInfo := env.find? frugalDeclRangeExtName
+    | throwError "frugal ABI guard: missing {frugalDeclRangeExtName}"
+  unless drInfo.type.isAppOfArity ``Lean.MapDeclarationExtension 1 &&
+      drInfo.type.appArg!.isConstOf ``Lean.DeclarationRanges do
+    throwError "frugal ABI guard: unexpected type for {frugalDeclRangeExtName}: {drInfo.type}"
+  let some nsInfo := env.find? frugalNamespacesExtName
+    | throwError "frugal ABI guard: missing {frugalNamespacesExtName}"
+  unless nsInfo.type.isAppOfArity ``Lean.PersistentEnvExtension 3 &&
+      nsInfo.type.getArg! 0 == mkConst ``Lean.Name &&
+      nsInfo.type.getArg! 1 == mkConst ``Lean.Name do
+    throwError "frugal ABI guard: unexpected type for {frugalNamespacesExtName}: {nsInfo.type}"
+  let structId := mkIdent `EnvFields
+  let cmd ← `(command| structure $structId:ident where
+    $[$fieldStxs]*)
+  elabCommand cmd
+  -- Compile-time proof that `EnvFields` has the exact same field order and LCNF layout as `Lean.Environment`
+  let env' ← getEnv
+  let fullName := (← getCurrNamespace) ++ `EnvFields
+  let some (.inductInfo mirrorInd) := env'.find? fullName
+    | throwError "frugal ABI guard: failed to elaborate generated {fullName}"
+  let [mirrorCtor] := mirrorInd.ctors
+    | throwError "frugal ABI guard: EnvFields must have exactly one constructor"
+  let mirrorSinfo := getStructureInfo env' fullName
+  unless mirrorSinfo.fieldNames == sinfo.fieldNames && mirrorSinfo.fieldNames[lrIdx]? == some `localRealizationCtxMap do
+    throwError "frugal ABI guard: EnvFields fieldNames order mismatch"
+  let mirrorLayout ← liftCoreM <| Lean.Compiler.LCNF.getCtorLayout mirrorCtor
+  let ci1 := envLayout.ctorInfo
+  let ci2 := mirrorLayout.ctorInfo
+  unless ci1.cidx == ci2.cidx && ci1.size == ci2.size && ci1.usize == ci2.usize && ci1.ssize == ci2.ssize do
+    throwError "frugal ABI guard: ctorInfo mismatch (Environment={ci1.size}/{ci1.usize}/{ci1.ssize}, EnvFields={ci2.size}/{ci2.usize}/{ci2.ssize})"
+  unless envLayout.fieldInfo.size == mirrorLayout.fieldInfo.size &&
+      (envLayout.fieldInfo.zip mirrorLayout.fieldInfo).all (fun (a, b) => frugalCtorFieldEq a b) do
+    throwError "frugal ABI guard: fieldInfo mismatch between Lean.Environment and generated EnvFields"
+
+frugal_gen_env_fields
+
+end EnvAbiProof
 
 unsafe def dropTheoremSnapshotsImpl (env : Environment) : Environment × Nat :=
   let f : EnvFields := unsafeCast env
@@ -1482,7 +1584,9 @@ def writeModuleWith (env : Environment) (fname : System.FilePath) (values : Arra
       let b ← posBase.get
       let entries := if b == (1, 0) then data.entries else data.entries.map fun (ext, es) =>
         if toString ext == "Lean.declRangeExt" then (ext, es.map (moveRanges b)) else (ext, es)
-      saveModuleData fname env.mainModule { data with imports := is, entries }
+      -- Use `saveModuleDataParts` (single part) instead of raw `saveModuleData` so Lean v4.37+ populates
+      -- `constTrie?`/`extraConstTrie?` (via `ModuleData.setupTries`) automatically on all Lean versions.
+      saveModuleDataParts env.mainModule #[(fname, { data with imports := is, entries })]
       return entries
     | none =>
       writeModule env fname
@@ -1922,7 +2026,7 @@ unsafe def writeSlice (base : Array Import) (opts : Options) (spec : Array (Name
   IO.eprintln s!"frugal: slice: {spec.size} asked, {present.toList.filter id |>.length} loaded already, {names.size} copied, {nsEntries.size} namespaces"
   let entries := match nsExt with | some e => #[(e, nsEntries)] | none => #[]
   let data : ModuleData := { isModule := false, imports := #[], constNames := names, constants := consts, extraConstNames := #[], entries }
-  saveModuleData fname mod data
+  saveModuleDataParts mod #[(fname, data)]
   -- (the source modules stay mapped: freeing them crashed)
   let _ := regions
   return names.size + nsEntries.size
@@ -2159,8 +2263,10 @@ unsafe def main (argv : List String) : IO UInt32 := do
           (strictOr setup.isModule (HeaderSyntax.isModule hdr)) opts messages hdrCtx 0 setup.plugins setup.name setup.package? setup.importArts
       | none =>
         if extra.isEmpty && sliceBase?.isNone then do
-          let (env, messages) ← processHeader header opts messages hdrCtx
-          pure (env.setMainModule mainModule, messages)
+          -- Pass `leakEnv := true` (matching lines above and Lean's own `--incr-save`) so
+          -- `ImportedConsts` does not attach a non-compactable external `LookupCache` (v4.37+).
+          let (env, messages) ← processHeader header opts messages hdrCtx (leakEnv := true) (mainModule := mainModule)
+          pure (env, messages)
         else
           Elab.processHeaderCore (leakEnv := true) (HeaderSyntax.startPos hdr) (base ++ extra)
             (HeaderSyntax.isModule hdr) opts messages hdrCtx (mainModule := mainModule)
@@ -2419,8 +2525,8 @@ unsafe def main (argv : List String) : IO UInt32 := do
       let pimp := partImports penv mainModule partBase?
       let entries ← measuredWrite stateFile (← baseMB.get) ppath (writeModuleWith penv ppath d.values (some pimp)) (← splitSeen.get)
       let every := (Array.range k).map fun i => ({ module := partName mainModule (i + 1) } : Import)
-      saveModuleData olean mainModule
-        { isModule := false, imports := real ++ every, constNames := #[], constants := #[], extraConstNames := #[], entries := #[] }
+      saveModuleDataParts mainModule #[(olean,
+        { isModule := false, imports := real ++ every, constNames := #[], constants := #[], extraConstNames := #[], entries := #[] })]
       -- for the project index: which part it is, whether it carries shared state, its constants and part imports
       IO.FS.writeFile (stateFile.addExtension "final.part") (toString k)
       IO.FS.writeFile (stateFile.addExtension "final.global") (if (← partIsGlobal entries startEnv) then "1" else "0")
