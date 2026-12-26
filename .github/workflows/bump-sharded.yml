@@ -192,10 +192,12 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     permissions: { contents: read, actions: read }  # actions: read = the shard artifacts of an earlier run (recut)
-    env: { KEY: "${{ inputs.key }}", TOOLCHAIN: "${{ inputs.toolchain }}", DROP: "${{ inputs.drop }}", SCOPE: "${{ inputs.scope }}", VERIFY: "${{ inputs.verify }}", VERIFY_MODES: "${{ inputs.verify_modes }}", DUPS: "${{ inputs.dups }}", IMPORTS: "${{ inputs.imports }}", TENGOKU_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}" }
+    env: { KEY: "${{ inputs.key }}", TOOLCHAIN: "${{ inputs.toolchain }}", DROP: "${{ inputs.drop }}", SCOPE: "${{ inputs.scope }}", VERIFY: "${{ inputs.verify }}", VERIFY_MODES: "${{ inputs.verify_modes }}", DUPS: "${{ inputs.dups }}", TENGOKU_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}", IMPORTS: "${{ inputs.imports }}" }
     outputs:
       modes: ${{ steps.draft.outputs.modes }}
       swap_gb: ${{ steps.built.outputs.swap_gb }}
+      target_repo: ${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}
+      target_branch: ${{ needs.plan.outputs.target_branch || 'main' }}
     steps:
       - name: This repository (scripts, the library's setup)
         run: |
@@ -305,7 +307,7 @@ jobs:
   # modules copied in, `lake build` of every one of them. The modules that fail (and what imports them) are dropped by `finish`. This job compiles the library's code, so it
   # holds nothing: read-only token, no signing identity, and the one token it ever sees (the cache download) is only in that step's environment.
   verify:
-    needs: [plan, compose]
+    needs: compose
     if: ${{ !cancelled() && needs.compose.result == 'success' && needs.compose.outputs.modes != '[]' }}
     strategy:
       fail-fast: false
@@ -313,7 +315,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 355
     permissions: { contents: read }
-    env: { KEY: "${{ inputs.key }}", MODE: "${{ matrix.mode }}", VERIFY_PARTIAL: "${{ inputs.verify_partial }}", DUPS: "${{ inputs.dups }}", FORK_IDENTICAL: "${{ inputs.fork_identical }}", TENGOKU_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}", SWAP_GB: "${{ needs.compose.outputs.swap_gb }}" }
+    env: { KEY: "${{ inputs.key }}", MODE: "${{ matrix.mode }}", VERIFY_PARTIAL: "${{ inputs.verify_partial }}", DUPS: "${{ inputs.dups }}", FORK_IDENTICAL: "${{ inputs.fork_identical }}", TENGOKU_REPO: "${{ needs.compose.outputs.target_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ needs.compose.outputs.target_branch || 'main' }}", SWAP_GB: "${{ needs.compose.outputs.swap_gb }}" }
     steps:
       # the copies-of-tree-modules steps spend what is left of the job after the steps that must still run (axiom check 15, clash scan 20, whole-tree import 50, verdict and upload 25: 110 minutes)
       - name: The clock
