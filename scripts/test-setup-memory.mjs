@@ -49,7 +49,7 @@ writeFileSync(
 set -euo pipefail
 TC="\${1:-}"
 DEST="\${2:-}"
-if [[ ! "$TC" =~ ^leanprover/lean4:v4\.(33|34)\.[0-9]+(-rc[0-9]+)?$ ]]; then
+if [[ ! "$TC" =~ ^leanprover/lean4:v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]]; then
   exit 2
 fi
 mkdir -p "$DEST/.lake/build/bin"
@@ -299,7 +299,7 @@ writeFileSync(brokenMemo, JSON.stringify({ version: 1, broken: { "Lib.C": { erro
 r = setup(["--phase", "build-status"])
 check("so is one that names no commit", statusOf().broken.length === 0, JSON.stringify(statusOf()))
 
-// 11. frugal OOM-only compile fallback: strictly off by default, gated to Lean v4.33-v4.34, never called on compile errors, rescues OOM-killed modules and unblocks importers
+// 11. frugal OOM-only compile fallback: strictly off by default, gated to Lean v4.33+ releases/RCs, never called on compile errors, rescues OOM-killed modules and unblocks importers
 {
   const frugalCalls = () => (existsSync(join(tmp, "frugal-calls")) ? readFileSync(join(tmp, "frugal-calls"), "utf8").trim().split("\n").filter(Boolean) : [])
   const setToolchain = (tc) => {
@@ -319,18 +319,18 @@ check("so is one that names no commit", statusOf().broken.length === 0, JSON.str
   r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700 }), EMISSARY_FAKE_FRUGAL: "1" })
   check("frugal default off on v4.33.0: frugal is not called and too-big behavior is unchanged", r.status === 0 && frugalCalls().length === 0 && !existsSync(olean("C")) && !existsSync(olean("D")), out(r))
 
-  // 11b. unsupported toolchain (v4.35.0) with EMISSARY_FRUGAL_FALLBACK=1: cleanly skipped with log message
-  freshFrugal("leanprover/lean4:v4.35.0")
+  // 11b. unsupported toolchain (v4.32.0) with EMISSARY_FRUGAL_FALLBACK=1: cleanly skipped with log message
+  freshFrugal("leanprover/lean4:v4.32.0")
   r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700 }), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
-  check("frugal on unsupported toolchain v4.35.0: skipped cleanly and recorded as too big", r.status === 0 && frugalCalls().length === 0 && /frugal fallback skipped for Lib\.C \(toolchain leanprover\/lean4:v4\.35\.0 is outside verified v4\.33-v4\.34\)/.test(r.stdout) && existsSync(memo), out(r))
+  check("frugal on unsupported toolchain v4.32.0: skipped cleanly and recorded as too big", r.status === 0 && frugalCalls().length === 0 && /frugal fallback skipped for Lib\.C \(toolchain leanprover\/lean4:v4\.32\.0 is outside supported Lean v4\.33\+ releases\/RCs\)/.test(r.stdout) && existsSync(memo), out(r))
 
   // 11c. compile error alone (brokenAlone, no retryKill) on v4.33.0 with EMISSARY_FRUGAL_FALLBACK=1: frugal is NEVER called
   freshFrugal("leanprover/lean4:v4.33.0")
   r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 300 }), FAKE_ERROR_ALONE: JSON.stringify(["Lib.C"]), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
   check("frugal is never invoked on a compile error without a solo watchdog kill", r.status === 0 && frugalCalls().length === 0 && existsSync(brokenMemo) && !existsSync(memo), out(r))
 
-  // 11d. watchdog kill in chunk AND watchdog kill in buildAlone on v4.33.0 (flt-anthropic) and v4.34.0-rc2 (tengoku): frugal rescues Lib.C and unblocks downstream importer Lib.D
-  for (const tc of ["leanprover/lean4:v4.33.0", "leanprover/lean4:v4.34.0-rc2"]) {
+  // 11d. watchdog kill in chunk AND watchdog kill in buildAlone on v4.33.0, v4.34.0-rc2, and v4.37.1: frugal rescues Lib.C and unblocks downstream importer Lib.D
+  for (const tc of ["leanprover/lean4:v4.33.0", "leanprover/lean4:v4.34.0-rc2", "leanprover/lean4:v4.37.1"]) {
     freshFrugal(tc)
     r = setup(["--phase", "build"], { FAKE_HUNGRY: JSON.stringify({ "Lib.C": 700, "Lib.E": 700 }), EMISSARY_FRUGAL_FALLBACK: "1", EMISSARY_FAKE_FRUGAL: "1" })
     check(`frugal rescues OOM-killed Lib.C and Lib.E on ${tc} and downstream importer Lib.D builds cleanly`, r.status === 0 && names.every((m) => existsSync(olean(m))) && existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "C", "_frugal", "p000001.olean")) && existsSync(join(repo, ".lake", "build", "lib", "lean", "Lib", "E", "_frugal", "p000001.olean")), out(r))

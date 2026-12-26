@@ -116,12 +116,14 @@ export function ownKB(status) {
 }
 
 // The frugal rolling-parts OOM fallback (scripts/frugal/, scripts/build-frugal.sh):
-// Frugal.lean's theorem-snapshot dropper depends on Lean.Environment's field layout in v4.33-v4.34.
-// Strictly fallback-only: runs only when EMISSARY_FRUGAL_FALLBACK is enabled, on a verified toolchain,
+// Frugal.lean dynamically mirrors Lean.Environment and proves LCNF ABI identity at compile time,
+// supporting Lean v4.33+ releases and RCs (v4.33..v4.99) while failing closed at compile time
+// if any future Lean version changes Environment or extension internals incompatibly.
+// Strictly fallback-only: runs only when EMISSARY_FRUGAL_FALLBACK is enabled, on a supported toolchain,
 // and only after buildAlone(m) was killed by the memory watchdog.
 export const FRUGAL_MAX_MB_DEFAULT = 2500
 export function frugalSupportedToolchain(tc) {
-  return typeof tc === "string" && /^leanprover\/lean4:v4\.(?:33|34)\.\d+(?:-rc\d+)?$/.test(tc.trim())
+  return typeof tc === "string" && /^leanprover\/lean4:v4\.(?:3[3-9]|[4-9]\d)\.\d+(?:-rc\d+)?$/.test(tc.trim())
 }
 export function frugalFallbackEnabled(env = process.env) {
   if (typeof env?.EMISSARY_FRUGAL_FALLBACK !== "string") return false

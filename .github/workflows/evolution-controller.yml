@@ -1,0 +1,615 @@
+name: evolution-controller
+run-name: evolution-controller ${{ inputs.key }} ${{ inputs.target_mathlib }}
+# Unified self-healing Evolution Space orchestrator for Tengoku Lean toolchain upgrades.
+# Driven by `competemath/dead-drop` (`tengoku-self`) via `cannon-poll` or manual `workflow_dispatch`.
+# Runs zero untrusted library code: evaluates live state, computes exact integer preservation and
+# prioritized `residuals.json` for zero-trust Colab Pro workers, and dispatches the next authorized
+# preflight, library bump, or independent-check workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      key:
+        description: "Self-bump source key in dead-drop (default tengoku-self)"
+        required: true
+        default: "tengoku-self"
+        type: string
+      target_toolchain:
+        description: "Target Lean toolchain (e.g. leanprover/lean4:v4.37.1)"
+        required: true
+        default: "leanprover/lean4:v4.37.1"
+        type: string
+      target_mathlib:
+        description: "Target Mathlib / bump ID (e.g. v4.37.1)"
+        required: true
+        default: "v4.37.1"
+        type: string
+      evolution_branch:
+        description: "Protected evolution branch in competemath/tengoku (e.g. evolution/v4.37.1)"
+        required: true
+        default: "evolution/v4.37.1"
+        type: string
+      preservation_floor_bps:
+        description: "Exact preservation floor in basis points (default 9999 = 99.99%)"
+        required: false
+        default: "9999"
+        type: string
+      step_minors:
+        description: "Max Lean minor versions per hop (1..4)"
+        required: false
+        default: "2"
+        type: string
+      allow_colab_patches:
+        description: "Allow zero-trust validated Colab rescue patches from dead-drop/patches/<bump_id>/"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+      upstream_updated_libs:
+        description: "Optional comma-separated library keys intentionally updated to newer upstream commits"
+        required: false
+        default: ""
+        type: string
+      target:
+        description: "Target environment (sandbox or prod)"
+        required: false
+        default: "prod"
+        type: choice
+        options: ["prod", "sandbox"]
+      dry_run:
+        description: "Evaluate plan, preservation, residuals, and next action without dispatching"
+        required: true
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+
+permissions: {}
+
+concurrency:
+  group: evolution-controller-${{ inputs.target_mathlib }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  orchestrate:
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUMP_ID: ${{ inputs.target_mathlib }}
+      TARGET_TOOLCHAIN: ${{ inputs.target_toolchain }}
+      EVO_BRANCH: ${{ inputs.evolution_branch }}
+      FLOOR_BPS: ${{ inputs.preservation_floor_bps || '9999' }}
+      STEP_MINORS: ${{ inputs.step_minors || '2' }}
+      ALLOW_COLAB: ${{ inputs.allow_colab_patches || 'true' }}
+      UPSTREAM_UPDATED_LIBS: ${{ inputs.upstream_updated_libs || '' }}
+      TARGET_ENV: ${{ inputs.target || 'prod' }}
+      DRY_RUN: ${{ inputs.dry_run || 'true' }}
+    steps:
+      - name: Validate evolution inputs
+        run: |
+          [[ "$BUMP_ID" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_mathlib: $BUMP_ID"; exit 1; }
+          [[ "$TARGET_TOOLCHAIN" =~ ^leanprover/lean4:v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_toolchain: $TARGET_TOOLCHAIN"; exit 1; }
+          [[ "$TARGET_TOOLCHAIN" == "leanprover/lean4:$BUMP_ID" ]] || { echo "::error::target_toolchain ($TARGET_TOOLCHAIN) must match target_mathlib ($BUMP_ID)"; exit 1; }
+          [ "$EVO_BRANCH" = "evolution/$BUMP_ID" ] || { echo "::error::evolution_branch ($EVO_BRANCH) must equal evolution/$BUMP_ID"; exit 1; }
+          [ "$FLOOR_BPS" = "9999" ] || { echo "::error::preservation_floor_bps must be exactly 9999 (overrides require authenticated override.json + @mikaelbashir14096545 PR approval in tengoku)"; exit 1; }
+          [[ "$STEP_MINORS" =~ ^[1-4]$ ]] || { echo "::error::step_minors must be 1..4"; exit 1; }
+          [ -z "$UPSTREAM_UPDATED_LIBS" ] || [[ "$UPSTREAM_UPDATED_LIBS" =~ ^[a-z0-9][a-z0-9-]{0,127}(,[a-z0-9][a-z0-9-]{0,127})*$ ]] || { echo "::error::invalid upstream_updated_libs: $UPSTREAM_UPDATED_LIBS"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/evolution/
+            /scripts/bump/intake_open.py
+            /scripts/bump/open_intake_pr.py
+            /sources.json
+          persist-credentials: false
+      - name: Fetch tengoku manifest metadata and dead-drop state
+        run: |
+          TENGOKU_REPO="competemath/tengoku"
+          [ "$TARGET_ENV" = "sandbox" ] && TENGOKU_REPO="competemath/tengoku-sandbox"
+          echo "TENGOKU_REPO=$TENGOKU_REPO" >> "$GITHUB_ENV"
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku
+          git -C tengoku sparse-checkout set --no-cone /lean-toolchain /data/intake/ /data/evolution/ /schemas/sources.json
+          git -C tengoku fetch -q origin main
+          git -C tengoku checkout -q origin/main
+          if git -C tengoku ls-remote --exit-code --heads origin "$EVO_BRANCH" >/dev/null 2>&1; then
+            git -C tengoku fetch -q origin "$EVO_BRANCH"
+            echo "HAS_EVO_BRANCH=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_EVO_BRANCH=false" >> "$GITHUB_ENV"
+          fi
+      - name: Compute evolution plan, preservation ratio, residuals, and next step
+        run: |
+          mkdir -p evo-out
+          python3 scripts/evolution/controller.py plan \
+            --bump-id "$BUMP_ID" \
+            --target-toolchain "$TARGET_TOOLCHAIN" \
+            --tengoku-dir tengoku \
+            --base-ref origin/main \
+            --emissary-sources sources.json \
+            --upstream-updated "$UPSTREAM_UPDATED_LIBS" \
+            --step-minors "$STEP_MINORS" \
+            --out evo-out/evolution-plan.json
+          if [ "$HAS_EVO_BRANCH" = "true" ]; then
+            verified_up=$(python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/evolution")
+          import controller
+          tg = Path("tengoku").resolve()
+          plan = json.loads(Path("evo-out/evolution-plan.json").read_text(encoding="utf-8"))
+          base_m = controller.read_intake_manifests_from_git(tg, "origin/main")
+          evo_m = controller.read_intake_manifests_from_git(tg, f"origin/{os.environ['EVO_BRANCH']}")
+          candidates = [lib["source"] for lib in plan.get("libraries", []) if lib.get("strategy") == "upstream_bump"]
+          verified = []
+          for lib in candidates:
+              try:
+                  controller._verify_upstream_exclusion(lib, base_m, evo_m)
+                  verified.append(lib)
+              except ValueError:
+                  pass
+          print(",".join(sorted(set(verified))))
+          PY
+            )
+            echo "$verified_up" > evo-out/verified-upstream-excluded.txt
+            python3 scripts/evolution/controller.py residuals \
+              --bump-id "$BUMP_ID" \
+              --tengoku-dir tengoku \
+              --base-ref origin/main \
+              --evo-ref "origin/$EVO_BRANCH" \
+              --target-toolchain "$TARGET_TOOLCHAIN" \
+              --upstream-excluded "$verified_up" \
+              --floor-bps "$FLOOR_BPS" \
+              --out evo-out/residuals.json
+          else
+            : > evo-out/verified-upstream-excluded.txt
+            echo '{"schema":1,"eligible_theorems":0,"preserved_theorems":0,"missing_theorems":0,"excluded_upstream_libraries":[],"completed_libraries":[],"floor_bps":'"$FLOOR_BPS"',"actual_bps_floor":0,"meets_floor":false,"residuals":[]}' > evo-out/residuals.json
+          fi
+          python3 - <<'PY'
+          import json, os, subprocess, sys, tempfile
+          from datetime import datetime
+          from pathlib import Path
+          bump_id = os.environ["BUMP_ID"]
+          target_tc = os.environ["TARGET_TOOLCHAIN"]
+          evo_branch = os.environ["EVO_BRANCH"]
+          tg_repo = os.environ["TENGOKU_REPO"]
+          main_tc = Path("tengoku/lean-toolchain").read_text(encoding="utf-8").strip()
+          plan = json.loads(Path("evo-out/evolution-plan.json").read_text(encoding="utf-8"))
+          pres = json.loads(Path("evo-out/residuals.json").read_text(encoding="utf-8"))
+          seeded = False
+          if os.environ["HAS_EVO_BRANCH"] == "true":
+              chk = subprocess.run(
+                  ["git", "-C", "tengoku", "cat-file", "-e", f"origin/{evo_branch}:data/evolution/{bump_id}/seed.json"],
+                  capture_output=True, check=False,
+              )
+              seeded = chk.returncode == 0
+          # Paginated live discovery of parity proof, PR state, Colab patches, independent-check, and active runs.
+          sys.path.insert(0, "scripts/evolution")
+          sys.path.insert(0, "scripts/bump")
+          import intake_open, parity_proof, safe_patch
+
+          def parse_iso_dt(val):
+              if not val:
+                  return None
+              try:
+                  dt = datetime.fromisoformat(str(val).strip().replace("Z", "+00:00"))
+                  return dt if dt.tzinfo is not None else None
+              except ValueError:
+                  return None
+
+          def gh_api_pages(endpoint, allow_404=False):
+              r = subprocess.run(["gh", "api", "--paginate", endpoint], capture_output=True, text=True, check=False)
+              if r.returncode != 0:
+                  if allow_404 and "404" in (r.stderr or ""):
+                      return []
+                  raise RuntimeError(f"gh api failed ({r.returncode}) for {endpoint}: {(r.stderr or '')[:200]}")
+              if not r.stdout.strip():
+                  return []
+              rows = []
+              dec = json.JSONDecoder()
+              s = r.stdout.strip()
+              idx = 0
+              while idx < len(s):
+                  obj, end = dec.raw_decode(s, idx)
+                  if isinstance(obj, dict) and "workflow_runs" in obj:
+                      rows.extend(obj["workflow_runs"])
+                  elif isinstance(obj, list):
+                      rows.extend(obj)
+                  elif isinstance(obj, dict):
+                      rows.append(obj)
+                  idx = end
+                  while idx < len(s) and s[idx].isspace():
+                      idx += 1
+              return rows
+
+          # 1. Verify evolution-preflight.yml run bound to live/current factory main commit, target Tengoku commit, run_id, and SLSA attestation
+          factory_sha = os.environ.get("GITHUB_SHA", "").strip()
+          live_main_r = subprocess.run(
+              ["gh", "api", "repos/competemath/emissary-archangel/git/ref/heads/main", "--jq", ".object.sha"],
+              capture_output=True, text=True, check=False,
+          )
+          live_main_sha = live_main_r.stdout.strip() if live_main_r.returncode == 0 else ""
+          allowed_factory_shas = {s for s in (factory_sha, live_main_sha) if parity_proof.SHA_RE.fullmatch(s)}
+          main_head_sha = subprocess.run(
+              ["git", "-C", "tengoku", "rev-parse", "origin/main"],
+              capture_output=True, text=True, check=False,
+          ).stdout.strip()
+          evo_head_sha = ""
+          if os.environ["HAS_EVO_BRANCH"] == "true":
+              evo_head_sha = subprocess.run(
+                  ["git", "-C", "tengoku", "rev-parse", f"origin/{evo_branch}"],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+          target_tengoku_commit = evo_head_sha if (seeded and evo_head_sha) else main_head_sha
+          parity_valid = False
+          expected_title = f"evolution-preflight {bump_id} ({target_tc})"
+          for row in gh_api_pages("repos/competemath/emissary-archangel/actions/workflows/evolution-preflight.yml/runs?branch=main&status=success&per_page=100"):
+              if row.get("conclusion") != "success" or row.get("event") != "workflow_dispatch":
+                  continue
+              if str((row.get("head_repository") or {}).get("full_name") or "").lower() != "competemath/emissary-archangel":
+                  continue
+              run_head_sha = str(row.get("head_sha") or "").strip()
+              if allowed_factory_shas and run_head_sha not in allowed_factory_shas:
+                  continue
+              if str(row.get("display_title") or "") != expected_title:
+                  continue
+              run_id = str(row.get("id") or "")
+              if not run_id.isdigit():
+                  continue
+              with tempfile.TemporaryDirectory() as td:
+                  dl = subprocess.run(
+                      ["gh", "run", "download", run_id, "-R", "competemath/emissary-archangel",
+                       "-n", f"feature-parity-{bump_id}", "-D", td],
+                      capture_output=True, text=True, check=False,
+                  )
+                  proof_file = Path(td) / f"feature-parity-{bump_id}.json"
+                  if dl.returncode == 0 and proof_file.is_file():
+                      att_cmd = [
+                          "gh", "attestation", "verify", str(proof_file),
+                          "--repo", "competemath/emissary-archangel",
+                          "--signer-workflow", "competemath/emissary-archangel/.github/workflows/evolution-preflight.yml",
+                          "--source-ref", "refs/heads/main",
+                          "--deny-self-hosted-runners",
+                      ]
+                      if parity_proof.SHA_RE.fullmatch(run_head_sha):
+                          att_cmd.extend(["--source-digest", run_head_sha, "--signer-digest", run_head_sha])
+                      att = subprocess.run(att_cmd, capture_output=True, text=True, check=False)
+                      if att.returncode != 0:
+                          continue
+                      raw_bytes = proof_file.read_bytes()
+                      doc = json.loads(raw_bytes.decode("utf-8"))
+                      if not isinstance(doc, dict) or doc.get("run_id") != int(run_id) or doc.get("bump_id") != bump_id:
+                          continue
+                      parity_errs = parity_proof.verify_proof_document(
+                          doc,
+                          expected_toolchain=target_tc,
+                          expected_emissary_commit=run_head_sha or None,
+                          expected_tengoku_commit=target_tengoku_commit or None,
+                          expected_bump_id=bump_id,
+                      )
+                      if len(parity_errs) == 0:
+                          parity_valid = True
+                          Path("evo-out/verified-parity.json").write_bytes(raw_bytes)
+                          break
+
+          # 2. Check open seed / graduation PRs (same-repo head only; forks cannot spoof) and validated override.json
+          seed_pr_open = False
+          promote_pr_open = False
+          open_prs = gh_api_pages(f"repos/{tg_repo}/pulls?state=open&per_page=100")
+          for pr in open_prs:
+              base_r = str((pr.get("base") or {}).get("ref") or "")
+              head_obj = pr.get("head") or {}
+              head_r = str(head_obj.get("ref") or "")
+              head_repo = str(((head_obj.get("repo") or {}).get("full_name")) or "").lower()
+              if head_repo != tg_repo.lower():
+                  continue
+              labels = {str(lb.get("name") or "") for lb in (pr.get("labels") or [])}
+              if base_r == evo_branch and ("evolution-seed" in labels or f"seed-{bump_id}" in head_r):
+                  seed_pr_open = True
+              if base_r == "main" and ("evolution-promote" in labels or head_r == evo_branch):
+                  promote_pr_open = True
+
+          has_override = False
+          seed_since_dt = None
+          if os.environ["HAS_EVO_BRANCH"] == "true":
+              seed_since_iso = subprocess.run(
+                  ["git", "-C", "tengoku", "log", "-1", "--format=%cI", f"origin/{evo_branch}", "--", f"data/evolution/{bump_id}/seed.json"],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              seed_since_dt = parse_iso_dt(seed_since_iso)
+              ov_show = subprocess.run(
+                  ["git", "-C", "tengoku", "show", f"origin/{evo_branch}:data/evolution/{bump_id}/override.json"],
+                  capture_output=True, text=True, check=False,
+              )
+              if ov_show.returncode == 0:
+                  try:
+                      ov_doc = json.loads(ov_show.stdout)
+                      has_override = (
+                          isinstance(ov_doc, dict)
+                          and ov_doc.get("schema") == 1
+                          and ov_doc.get("bump_id") == bump_id
+                          and ov_doc.get("approved_by") == "mikaelbashir14096545"
+                      )
+                  except ValueError:
+                      has_override = False
+
+          # 3. Check live independent-check.yml completion on target Tengoku repo for evo_head_sha
+          independent_check_passed = False
+          if evo_head_sha:
+              for row in gh_api_pages(f"repos/{tg_repo}/actions/workflows/independent-check.yml/runs?branch=main&status=success&per_page=100"):
+                  if row.get("conclusion") == "success" and row.get("display_title") == f"independent check of {evo_head_sha}":
+                      independent_check_passed = True
+                      Path("evo-out/verified-independent-check-run.json").write_text(
+                          json.dumps({"run_id": row["id"], "commit": evo_head_sha}, indent=2) + "\n", encoding="utf-8"
+                      )
+                      break
+
+          # 4. Discover validated Colab patches in competemath/dead-drop/patches/<bump_id>/ when enabled
+          available_colab_patches = {}
+          if os.environ.get("ALLOW_COLAB", "true") == "true":
+              dd_entries = gh_api_pages(f"repos/competemath/dead-drop/contents/patches/{bump_id}", allow_404=True)
+              for entry in dd_entries:
+                  nm = str(entry.get("name") or "")
+                  if not nm.endswith(".meta.json"):
+                      continue
+                  dl_url = entry.get("download_url")
+                  if not dl_url:
+                      continue
+                  r_m = subprocess.run(["curl", "--proto", "=https", "--tlsv1.2", "--max-time", "30", "-fsSL", dl_url], capture_output=True, text=True, check=False)
+                  if r_m.returncode == 0:
+                      try:
+                          md = json.loads(r_m.stdout)
+                          if not isinstance(md, dict):
+                              continue
+                          src_k = md.get("source")
+                          psha = md.get("patch_sha256")
+                          if (
+                              md.get("bump_id") == bump_id
+                              and md.get("target_toolchain") == target_tc
+                              and isinstance(src_k, str)
+                              and isinstance(psha, str)
+                              and safe_patch.SHA256_RE.fullmatch(psha)
+                          ):
+                              available_colab_patches[src_k] = psha
+                      except ValueError:
+                          pass
+
+          # 5. Paginated active-run & job-headroom inspection scoped strictly to `[evolution/<bump_id>]` runs since seed
+          in_flight_libs = set()
+          attempted_libs = set()
+          ready_to_open = set()
+          active_runner_jobs = 0
+          evo_open_pr_keys = set()
+          for pr in open_prs:
+              if (pr.get("base") or {}).get("ref") != evo_branch:
+                  continue
+              if str((((pr.get("head") or {}).get("repo") or {}).get("full_name")) or "").lower() != tg_repo.lower():
+                  continue
+              m_br = intake_open.BRANCH.match(str((pr.get("head") or {}).get("ref") or ""))
+              if m_br and m_br["evo"] == bump_id:
+                  evo_open_pr_keys.add(m_br["key"])
+          plan_sources = {lib_spec["source"] for lib_spec in plan["libraries"]}
+          title_to_src = {}
+          for src in plan_sources:
+              title_to_src[f"bump {src} [{evo_branch}]"] = src
+              title_to_src[f"bump {src} (from tree) [{evo_branch}]"] = src
+              title_to_src[f"bump-sharded {src} [{evo_branch}]"] = src
+              title_to_src[f"bump-sharded {src} (from tree) [{evo_branch}]"] = src
+          completed_set = set(pres.get("completed_libraries") or [])
+          for wf_name in ("bump-library.yml", "bump-sharded.yml"):
+              for row in gh_api_pages(f"repos/competemath/emissary-archangel/actions/workflows/{wf_name}/runs?branch=main&per_page=100"):
+                  st = row.get("status")
+                  title = str(row.get("display_title") or "")
+                  matched_src = title_to_src.get(title)
+                  if not matched_src:
+                      continue
+                  created_dt = parse_iso_dt(row.get("created_at"))
+                  if seed_since_dt is not None and created_dt is not None and created_dt < seed_since_dt:
+                      continue
+                  if st in ("queued", "in_progress", "waiting", "pending"):
+                      in_flight_libs.add(matched_src)
+                      jobs_r = subprocess.run(
+                          ["gh", "api", f"repos/competemath/emissary-archangel/actions/runs/{row['id']}/jobs?per_page=100",
+                           "--jq", "[.jobs[] | select(.status == \"in_progress\" or .status == \"queued\")] | length"],
+                          capture_output=True, text=True, check=False,
+                      )
+                      active_runner_jobs += int((jobs_r.stdout or "1").strip() or "1")
+                  elif st == "completed":
+                      attempted_libs.add(matched_src)
+                      if row.get("conclusion") == "success" and matched_src not in completed_set and matched_src not in evo_open_pr_keys:
+                          ready_to_open.add(matched_src)
+
+          state = {
+              "bump_id": bump_id,
+              "target_toolchain": target_tc,
+              "main_toolchain": main_tc,
+              "evo_head_sha": evo_head_sha,
+              "target_tengoku_commit": target_tengoku_commit,
+              "parity_proof_valid": parity_valid,
+              "evolution_branch_seeded": seeded,
+              "seed_pr_open": seed_pr_open,
+              "active_runner_jobs": active_runner_jobs,
+              "in_flight_libraries": sorted(in_flight_libs),
+              "ready_to_open_libraries": sorted(ready_to_open - in_flight_libs),
+              "attempted_libraries": sorted(attempted_libs),
+              "completed_libraries": sorted(completed_set),
+              "available_colab_patches": available_colab_patches,
+              "applied_colab_patches": {},
+              "plan_libraries": plan["libraries"],
+              "preservation": pres,
+              "has_override": has_override,
+              "independent_check_passed": independent_check_passed,
+              "promote_pr_open": promote_pr_open,
+              "max_concurrent_bumps": 1,
+          }
+          Path("evo-out/state.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+          PY
+          python3 scripts/evolution/controller.py advance --state evo-out/state.json --out evo-out/decision.json
+          cat evo-out/decision.json
+      - name: Execute next evolution step (when dry_run=false)
+        if: env.DRY_RUN == 'false'
+        env:
+          TENGOKU_DISPATCH_TOKEN: ${{ secrets.TENGOKU_DISPATCH_TOKEN }}
+        run: |
+          action=$(python3 -c 'import json; print(json.load(open("evo-out/decision.json"))["action"])')
+          echo "Evolution state machine action: $action"
+          if [ "$action" = "DISPATCH_PREFLIGHT" ]; then
+            tg_commit=$(python3 -c 'import json; print(json.load(open("evo-out/state.json")).get("target_tengoku_commit") or "main")')
+            gh workflow run evolution-preflight.yml -R competemath/emissary-archangel --ref main \
+              -f bump_id="$BUMP_ID" -f toolchain="$TARGET_TOOLCHAIN" -f tengoku_ref="$tg_commit" -f tengoku_repo="$TENGOKU_REPO"
+          elif [ "$action" = "OPEN_SEED_PR" ]; then
+            python3 scripts/evolution/controller.py seed-manifest \
+              --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \
+              --tengoku-dir tengoku --base-ref origin/main \
+              --parity-proof evo-out/verified-parity.json --out evo-out/seed.json
+            if [ -z "$TENGOKU_DISPATCH_TOKEN" ]; then
+              echo "::error::TENGOKU_DISPATCH_TOKEN is required to create $EVO_BRANCH and open the evolution-seed PR in $TENGOKU_REPO"
+              exit 1
+            fi
+            seed_branch="evolution/seed-${BUMP_ID}"
+            basic_auth=$(printf 'x-access-token:%s' "$TENGOKU_DISPATCH_TOKEN" | base64 | tr -d '\n')
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-seed
+            git -C tengoku-seed sparse-checkout set --no-cone "/data/evolution/"
+            if ! git -C tengoku-seed ls-remote --exit-code --heads origin "$EVO_BRANCH" >/dev/null 2>&1; then
+              git -C tengoku-seed fetch -q origin main
+              GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
+                git -C tengoku-seed push -q origin "origin/main:refs/heads/$EVO_BRANCH"
+            fi
+            git -C tengoku-seed fetch -q origin "$EVO_BRANCH"
+            git -C tengoku-seed checkout -q -B "$seed_branch" "origin/$EVO_BRANCH"
+            mkdir -p "tengoku-seed/data/evolution/$BUMP_ID"
+            cp evo-out/seed.json "tengoku-seed/data/evolution/$BUMP_ID/seed.json"
+            git -C tengoku-seed -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" add --sparse "data/evolution/$BUMP_ID/seed.json"
+            git -C tengoku-seed -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" commit -q -s -m "evolution-seed: $BUMP_ID ($TARGET_TOOLCHAIN)"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
+              git -C tengoku-seed push -q --force-with-lease origin "$seed_branch"
+            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base "$EVO_BRANCH" --head "$seed_branch" \
+              --title "evolution-seed: $BUMP_ID ($TARGET_TOOLCHAIN)" \
+              --body "Automated evolution-seed PR for $BUMP_ID ($TARGET_TOOLCHAIN) backed by SLSA-verified 10-tool feature parity proof."
+          elif [ "$action" = "DISPATCH_BUMPS" ]; then
+            python3 - <<'PY'
+          import json, os, subprocess
+          dec = json.load(open("evo-out/decision.json"))
+          bump_id = os.environ["BUMP_ID"]
+          target_tc = os.environ["TARGET_TOOLCHAIN"]
+          evo_branch = os.environ["EVO_BRANCH"]
+          tg_repo = os.environ["TENGOKU_REPO"]
+          step_minors = os.environ.get("STEP_MINORS", "2")
+          for item in dec.get("dispatch", []):
+              wf = item["workflow"]
+              key = item["source"]
+              cmd = [
+                  "gh", "workflow", "run", wf, "-R", "competemath/emissary-archangel", "--ref", "main",
+                  "-f", f"key={key}",
+                  "-f", f"mathlib={bump_id}",
+                  "-f", f"toolchain={target_tc}",
+                  "-f", f"tengoku_ref={evo_branch}",
+              ]
+              if wf == "bump-sharded.yml":
+                  heavy_parts = [f"frugal_fallback={item.get('frugal_fallback', 'auto')}", f"target_branch={evo_branch}"]
+                  if tg_repo != "competemath/tengoku":
+                      heavy_parts.append(f"target_repo={tg_repo}")
+                  if item.get("colab_patch_sha256"):
+                      heavy_parts.append(f"colab_patch={bump_id}/{key}@{item['colab_patch_sha256']}")
+                  cmd.extend(["-f", f"heavy={';'.join(heavy_parts)}"])
+              else:
+                  cmd.extend(["-f", f"frugal_fallback={item.get('frugal_fallback', 'auto')}", "-f", f"target_branch={evo_branch}", "-f", f"tengoku_repo={tg_repo}"])
+                  if int(item.get("planned_hops") or 1) > 1:
+                      cmd.extend(["-f", "chain=auto", "-f", f"step={step_minors}"])
+                  if item.get("colab_patch_sha256"):
+                      cmd.extend(["-f", f"colab_patch={bump_id}/{key}@{item['colab_patch_sha256']}"])
+              subprocess.run(cmd, check=True)
+              print("Dispatched:", " ".join(cmd))
+          PY
+          elif [ "$action" = "OPEN_EVOLUTION_PRS" ]; then
+            keys_sp=$(python3 -c 'import json; d=json.load(open("evo-out/decision.json")); print(" ".join(d["dispatch"][0].get("keys", [])))')
+            gh workflow run intake-open.yml -R competemath/emissary-archangel --ref main \
+              -f target="$TENGOKU_REPO" -f base_branch="$EVO_BRANCH" -f keys="$keys_sp" -f dry_run=false
+          elif [ "$action" = "WAIT_IN_FLIGHT" ]; then
+            echo "::notice::Waiting for in-flight bump/intake runs on $EVO_BRANCH (no-op)"
+          elif [ "$action" = "DISPATCH_INDEPENDENT_CHECK" ]; then
+            evo_sha=$(python3 -c 'import json; print(json.load(open("evo-out/state.json")).get("evo_head_sha", ""))')
+            if [ -z "$TENGOKU_DISPATCH_TOKEN" ]; then
+              echo "::error::TENGOKU_DISPATCH_TOKEN is required to dispatch independent-check.yml on $TENGOKU_REPO"
+              exit 1
+            fi
+            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh workflow run independent-check.yml -R "$TENGOKU_REPO" --ref main -f commit="$evo_sha" -f branch="$EVO_BRANCH"
+          elif [ "$action" = "OPEN_GRADUATION_PR" ]; then
+            if [ -z "$TENGOKU_DISPATCH_TOKEN" ]; then
+              echo "::error::TENGOKU_DISPATCH_TOKEN is required to open the evolution-promote PR in $TENGOKU_REPO"
+              exit 1
+            fi
+            ic_run_id=$(python3 -c 'import json; print(json.load(open("evo-out/verified-independent-check-run.json"))["run_id"])')
+            mkdir -p evo-out/ic-art
+            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh run download "$ic_run_id" -R "$TENGOKU_REPO" -D evo-out/ic-art
+            python3 - <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/evolution")
+          import controller
+          ic_meta_in = json.loads(Path("evo-out/verified-independent-check-run.json").read_text(encoding="utf-8"))
+          rep_files = sorted(Path("evo-out/ic-art").rglob("*.json"))
+          report_path = next((p for p in rep_files if "report" in p.name.lower()), rep_files[0] if rep_files else None)
+          if report_path is None:
+              raise SystemExit("missing independent-check report JSON artifact")
+          raw = report_path.read_bytes()
+          Path("evo-out/independent-check-report.json").write_bytes(raw)
+          rep = json.loads(raw.decode("utf-8"))
+          summary, errs = controller.extract_independent_check_summary(rep)
+          if errs:
+              raise SystemExit("invalid or partial independent-check report: " + "; ".join(errs))
+          ic_doc = {
+              "mode": summary["mode"],
+              "verdict": summary["verdict"],
+              "sorry_axioms": summary["sorry_axioms"],
+              "non_standard_axioms": summary["non_standard_axioms"],
+              "all_theorems": summary["all_theorems"],
+              "run_id": int(ic_meta_in["run_id"]),
+              "commit": str(ic_meta_in["commit"]),
+              "report_sha256": hashlib.sha256(raw).hexdigest(),
+          }
+          Path("evo-out/independent-check-meta.json").write_text(json.dumps(ic_doc, indent=2) + "\n", encoding="utf-8")
+          PY
+            verified_up=$(cat evo-out/verified-upstream-excluded.txt)
+            python3 scripts/evolution/controller.py graduation-manifest \
+              --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \
+              --tengoku-dir tengoku --base-ref origin/main --evo-ref "origin/$EVO_BRANCH" \
+              --parity-proof evo-out/verified-parity.json \
+              --independent-check evo-out/independent-check-meta.json \
+              --independent-check-report evo-out/independent-check-report.json \
+              --upstream-excluded "$verified_up" \
+              --floor-bps "$FLOOR_BPS" \
+              --out evo-out/graduation.json
+            basic_auth=$(printf 'x-access-token:%s' "$TENGOKU_DISPATCH_TOKEN" | base64 | tr -d '\n')
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-grad
+            git -C tengoku-grad sparse-checkout set --no-cone "/data/evolution/"
+            git -C tengoku-grad fetch -q origin "$EVO_BRANCH"
+            git -C tengoku-grad checkout -q "$EVO_BRANCH"
+            mkdir -p "tengoku-grad/data/evolution/$BUMP_ID"
+            cp evo-out/graduation.json "tengoku-grad/data/evolution/$BUMP_ID/graduation.json"
+            git -C tengoku-grad -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" add --sparse "data/evolution/$BUMP_ID/graduation.json"
+            git -C tengoku-grad -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" commit -q -s -m "evolution-promote: $BUMP_ID ($TARGET_TOOLCHAIN)"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
+              git -C tengoku-grad push -q origin "$EVO_BRANCH"
+            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base main --head "$EVO_BRANCH" \
+              --title "evolution-promote: $BUMP_ID ($TARGET_TOOLCHAIN)" \
+              --body "Automated evolution-promote PR graduating $EVO_BRANCH ($TARGET_TOOLCHAIN) to main after passing 99.99% theorem preservation, 10-tool parity proof, and independent Rust nanoda verification."
+          else
+            echo "::notice::No automatic dispatch required for action=$action (see evo-out/decision.json)"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: evolution-status-${{ inputs.target_mathlib }}
+          path: evo-out/
+          retention-days: 30

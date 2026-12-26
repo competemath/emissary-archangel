@@ -8,7 +8,7 @@
 #    per module), plus N control pairs of unrelated statements that must all fail.
 # The result is compared, entry by entry, with what the per-theorem pipeline decided (the ledger).
 name: bump-library
-run-name: bump ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}
+run-name: bump ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}${{ (inputs.target_branch && inputs.target_branch != 'main') && format(' [{0}]', inputs.target_branch) || '' }}
 on:
   workflow_dispatch:
     inputs:
@@ -27,6 +27,10 @@ on:
       scope: { description: "RECUT: the `leak:` and `root:` lines of the merge queue's leak report (separated by `;`): those registrations are made local and those root-namespace declarations move to Tengoku.<Library> (scripts/bump/scope_rewrite.py)", default: "" }
       parts: { description: "PARTS: cut each bundle into parts of at most this many modules (scripts/bump/bundle_layers.py), each attested as bundle-<key>-<mode>-part-NNN.tar, for a library too big for one intake PR (the queue builds ~3 s a module in 40 minutes: 300). 0 = no parts, and then the opener cannot open the run (it opens part archives only: formal-conjectures run 42392708632, 7 Nov, 'has no archive …-part-001.tar'), so the default cuts parts", default: "300" }
       from_tree: { description: "PARTS, on a recut after some parts merged: cut only the modules the tree does not have yet (the library's Tengoku/<Ns>.lean on tengoku main), numbered from the next part, so the new parts extend what merged (scripts/bump/bundle_layers.py --tree-umbrella)", default: "" }
+      frugal_fallback: { description: "OOM-only bounded-memory rescue via frugal (off | auto | on)", default: "off" }
+      target_branch: { description: "Target branch on competemath/tengoku for intake-open (main or evolution/v4.XX.Y)", default: "main" }
+      tengoku_repo: { description: "Target Tengoku repository (competemath/tengoku or competemath/tengoku-sandbox)", default: "competemath/tengoku" }
+      colab_patch: { description: "Optional zero-trust Colab rescue patch drop in competemath/dead-drop/patches (<bump_id>/<key>@<sha256>)", default: "" }
 permissions: {}
 defaults:
   run:
@@ -48,6 +52,9 @@ jobs:
       IMPORTS: ${{ inputs.imports }}
       RECORDS: ${{ inputs.records }}
       TENGOKU_REF: ${{ inputs.tengoku_ref }}
+      TENGOKU_REPO: ${{ inputs.tengoku_repo || 'competemath/tengoku' }}
+      FRUGAL_FALLBACK: ${{ inputs.frugal_fallback || 'off' }}
+      COLAB_PATCH: ${{ inputs.colab_patch || '' }}
     steps:
       - name: Free disk (Mathlib's build is several GB)
         run: |
@@ -62,8 +69,12 @@ jobs:
           # the record splitter every banked record went through (not checked out as lib/: that is the library's directory)
           git -C emissary show "$GITHUB_SHA:lib/stage-record.mjs" > emissary/scripts/bump/stage-record.copy.mjs
           du -sh emissary/data/exports/"$KEY" | cut -f1
+          case "$TENGOKU_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::tengoku_repo must be competemath/tengoku or competemath/tengoku-sandbox"; exit 1 ;;
+          esac
           # the library's entries as tengoku harvested them (the ledger only knows what the per-theorem pipeline got to)
-          git clone -q --filter=blob:none --no-checkout https://github.com/competemath/tengoku tengoku
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku
           git -C tengoku sparse-checkout set --no-cone $(python3 emissary/scripts/bump/tentative_files.py sparse emissary/sources.json "$KEY")
           # TENGOKU_REF: a branch of the tree repository that holds the records of a library whose PR is not merged yet (empty: main)
           ref=${TENGOKU_REF:+origin/$TENGOKU_REF}; git -C tengoku checkout -q "${ref:-main}"
@@ -113,10 +124,26 @@ jobs:
           # scripts/bump/tolerant_build.py: every module goes through the toolchain's own frontend and its olean is written even
           # when the file has errors (a failing proof costs that declaration, not the module and everything downstream);
           # modules whose source and imports are unchanged since the last round are not rebuilt
-          build() { python3 scripts/bump/tolerant_build.py --lib lib --roots "$ROOTS" --log "build-$1.log" --report "tb-$1.json" --jobs 4 --cache lib/.bump-cache; python3 scripts/trial-library-build.py analyze lib "$KEY" "pass-$1" "build-$1.log" | grep -E "^- (Modules|Ledger|Modules that no longer)"; }
+          FRUGAL_BIN=""
+          ensure_frugal_for_tc() {
+            local step_tc="$1"
+            FRUGAL_BIN=""
+            if [ "$FRUGAL_FALLBACK" != "off" ] && [ -x scripts/build-frugal.sh ]; then
+              local slug="${step_tc//[^A-Za-z0-9._-]/_}"
+              local out_dir="/tmp/frugal-bin-$slug"
+              if [ ! -x "$out_dir/frugal" ]; then
+                bash scripts/build-frugal.sh "$step_tc" "$out_dir" || echo "::warning::frugal build skipped on $step_tc"
+              fi
+              if [ -x "$out_dir/frugal" ]; then
+                FRUGAL_BIN="$out_dir/frugal"
+              fi
+            fi
+          }
+          build() { python3 scripts/bump/tolerant_build.py --lib lib --roots "$ROOTS" --log "build-$1.log" --report "tb-$1.json" --jobs 4 --cache lib/.bump-cache --frugal-fallback "$FRUGAL_FALLBACK" --frugal-bin "$FRUGAL_BIN"; python3 scripts/trial-library-build.py analyze lib "$KEY" "pass-$1" "build-$1.log" | grep -E "^- (Modules|Ledger|Modules that no longer)"; }
           prev=$OLD_MATHLIB; n=0; final=""
           while read -r tag toolchain; do
             n=$((n+1)); echo "=== step $n: Mathlib $tag ($toolchain)"
+            ensure_frugal_for_tc "$toolchain"
             python3 scripts/trial-library-build.py retarget lib "$tag" "$toolchain"
             python3 scripts/bump/lake_fetch.py lib  # each under a time limit, tried again when it fails or hangs
             # `lake update` only downloads the other packages the library requires; nothing builds them, so every import of one was a "bad import" (stafford38-formal: 365 of 436 modules lost).
@@ -141,6 +168,54 @@ jobs:
             final=$last; prev=$tag
           done < plan.txt
           echo "final state: build-$final.log"; cp "build-$final.log" build1.log; cp "pass-$final.json" pass1.json; cp "tb-$final.json" tb-final.json
+          if [ -n "$COLAB_PATCH" ]; then
+            [[ "$COLAB_PATCH" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,127}@[0-9a-f]{64}$ ]] || { echo "::error::invalid colab_patch (must include @<64-hex-sha256>): $COLAB_PATCH"; exit 1; }
+            cp_no_sha="${COLAB_PATCH%@*}"
+            pinned_sha="${COLAB_PATCH#*@}"
+            bump_id="${cp_no_sha%%/*}"; pkey="${cp_no_sha#*/}"
+            [ "$pkey" = "$KEY" ] || { echo "::error::colab_patch key ($pkey) != library key ($KEY)"; exit 1; }
+            base_commit=$(python3 -c "import json, os; print(json.load(open('sources.json'))['sources'][os.environ['KEY']]['commit'])")
+            mkdir -p colab-drop
+            curl --proto '=https' --tlsv1.2 -sSfL --max-time 60 "https://raw.githubusercontent.com/competemath/dead-drop/main/patches/$bump_id/$pkey.patch" -o "colab-drop/$pkey.patch"
+            curl --proto '=https' --tlsv1.2 -sSfL --max-time 60 "https://raw.githubusercontent.com/competemath/dead-drop/main/patches/$bump_id/$pkey.meta.json" -o "colab-drop/$pkey.meta.json"
+            echo "$pinned_sha  colab-drop/$pkey.patch" | sha256sum -c - || { echo "::error::colab patch sha256 mismatch against controller-pinned digest $pinned_sha"; exit 1; }
+            python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/bump")
+          import tolerant_build as tb
+          rep = json.loads(Path("tb-final.json").read_text(encoding="utf-8"))
+          roots = [r for r in os.environ.get("ROOTS", "").split(",") if r]
+          lib_root = Path("lib").resolve()
+          mod_files = tb.module_files(lib_root, roots, follow_imports=True) if roots else {}
+          failed, passed = [], []
+          for mod, st in rep.get("status", {}).items():
+              rel = str(mod_files[mod].relative_to(lib_root)) if mod in mod_files else "/".join(tb.split_mod(mod)) + ".lean"
+              if st.get("state") == "clean":
+                  passed.append(rel)
+              else:
+                  failed.append(rel)
+          Path("colab-drop/failed.txt").write_text("\n".join(sorted(set(failed))) + "\n", encoding="utf-8")
+          Path("colab-drop/passed.txt").write_text("\n".join(sorted(set(passed))) + "\n", encoding="utf-8")
+          PY
+            python3 scripts/evolution/safe_patch.py apply --lib lib --patch "colab-drop/$pkey.patch" --meta "colab-drop/$pkey.meta.json" \
+              --bump-id "$bump_id" --source "$KEY" --base-commit "$base_commit" --toolchain "$TOOLCHAIN" --roots "$ROOTS" \
+              --baseline-failed colab-drop/failed.txt --baseline-passed colab-drop/passed.txt --receipt colab-drop/receipt.json
+            applied_count=$(python3 - <<'PY'
+          import json, sys
+          rec = json.load(open("colab-drop/receipt.json", encoding="utf-8"))
+          if rec.get("failed_to_apply"):
+              sys.exit(f"::error::colab patch failed to apply cleanly: {rec['failed_to_apply']}")
+          print(len(rec.get("applied_files") or []))
+          PY
+            )
+            if [ "$applied_count" -gt 0 ]; then
+              build "colab-rescue"
+              cp build-colab-rescue.log build1.log; cp pass-colab-rescue.json pass1.json; cp tb-colab-rescue.json tb-final.json
+            else
+              echo "::notice::colab patch modified 0 baseline-failing files; keeping prior build"
+            fi
+          fi
           git -C lib diff --stat | tail -3; git -C lib diff > ../repairs.patch
       - name: The old exports (a library set up across runners keeps them in a release, not in git; the others have them already)
         working-directory: emissary
@@ -317,7 +392,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 65  # 30 + the 20 minutes of waiting between tries + 3 tries of at most 5 minutes
     permissions: { contents: read, id-token: write, attestations: write, actions: read }  # actions: read = the results of an earlier run (recut)
-    env: { KEY: "${{ inputs.key }}", SCOPE: "${{ inputs.scope }}", DROP: "${{ inputs.drop }}", PARTS: "${{ inputs.parts }}", FROM_TREE: "${{ inputs.from_tree }}" }
+    env: { KEY: "${{ inputs.key }}", SCOPE: "${{ inputs.scope }}", DROP: "${{ inputs.drop }}", PARTS: "${{ inputs.parts }}", FROM_TREE: "${{ inputs.from_tree }}", TENGOKU_REPO: "${{ inputs.tengoku_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ inputs.target_branch || 'main' }}" }
     steps:
       - name: The factory's scripts
         run: |
@@ -359,6 +434,13 @@ jobs:
       - name: Pack (the attested bytes are the canonical .tar, the same function as tengoku's gate; the .tar.gz is for transport)
         env: { GH_TOKEN: "${{ github.token }}" }  # this call reads a public repository: the token is there only because GitHub rate-limits an unauthenticated call on a shared runner
         run: |
+          case "${TENGOKU_REPO:-competemath/tengoku}" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
+          esac
+          if [ "${TARGET_BRANCH:-main}" != "main" ]; then
+            [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid TARGET_BRANCH: $TARGET_BRANCH"; exit 1; }
+          fi
           mkdir -p out
           for mode in strict proposed wide; do
             dir=raw/bundle; [ "$mode" != strict ] && dir="raw/bundle-$mode"
@@ -375,13 +457,13 @@ jobs:
               if [ "${FROM_TREE:-}" = true ]; then
                 # the library is in the tree already (its first parts merged): cut only the modules it does not have, from the next part number
                 ns=$(basename "$dir"/Tengoku/*.lean .lean)
-                curl -sSfL "https://raw.githubusercontent.com/competemath/tengoku/main/Tengoku/$ns.lean" -o "tree-umbrella-$mode.lean"
+                curl -sSfL "https://raw.githubusercontent.com/${TENGOKU_REPO:-competemath/tengoku}/${TARGET_BRANCH:-main}/Tengoku/$ns.lean" -o "tree-umbrella-$mode.lean"
                 # the tree's last part number: GitHub WITH the job's token, a real answer only (scripts/bump/last_part.py). 15 Nov 2026, flt-anthropic: the bare call was rate-limited, read as "no parts", and the
                 # parts were cut from 002 over the merged 002 and 003 (tengoku#842). The body goes to a file (a retry by curl would append the bodies of the failed tries to stdout), the status is read
                 # apart, 200 and 404 are the only answers that count, and the tries are ours: five, with a pause.
                 body=$(mktemp); code=000
                 for try in 1 2 3 4 5; do
-                  code=$(curl -sS --max-time 60 -o "$body" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/competemath/tengoku/contents/data/intake/$KEY/parts" || true)
+                  code=$(curl -sS --max-time 60 -o "$body" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${TENGOKU_REPO:-competemath/tengoku}/contents/data/intake/$KEY/parts?ref=${TARGET_BRANCH:-main}" || true)
                   case "$code" in 200|404) break ;; esac
                   [ "$try" -lt 5 ] || break  # no pause and no notice after the last try (cubic on #206)
                   echo "::notice::GitHub answered $code for the tree's parts (try $try of 5): again in 20 s"; sleep 20
@@ -430,7 +512,7 @@ jobs:
   # a rehearsal of this workflow elsewhere (the sandbox campaign) must never open pull requests in the tree.
   open:
     needs: [attest]
-    if: ${{ !cancelled() && needs.attest.result == 'success' && inputs.parts != '' && inputs.parts != '0' && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    if: ${{ !cancelled() && needs.attest.result == 'success' && inputs.parts != '' && inputs.parts != '0' && (inputs.target_branch == '' || inputs.target_branch == 'main') && (inputs.tengoku_repo == '' || inputs.tengoku_repo == 'competemath/tengoku') && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: { actions: write }  # workflow_dispatch of intake-open.yml, nothing else
@@ -440,3 +522,25 @@ jobs:
         run: |
           gh workflow run intake-open.yml -R "$GITHUB_REPOSITORY" --ref main -f target=competemath/tengoku -f dry_run=false
           echo "::notice::the opener was started (intake-open.yml, every library with a finished bundle): this run's pull requests open in a few minutes"
+  open-evolution:
+    needs: [attest]
+    if: ${{ !cancelled() && needs.attest.result == 'success' && inputs.parts != '' && inputs.parts != '0' && ((inputs.target_branch != '' && inputs.target_branch != 'main') || (inputs.tengoku_repo != '' && inputs.tengoku_repo != 'competemath/tengoku')) && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: { actions: write }
+    env:
+      GH_TOKEN: "${{ github.token }}"
+      TARGET_BRANCH: "${{ inputs.target_branch || 'main' }}"
+      TENGOKU_REPO: "${{ inputs.tengoku_repo || 'competemath/tengoku' }}"
+    steps:
+      - name: Start the opener for the evolution branch
+        run: |
+          case "$TENGOKU_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid tengoku_repo: $TENGOKU_REPO"; exit 1 ;;
+          esac
+          if [ "$TARGET_BRANCH" != "main" ]; then
+            [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_branch: $TARGET_BRANCH"; exit 1; }
+          fi
+          gh workflow run intake-open.yml -R "$GITHUB_REPOSITORY" --ref main -f target="$TENGOKU_REPO" -f base_branch="$TARGET_BRANCH" -f dry_run=false
+          echo "::notice::the opener was started for $TENGOKU_REPO ($TARGET_BRANCH)"

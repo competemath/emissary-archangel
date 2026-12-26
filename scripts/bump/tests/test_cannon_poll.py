@@ -621,6 +621,116 @@ class TestCannonPoll(unittest.TestCase):
         for vote in flt.votes:
             self.assertFalse(vote.go, f"{vote.channel} failed open on missing telemetry: {vote}")
 
+    def test_configured_self_bump_routes_to_evolution_controller_and_respects_all_5_channels(self) -> None:
+        intake = make_clean_intake(enabled=False, paused=False)
+        intake["sources"]["tengoku-self"] = {
+            "kind": "self-bump",
+            "enabled": True,
+            "target": "prod",
+            "target_toolchain": "leanprover/lean4:v4.37.1",
+            "target_mathlib": "v4.37.1",
+            "evolution_branch": "evolution/v4.37.1",
+            "preservation_floor_bps": 9999,
+            "step_minors": 2,
+            "allow_colab_patches": True,
+            "retry_nonce": 0,
+        }
+        world = make_clean_world()
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        dec = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertTrue(dec.fire, dec.votes)
+        self.assertEqual(dec.action, "evolution-controller.yml")
+        cmd = cp.build_dispatch_command(dec, intake, workflow_inputs=world["workflow_inputs"])
+        self.assertIn("evolution-controller.yml", cmd)
+        self.assertIn("target_toolchain=leanprover/lean4:v4.37.1", cmd)
+        self.assertIn("preservation_floor_bps=9999", cmd)
+
+        # Channel 1 fails closed when tengoku main toolchain lookup failed (None / empty / malformed "unknown")
+        for bad_tc in (None, "", "unknown"):
+            world["tengoku_main_toolchain"] = bad_tc
+            dec_missing_tc = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+            self.assertFalse(dec_missing_tc.fire)
+            self.assertFalse(next(v for v in dec_missing_tc.votes if v.channel == "ch1_tengoku_main").go)
+
+        # Sandbox target checks tengoku_sandbox_toolchain rather than prod tengoku_main_toolchain
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        world["tengoku_sandbox_toolchain"] = "leanprover/lean4:v4.37.1"
+        intake_sb = json.loads(json.dumps(intake))
+        intake_sb["sources"]["tengoku-self"]["target"] = "sandbox"
+        dec_sb_done = self._decision_for(cp.evaluate_poll(intake_sb, world), "tengoku-self")
+        self.assertFalse(dec_sb_done.fire)
+        self.assertFalse(next(v for v in dec_sb_done.votes if v.channel == "ch1_tengoku_main").go)
+
+        # Channel 2 vetoes sandbox self-bump when a seed OR graduation PR is open in competemath/tengoku-sandbox
+        world["tengoku_sandbox_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        for pr_obj in (
+            {"repo": "competemath/tengoku-sandbox", "number": 7, "title": "evolution-seed: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution/seed-v4.37.1"},
+            {"repo": "competemath/tengoku-sandbox", "number": 8, "title": "evolution-promote: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution/v4.37.1"},
+        ):
+            world["open_prs"] = [pr_obj]
+            dec_sb_pr = self._decision_for(cp.evaluate_poll(intake_sb, world), "tengoku-self")
+            self.assertFalse(dec_sb_pr.fire)
+            self.assertFalse(next(v for v in dec_sb_pr.votes if v.channel == "ch2_open_prs").go)
+            # Sandbox PR must NOT falsely block prod self-bump!
+            dec_prod_ok = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+            self.assertTrue(dec_prod_ok.fire, dec_prod_ok.votes)
+        world["open_prs"] = []
+
+        # Trailing newline in key or upstream_updated_libs MUST be rejected by KEY_RE.fullmatch in Ch5 & build_dispatch_command
+        intake_nl = json.loads(json.dumps(intake))
+        intake_nl["sources"]["tengoku-self"]["upstream_updated_libs"] = ["pfr\n"]
+        dec_nl = self._decision_for(cp.evaluate_poll(intake_nl, world), "tengoku-self")
+        self.assertFalse(dec_nl.fire)
+        self.assertFalse(next(v for v in dec_nl.votes if v.channel == "ch5_registration_and_caps").go)
+        with self.assertRaises(ValueError):
+            cp.build_dispatch_command(dec, intake_nl, workflow_inputs=world["workflow_inputs"])
+        bad_key_dec = cp.SourceDecision("tengoku-self\n", True, "evolution-controller.yml", "competemath/emissary-archangel", "sha256:x", [])
+        with self.assertRaises(ValueError):
+            cp.build_dispatch_command(bad_key_dec, intake, workflow_inputs=world["workflow_inputs"])
+
+        # Channel 1 vetoes once tengoku main is already on v4.37.1
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.37.1"
+        dec_done = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertFalse(dec_done.fire)
+        self.assertFalse(next(v for v in dec_done.votes if v.channel == "ch1_tengoku_main").go)
+
+        # Channel 3 duplicate-run guard vetoes when an evolution-controller run is already active for tengoku-self
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        world["active_runs"] = [{"databaseId": 999, "displayTitle": "evolution-controller tengoku-self v4.37.1", "workflowName": "evolution-controller"}]
+        dec_dup = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertFalse(dec_dup.fire)
+        self.assertFalse(next(v for v in dec_dup.votes if v.channel == "ch3_runner_and_budget").go)
+        world["active_runs"] = []
+
+        # Channel 5 vetoes mismatched target_toolchain vs target_mathlib
+        intake_mm = json.loads(json.dumps(intake))
+        intake_mm["sources"]["tengoku-self"]["target_toolchain"] = "leanprover/lean4:v4.36.0"
+        dec_mm = self._decision_for(cp.evaluate_poll(intake_mm, world), "tengoku-self")
+        self.assertFalse(dec_mm.fire)
+        self.assertFalse(next(v for v in dec_mm.votes if v.channel == "ch5_registration_and_caps").go)
+
+        # Channel 5 vetoes non-boolean allow_colab_patches (e.g. string "false")
+        intake_str_bool = json.loads(json.dumps(intake))
+        intake_str_bool["sources"]["tengoku-self"]["allow_colab_patches"] = "false"
+        dec_sb_bool = self._decision_for(cp.evaluate_poll(intake_str_bool, world), "tengoku-self")
+        self.assertFalse(dec_sb_bool.fire)
+        self.assertFalse(next(v for v in dec_sb_bool.votes if v.channel == "ch5_registration_and_caps").go)
+
+        # Channel 5 forwards validated upstream_updated_libs into evolution-controller dispatch
+        intake_up = json.loads(json.dumps(intake))
+        intake_up["sources"]["tengoku-self"]["upstream_updated_libs"] = ["pfr", "flt-anthropic"]
+        dec_up = self._decision_for(cp.evaluate_poll(intake_up, world), "tengoku-self")
+        self.assertTrue(dec_up.fire, dec_up.votes)
+        cmd_up = cp.build_dispatch_command(dec_up, intake_up, workflow_inputs=world["workflow_inputs"])
+        self.assertIn("upstream_updated_libs=flt-anthropic,pfr", cmd_up)
+
+        # Floor < 9999 MUST be vetoed by Channel 5 even with arbitrary override_reason text in untrusted dead-drop
+        intake["sources"]["tengoku-self"]["preservation_floor_bps"] = 9900
+        intake["sources"]["tengoku-self"]["override_reason"] = "untrusted attacker text longer than twenty chars"
+        dec_low = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertFalse(dec_low.fire)
+        self.assertFalse(next(v for v in dec_low.votes if v.channel == "ch5_registration_and_caps").go)
+
 
 if __name__ == "__main__":
     unittest.main()

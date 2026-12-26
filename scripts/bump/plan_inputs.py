@@ -39,8 +39,19 @@ def dump(rec: dict) -> str:
 # a Lean module name as setup-source.mjs accepts it: components separated by dots, each a letter or underscore followed by letters, digits, _ ' ! ?, or anything between « and »
 _COMPONENT = r"(?:[^\W\d][\w'!?]*|«[^»]+»)"
 MODULE_NAME = re.compile(rf"{_COMPONENT}(?:\.{_COMPONENT})*")
-HEAVY_KEYS = ("swap_gb", "build_timeout_min", "only_modules")
-HEAVY_DEFAULTS = {"swap_gb": "0", "build_timeout_min": "90", "only_modules": ""}
+HEAVY_KEYS = ("swap_gb", "build_timeout_min", "only_modules", "frugal_fallback", "target_branch", "target_repo", "colab_patch")
+HEAVY_DEFAULTS = {
+    "swap_gb": "0",
+    "build_timeout_min": "90",
+    "only_modules": "",
+    "frugal_fallback": "off",
+    "target_branch": "main",
+    "target_repo": "competemath/tengoku",
+    "colab_patch": "",
+}
+ALLOWED_TARGET_REPOS = frozenset({"competemath/tengoku", "competemath/tengoku-sandbox"})
+EVO_BRANCH_RE = re.compile(r"^(?:main|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
+COLAB_PATCH_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,127}@[0-9a-f]{64}$")
 MAX_BUILD_TIMEOUT_MIN = 170  # the shard job has 345 minutes; its setup and Gate 2 come out of them
 
 
@@ -60,7 +71,7 @@ def parse_heavy(raw: str) -> dict:
         k, v = item.split("=", 1)
         k = k.strip()
         if k not in HEAVY_KEYS:
-            raise ValueError(f"heavy: unknown key {k[:40]!r} (swap_gb, build_timeout_min, only_modules)")
+            raise ValueError(f"heavy: unknown key {k[:40]!r} ({', '.join(HEAVY_KEYS)})")
         if k in seen:
             raise ValueError(f"heavy: {k} given twice")
         seen.add(k)
@@ -70,6 +81,18 @@ def parse_heavy(raw: str) -> dict:
         elif k == "build_timeout_min":
             if not re.fullmatch(r"[1-9][0-9]{0,2}", v) or int(v) > MAX_BUILD_TIMEOUT_MIN:
                 raise ValueError(f"heavy: build_timeout_min is 1-{MAX_BUILD_TIMEOUT_MIN} minutes, not {v[:20]!r}")
+        elif k == "frugal_fallback":
+            if v not in ("off", "auto", "on"):
+                raise ValueError(f"heavy: frugal_fallback must be off, auto, or on, not {v[:20]!r}")
+        elif k == "target_branch":
+            if not EVO_BRANCH_RE.fullmatch(v):
+                raise ValueError(f"heavy: target_branch must be main or evolution/v4.XX.Y, not {v[:40]!r}")
+        elif k == "target_repo":
+            if v not in ALLOWED_TARGET_REPOS:
+                raise ValueError(f"heavy: target_repo must be competemath/tengoku or competemath/tengoku-sandbox, not {v[:60]!r}")
+        elif k == "colab_patch":
+            if v != "" and not COLAB_PATCH_RE.fullmatch(v):
+                raise ValueError(f"heavy: colab_patch must be <bump_id>/<key>[@<sha256>], not {v[:80]!r}")
         else:
             if len(v) > 60000 or re.search(r"[\s;&|<>()`$\"\\*]", v):
                 raise ValueError("heavy: only_modules is a comma list of module names, without spaces or shell characters")
@@ -110,8 +133,14 @@ if __name__ == "__main__":
             sys.exit(1)
     elif sys.argv[1] == "heavy":
         try:
-            for k, v in parse_heavy(sys.argv[2] if len(sys.argv) > 2 else "").items():
-                print(f"{k}={v}")
+            raw_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+            parsed = parse_heavy(raw_arg)
+            classic = ("swap_gb", "build_timeout_min", "only_modules")
+            for k in classic:
+                print(f"{k}={parsed[k]}")
+            for k in ("frugal_fallback", "target_branch", "target_repo", "colab_patch"):
+                if parsed[k] != HEAVY_DEFAULTS[k]:
+                    print(f"{k}={parsed[k]}")
         except ValueError as e:
             print(f"::error::{e}")
             sys.exit(1)

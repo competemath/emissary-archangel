@@ -28,12 +28,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from open_intake_pr import pascal  # noqa: E402
+from open_intake_pr import pascal, target_env  # noqa: E402
 
 FACTORY = "competemath/emissary-archangel"
 TARGET = "competemath/tengoku"
-BRANCH = re.compile(r"^intake/(?P<key>.+)-(?P<run>\d{9,})(?:-part-(?P<part>\d+))?$")
-RUN_TITLE = re.compile(r"^bump(?:-sharded)? (?P<key>\S+?)(?P<tree> \(from tree\))?$")  # a recut that continues after what the tree has says so in its title (bump-sharded.yml, bump-library.yml)
+BRANCH = re.compile(
+    r"^intake/(?:(?P<evo>v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)/)?(?P<key>[^/]+)-(?P<run>\d{9,})(?:-part-(?P<part>\d+))?$"
+)
+RUN_TITLE = re.compile(
+    r"^bump(?:-sharded)? (?P<key>\S+?)(?P<tree> \(from tree\))?(?: \[(?P<branch>evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)\])?$"
+)  # a recut that continues after what the tree has says so in its title; evolution bumps carry `[evolution/v4.XX.Y]`
 OF_TOTAL = re.compile(r"part (\d+) of (\d+)")
 MAIN = "main"
 KEEP = timedelta(hours=72)  # the factory's artifacts are kept 3 days
@@ -50,23 +54,27 @@ class Pr:
     parted: bool = True  # the branch has `-part-NNN`: the library was cut into parts; an older bundle is a single `intake/<key>-<run>`
 
 
-def parse_prs(rows: list[dict]) -> dict[str, list[Pr]]:
+def parse_prs(rows: list[dict], base_branch: str = MAIN) -> dict[str, list[Pr]]:
     """The intake PRs of the target by library, from `gh pr list --json number,state,headRefName,title`."""
+    want_evo = None if base_branch == MAIN else base_branch.split("/", 1)[1]
     out: dict[str, list[Pr]] = {}
     for r in rows:
         m = BRANCH.match(r["headRefName"])
-        if m:
+        if m and m["evo"] == want_evo:
             out.setdefault(m["key"], []).append(Pr(r["number"], r["state"], m["key"], int(m["run"]), int(m["part"] or 1), r.get("title", ""), bool(m["part"])))
     return out
 
 
-def newest_bundles(rows: list[dict], now: datetime) -> dict[str, tuple[int, str, bool]]:
+def newest_bundles(rows: list[dict], now: datetime, base_branch: str = MAIN) -> dict[str, tuple[int, str, bool]]:
     """key -> (run id, created, from_tree) of the newest successful bump run of each library whose artifacts are still kept; `rows` are `gh run list --json databaseId,displayTitle,conclusion,createdAt`.
     from_tree: the run is a recut whose parts continue after the parts the tree already has."""
+    want_branch = None if base_branch == MAIN else base_branch
     best: dict[str, tuple[int, str, bool]] = {}
     for r in rows:
         m = RUN_TITLE.match(r["displayTitle"])
         if not m or r["conclusion"] != "success":
+            continue
+        if m["branch"] != want_branch:
             continue
         if r.get("headBranch") != MAIN:  # only code that was reviewed and merged opens pull requests: a trial run from a feature branch (stafford38-formal 2026-10-28) has no parts and failed every tick for a day
             continue
@@ -126,21 +134,24 @@ def budget(open_now: int, opened_24h: int, max_open: int, daily_cap: int, per_ti
 class Gh:
     """The calls that touch GitHub, in one place so a test can replace them."""
 
-    def __init__(self, target: str, factory: str, author: str):
-        self.target, self.factory, self.author = target, factory, author
+    def __init__(self, target: str, factory: str, author: str, base_branch: str = MAIN):
+        self.target, self.factory, self.author, self.base_branch = target, factory, author, base_branch
 
     @staticmethod
-    def run(*a: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["gh", *a], capture_output=True, text=True)
+    def run(*a: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["gh", *a], capture_output=True, text=True, env=env)
 
-    def json(self, *a: str):
-        r = self.run(*a)
+    def _target_env(self) -> dict[str, str] | None:
+        return target_env(dict(os.environ)) if os.environ.get("TENGOKU_TOKEN") else None
+
+    def json(self, *a: str, for_target: bool = False):
+        r = self.run(*a, env=self._target_env() if for_target else None)
         if r.returncode:
             raise RuntimeError(f"gh {' '.join(a)}: {r.stderr.strip()[:300]}")
         return json.loads(r.stdout)
 
     def prs(self) -> list[dict]:
-        return self.json("pr", "list", "-R", self.target, "--state", "all", "--limit", "2000", "--json", "number,state,headRefName,title")
+        return self.json("pr", "list", "-R", self.target, "--base", self.base_branch, "--state", "all", "--limit", "2000", "--json", "number,state,headRefName,title", for_target=True)
 
     def runs(self) -> list[dict]:
         rows: list[dict] = []
@@ -150,10 +161,10 @@ class Gh:
 
     def opened_since(self, since: datetime) -> int:
         q = f"author:{self.author} created:>={since.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-        return len(self.json("pr", "list", "-R", self.target, "--state", "all", "--search", q, "--limit", "1000", "--json", "number"))
+        return len(self.json("pr", "list", "-R", self.target, "--state", "all", "--search", q, "--limit", "1000", "--json", "number", for_target=True))
 
     def exists(self, path: str) -> bool:
-        r = self.run("api", f"repos/{self.target}/contents/{path}?ref=main", "--silent")
+        r = self.run("api", f"repos/{self.target}/contents/{path}?ref={self.base_branch}", "--silent", env=self._target_env())
         if r.returncode == 0:
             return True
         if "404" in r.stderr:
@@ -162,7 +173,7 @@ class Gh:
 
     def tree_last_part(self, key: str) -> int | None:
         """The highest part number in the tree's data/intake/<key>/parts, or None when there is none (a library that came in one bundle, or is not there)."""
-        r = self.run("api", f"repos/{self.target}/contents/data/intake/{key}/parts?ref=main", "--jq", "[.[].name]")
+        r = self.run("api", f"repos/{self.target}/contents/data/intake/{key}/parts?ref={self.base_branch}", "--jq", "[.[].name]", env=self._target_env())
         if r.returncode:
             if "404" in r.stderr:
                 return None
@@ -174,8 +185,10 @@ class Gh:
         return self.exists(f"Tengoku/{pascal(key)}") and not self.exists(f"data/intake/{key}/manifest.jsonl")
 
 
-def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool = False) -> subprocess.CompletedProcess:
+def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool = False, base_branch: str = MAIN) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(Path(__file__).with_name("open_intake_pr.py")), "--key", key, "--run", str(act["run"]), "--repo", target, "--mode", "proposed", "--part", str(act["part"])]
+    if base_branch != MAIN:
+        cmd += ["--base-branch", base_branch]
     if act["depends_on"]:
         cmd += ["--depends-on", act["depends_on"]]
     env = None
@@ -188,11 +201,12 @@ def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool
 
 def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
-    by_key = parse_prs(gh.prs())
+    base_br = getattr(a, "base_branch", MAIN) or MAIN
+    by_key = parse_prs(gh.prs(), base_branch=base_br)
     open_now = sum(1 for ps in by_key.values() for p in ps if p.state == "OPEN")
     room = budget(open_now, gh.opened_since(now - timedelta(hours=24)), a.max_open, a.daily_cap, a.per_tick)
     print(f"open intake/extend PRs: {open_now}; this tick opens at most {room} (max-open {a.max_open}, daily cap {a.daily_cap}, per tick {a.per_tick})")
-    bundles = newest_bundles(gh.runs(), now)
+    bundles = newest_bundles(gh.runs(), now, base_branch=base_br)
     wanted = set(a.keys.split()) if a.keys else None
     opened, skipped, failed = [], {}, []
     for key, (run, _, from_tree) in sorted(bundles.items(), key=lambda kv: kv[1][1]):  # oldest bundle first: they expire first
@@ -212,7 +226,8 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
             print("DRY", line)
             opened.append(key)
             continue
-        r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first)
+        base_br = getattr(a, "base_branch", MAIN) or MAIN
+        r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first) if base_br == MAIN else opener(a.target, key, what, a.auto_merge, a.auto_merge_first, base_branch=base_br)
         tail = (r.stdout.strip().splitlines() or [""])[-1]
         if r.returncode == 0:
             print("opened", line, "->", tail)
@@ -251,8 +266,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--auto-merge", action="store_true")
     ap.add_argument("--auto-merge-first", action="store_true", help="also arm auto-merge on a library's FIRST part (LANE_AUTOMERGE_FIRST; needs Tengoku/All.lean unowned in CODEOWNERS)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--base-branch", default=MAIN, help="target branch in --target (main or evolution/v4.XX.Y)")
     a = ap.parse_args(argv)
-    res = tick(a, Gh(a.target, a.factory, a.author))
+    if a.base_branch != MAIN and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
+        sys.exit(f"--base-branch must be main or evolution/v4.XX.Y, got {a.base_branch!r}")
+    res = tick(a, Gh(a.target, a.factory, a.author, base_branch=a.base_branch))
     print(json.dumps(res, indent=1))
     return 1 if res["failed"] else 0
 

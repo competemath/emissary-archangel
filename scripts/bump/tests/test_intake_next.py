@@ -289,7 +289,10 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.open["jobs"]["open"]["permissions"], {"contents": "read", "actions": "read", "attestations": "read"})  # the App's job gains nothing
 
     def test_one_wait_at_a_time(self):
-        self.assertEqual(self.next["concurrency"], {"group": "intake-next", "cancel-in-progress": False})
+        self.assertEqual(
+            self.next["concurrency"],
+            {"group": "intake-next-${{ inputs.base_branch || 'main' }}", "cancel-in-progress": False},
+        )
 
 
 if __name__ == "__main__":

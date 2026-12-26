@@ -61,9 +61,13 @@ def listModuleName (s : String) : Name := Id.run do
     else part := part.push c
   return Name.mkStr n part
 
+/-- Trim leading and trailing whitespace without depending on Lean's String.trim vs String.trimAscii API changes. -/
+private def trimWs (s : String) : String :=
+  String.ofList (((s.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse)
+
 def main (argv : List String) : IO UInt32 := do
   let [root, file, pre] := argv | IO.eprintln "usage: ModuleClashes.lean OLEAN_ROOT modules.txt PREFIX"; return 2
-  let newMods : NameSet := ((← IO.FS.lines file).toList.map String.trim).filter (· != "") |>.foldl (fun s m => s.insert (listModuleName m)) {}
+  let newMods : NameSet := ((← IO.FS.lines file).toList.map trimWs).filter (· != "") |>.foldl (fun s m => s.insert (listModuleName m)) {}
   let prefixName := pre.toName
   let rootPath := System.FilePath.mk root
   let all ← oleans rootPath.components.length rootPath #[]

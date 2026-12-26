@@ -62,7 +62,13 @@ class IntakeOpenWorkflow(unittest.TestCase):
         self.assertEqual(DOC[True]["workflow_dispatch"]["inputs"]["dry_run"]["default"], "true")  # a hand-started run is a dry run unless the person says otherwise
 
     def test_one_run_at_a_time_and_never_cancelled_halfway_through_opening_a_pr(self):
-        self.assertEqual(DOC["concurrency"], {"group": "intake-open", "cancel-in-progress": False})
+        self.assertEqual(
+            DOC["concurrency"],
+            {
+                "group": "intake-open-${{ inputs.target || 'competemath/tengoku' }}-${{ inputs.base_branch || 'main' }}",
+                "cancel-in-progress": False,
+            },
+        )
 
     def test_the_script_it_calls_exists_and_the_pace_default_is_the_documented_one(self):
         self.assertIn("scripts/bump/intake_open.py", run_blocks()[-1])

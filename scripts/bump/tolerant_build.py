@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -161,6 +162,38 @@ def internal_missing_imports(lib: Path, mods: dict, imports: dict[str, list[str]
     return out
 
 
+def _run_pgroup(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run `cmd` in its own process group so timeouts kill all descendants (e.g. `lake build` under `lake_module.py`)."""
+    p = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, stdout, stderr)
+
+
 class Builder:
     def __init__(self, a: argparse.Namespace):
         self.lib = Path(a.lib).resolve()
@@ -176,6 +209,12 @@ class Builder:
         # exits 3, so the caller can put the state from before the round back (build_rounds.py). 0: no deadline
         self.deadline = float(getattr(a, "deadline", 0) or 0)
         self.out_of_time: list[str] = []
+        self.frugal_fallback = str(getattr(a, "frugal_fallback", "off") or "off")
+        if self.frugal_fallback not in ("off", "auto", "on"):
+            sys.exit(f"tolerant_build: --frugal-fallback must be off, auto, or on, got {self.frugal_fallback!r}")
+        raw_frugal_bin = str(getattr(a, "frugal_bin", "") or os.environ.get("FRUGAL_BIN", ""))
+        self.frugal_bin = str(Path(raw_frugal_bin).expanduser().resolve()) if raw_frugal_bin else ""
+        self.frugal_lock = threading.Lock()
         self.jobs = a.jobs or os.cpu_count() or 2
         self.mods = module_files(self.lib, self.roots, follow_imports=True)
         if a.modules:  # a shard: only these (a dependency-closed set: everything they import is in it)
@@ -310,6 +349,84 @@ class Builder:
                 else:
                     lines.append(ln)
             state = "clean" if code == 0 and olean.exists() else "errors" if code == 2 and olean.exists() else "crashed"
+            if (
+                state == "crashed"
+                and code in (-9, 137)
+                and self.frugal_fallback in ("auto", "on")
+                and self.frugal_bin
+                and Path(self.frugal_bin).is_file()
+            ):
+                # OOM rescue: serialize per-module bounded-memory frugal retries (protects shared job file & Lake lock)
+                with self.frugal_lock:
+                    rescue_left = self.time_left()
+                    if rescue_left <= 0:
+                        self.stopped(mod, olean, kf)
+                        return
+                    rescue_limit = min(float(self.timeout), rescue_left)
+                    for f in self.outputs(olean):
+                        f.unlink(missing_ok=True)
+                    lake_mod = HERE.parent / "frugal" / "lake_module.py"
+                    job_file = self.lib / ".lake" / "build" / "emissary-frugal-job.json"
+                    job_file.parent.mkdir(parents=True, exist_ok=True)
+                    job_file.write_text(
+                        json.dumps(
+                            {
+                                "frugal_bin": self.frugal_bin,
+                                "module": mod,
+                                "olean": str(olean.relative_to(self.lib)),
+                                "src_file": rel,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    try:
+                        fr = _run_pgroup(
+                            [sys.executable, str(lake_mod)],
+                            cwd=self.lib,
+                            env=self.env,
+                            timeout=rescue_limit,
+                        )
+                        if fr.returncode == 0 and olean.exists():
+                            ranges_p = Path(f"{olean}.ranges.json")
+                            dump_script = HERE / "DumpRanges.lean"
+                            ranges_ok = ranges_p.is_file()
+                            if not ranges_ok and dump_script.is_file():
+                                dr_left = self.time_left()
+                                if dr_left <= 0:
+                                    self.stopped(mod, olean, kf)
+                                    return
+                                dr_limit = min(120.0, dr_left)
+                                dr = _run_pgroup(
+                                    ["lean", "--run", str(dump_script), mod, str(olean)],
+                                    cwd=self.lib,
+                                    env=self.env,
+                                    timeout=dr_limit,
+                                )
+                                if dr.returncode == 0 and ranges_p.is_file():
+                                    ranges_ok = True
+                                else:
+                                    out = out + "\n" + dr.stdout + dr.stderr
+                            if ranges_ok:
+                                code, out = 0, out + "\n" + fr.stdout + fr.stderr
+                                state = "clean"
+                                lines.append(f"info: {rel}:1:0: tolerant_build: rescued OOM module via frugal bounded-memory front end")
+                            else:
+                                for f in self.outputs(olean):
+                                    f.unlink(missing_ok=True)
+                                ranges_p.unlink(missing_ok=True)
+                                nerr += 1
+                                lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue failed to emit .olean.ranges.json sidecar")
+                    except subprocess.TimeoutExpired:
+                        if rescue_limit < float(self.timeout) or self.time_left() <= 0:
+                            self.stopped(mod, olean, kf)
+                            return
+                        for f in self.outputs(olean):
+                            f.unlink(missing_ok=True)
+                        Path(f"{olean}.ranges.json").unlink(missing_ok=True)
+                        nerr += 1
+                        lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue timed out")
+                    finally:
+                        job_file.unlink(missing_ok=True)
             st = {"state": state, "errors": nerr, "warnings": nwarn, "seconds": round(time.time() - t0, 1), "exit": code}
             if state == "crashed":
                 st["tail"] = out[-600:]
@@ -369,6 +486,8 @@ def main() -> None:
     ap.add_argument("--modules", default="", help="file with one module per line: build only these (a dependency-closed set)")
     ap.add_argument("--deadline", type=float, default=0, help="epoch seconds: past it nothing more is built and the run exits 3 (0: none)")
     ap.add_argument("--own", default="", help="file with one module per line: a build-once job builds only these; the other --modules were built by earlier jobs and restored (wave_pack.py)")
+    ap.add_argument("--frugal-fallback", default="off", help="OOM-only bounded-memory rescue via frugal (off | auto | on)")
+    ap.add_argument("--frugal-bin", default="", help="path to compiled frugal binary (defaults to $FRUGAL_BIN)")
     a = ap.parse_args()
     b = Builder(a)
     res = b.run()

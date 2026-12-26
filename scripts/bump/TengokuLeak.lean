@@ -265,15 +265,15 @@ def scan (pfxs : List Name) : CoreM (Array Leak × Counts) := do
     unless idxs.contains j do
       for e in Parser.parserExtension.ext.getModuleEntries env j do
         match e with
-        | .global (.parser `term decl _) => if let some k := tokenKey env decl then foreign := foreign.insert k
+        | .global (.parser `term decl ..) => if let some k := tokenKey env decl then foreign := foreign.insert k
         | .global (.token t) => foreignTokens := foreignTokens.insert t
         | _ => pure ()
   for i in idxs do
     let modName := env.header.moduleNames[i]!
     for e in Parser.parserExtension.ext.getModuleEntries env i do
       match e with
-      | .scoped _ (.parser _ _ _) => counts := { counts with notatScoped := counts.notatScoped + 1 }  -- one per command (a command also adds token and kind entries)
-      | .global (.parser cat decl _) =>
+      | .scoped _ (.parser ..) => counts := { counts with notatScoped := counts.notatScoped + 1 }  -- one per command (a command also adds token and kind entries)
+      | .global (.parser cat decl ..) =>
         counts := { counts with notat := counts.notat + 1 }
         let collides := cat == `term && (tokenKey env decl).any foreign.contains
         -- the first atom of a leading parser in a category that reads identifiers there (`tactic`) is no token
@@ -290,7 +290,7 @@ def scan (pfxs : List Name) : CoreM (Array Leak × Counts) := do
           leaks := leaks.push { kind := "notation", name := decl, registeredIn := modName, declaredIn := dm,
                                 line := if dm == some modName then r.map (·.range.pos.line) else none }
       | _ => pure ()
-  for (n, _) in env.constants.map₁.toList do
+  for (n, _) in env.constants.toList do
     if let some m := env.getModuleIdxFor? n then
       if idxs.contains m && n.isAtomic && !n.isInternal && !n.hasMacroScopes then
         counts := { counts with roots := counts.roots.push n }
