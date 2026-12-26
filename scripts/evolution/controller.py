@@ -384,6 +384,20 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
             "dispatch": batch,
         }
 
+    ready_to_open = sorted(set(state.get("ready_to_open_libraries") or []))
+    if ready_to_open:
+        return {
+            "action": "OPEN_EVOLUTION_PRS",
+            "reason": f"{len(ready_to_open)} completed bump bundle(s) ready to open against evolution/{bump_id}",
+            "dispatch": [
+                {
+                    "workflow": "intake-open.yml",
+                    "base_branch": f"evolution/{bump_id}",
+                    "keys": ready_to_open,
+                }
+            ],
+        }
+
     if in_flight:
         return {
             "action": "WAIT_IN_FLIGHT",

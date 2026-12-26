@@ -38,25 +38,28 @@ MAX_PATCH_BYTES = 2 * 1024 * 1024
 MAX_FILES_PER_PATCH = 200
 
 BANNED_ADDED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("#eval/#run_cmd/meta command", re.compile(r"(?:^|\s)#(?:eval|run_cmd|guard_msgs|synth|compile|check_tactic)\b")),
-    ("run_cmd/run_elab/run_meta", re.compile(r"\b(?:run_cmd|run_elab|run_meta)\b")),
-    ("IO/System/FS access", re.compile(r"\b(?:IO|System|Lean\.loadDynlib)\.[A-Za-z_]")),
-    ("FFI/extern/implemented_by/csimp", re.compile(r"\b(?:extern|implemented_by|export|loadDynlib|csimp)\b")),
-    ("unsafe", re.compile(r"(?:^|\s)unsafe\b")),
+    ("#eval/#run_cmd/#exit/meta command", re.compile(r"(?:^|\s)#(?:eval|run_cmd|guard_msgs|synth|compile|check_tactic|exit|print|reduce)\b")),
+    ("run_cmd/run_elab/run_meta/run_tac", re.compile(r"\b(?:run_cmd|run_elab|run_meta|run_tac)\b")),
+    ("IO/System/Lean metaprogramming access", re.compile(r"\b(?:IO|System|Lean\.(?:Elab|Meta|Core|Compiler|loadDynlib))\b")),
+    ("open IO/System/Lean meta namespace", re.compile(r"\bopen\b[^\n;]*\b(?:IO|System|Lean\.Elab|Lean\.Meta|Lean\.Core|Lean\.Compiler)\b")),
+    ("added import line", re.compile(r"^\s*(?:public\s+|meta\s+)?import\s+")),
+    ("FFI/extern/implemented_by/csimp", re.compile(r"\b(?:extern|implemented_by|loadDynlib|csimp)\b")),
+    ("unsafe", re.compile(r"(?:^|[\s(\[])unsafe\b")),
     ("initialize/builtin_initialize", re.compile(r"\b(?:builtin_initialize|initialize)\b")),
     (
-        "metaprogramming attribute",
-        re.compile(r"(?:@\[|attribute\s+\[)[^\]]*\b(?:extern|implemented_by|init|builtin_init|macro|elab|term_elab|command_elab|tactic|csimp)\b"),
+        "metaprogramming/FFI attribute",
+        re.compile(r"(?:@\[|attribute\s+\[)[^\]]*\b(?:extern|export|implemented_by|init|builtin_init|macro|elab|term_elab|command_elab|tactic|csimp)\b"),
     ),
     (
         "elab/macro/syntax extension",
-        re.compile(r"(?:^|\s)(?:elab|elab_rules|builtin_elab|declare_syntax_cat|syntax|macro|macro_rules|notation|notation3|infixl?|infixr|prefix|postfix)\b"),
+        re.compile(r"(?:^|\s)(?:(?:local|scoped|private|protected|partial|noncomputable)\s+)*(?:elab|elab_rules|builtin_elab|declare_syntax_cat|syntax|macro|macro_rules|notation|notation3|infixl?|infixr|prefix|postfix)\b"),
     ),
     (
         "soundness escape (sorry/admit/axiom/native_decide)",
-        re.compile(r"\b(?:sorry|sorryAx|admit|axiom|native_decide|ofReduceBool|ofReduceNat|trustCompiler|lcProof|unsafeCast)\b"),
+        re.compile(r"(?:^|[^A-Za-z0-9_'])(?:sorry|sorryAx|admit|axiom|native_decide|ofReduceBool|ofReduceNat|trustCompiler|lcProof|unsafeCast)(?![A-Za-z0-9_'])"),
     ),
     ("include_str/file read", re.compile(r"\binclude_str\b")),
+    ("block-comment delimiter smuggling", re.compile(r"(?:/-|-/)")),
 )
 
 SET_OPTION_RE = re.compile(r"\bset_option\s+([A-Za-z0-9_.]+)")
@@ -233,9 +236,9 @@ def validate_patch_bytes(
             body = line[1:]
             stripped = _strip_inline_lean_comment(body)
             for label, rx in BANNED_ADDED_PATTERNS:
-                if rx.search(body) or rx.search(stripped):
+                if rx.search(stripped):
                     errs.append(f"{ctx}:{lineno}: forbidden Lean construct ({label}) in added line")
-            for opt_m in SET_OPTION_RE.finditer(body):
+            for opt_m in SET_OPTION_RE.finditer(stripped):
                 opt_name = opt_m.group(1)
                 if opt_name not in ALLOWED_SET_OPTIONS:
                     errs.append(f"{ctx}:{lineno}: disallowed set_option {opt_name!r} in Colab patch")

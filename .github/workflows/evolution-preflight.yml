@@ -1,4 +1,5 @@
 name: evolution-preflight
+run-name: evolution-preflight ${{ inputs.bump_id }} (${{ inputs.toolchain }})
 # 10-tool feature parity proof workflow for Tengoku Evolution Space.
 # Runs ALL critical Tengoku + Emissary tools (including Frugal's compile-time ABI proof + 5 CI suites,
 # olean-export, splitcheck, gate2/Vendor, TolerantBuild, TengokuAxioms/Extract/Isnad/Leak, CommandKeywords)

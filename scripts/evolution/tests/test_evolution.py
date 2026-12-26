@@ -118,6 +118,12 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             ("Soundness native_decide", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+theorem a : True := by native_decide\n"),
             ("FFI extern attr", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+@[extern \"pwn\"] opaque f : Nat\n"),
             ("Unsafe cast", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+unsafe def x := unsafeCast 0\n"),
+            ("run_tac escape", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+theorem a : True := by run_tac pure ()\n"),
+            ("open IO namespace", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+open IO in #check println\n"),
+            ("Added import", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+import Lean.Elab.Command\n"),
+            ("Local macro", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+local macro \"pwn\" : tactic => `(tactic| trivial)\n"),
+            ("#exit command", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+#exit\n"),
+            ("Block comment smuggling", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+/- comment -/\n"),
             ("Disallowed set_option", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+set_option debug.skipKernelTC true\n"),
             ("Path traversal", "diff --git a/../lakefile.lean b/../lakefile.lean\n--- a/../lakefile.lean\n+++ b/../lakefile.lean\n@@ -1 +1 @@\n-x\n+y\n"),
             ("Outside root", "diff --git a/Other/A.lean b/Other/A.lean\n--- a/Other/A.lean\n+++ b/Other/A.lean\n@@ -1 +1 @@\n-x\n+y\n"),
@@ -126,6 +132,15 @@ class TestSafePatchZeroTrust(unittest.TestCase):
         for label, payload in attacks:
             _, errs = safe_patch.validate_patch_bytes(payload.encode("utf-8"), allowed_roots=["Demo"], ctx=label)
             self.assertTrue(errs, f"Attack {label!r} MUST be rejected!")
+
+        # Benign inline comment mentioning harmless prose words must NOT be false-positived
+        benign = (
+            "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n"
+            "-theorem a : 1 = 1 := by trivial\n"
+            "+theorem a : 1 = 1 := by rfl -- fixed after export rename\n"
+        )
+        _, benign_errs = safe_patch.validate_patch_bytes(benign.encode("utf-8"), allowed_roots=["Demo"], ctx="benign")
+        self.assertEqual(benign_errs, [])
 
     def test_colab_worker_refuses_privileged_env_and_emits_clean_drop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -147,16 +162,18 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             self.assertEqual(meta["patch_sha256"], hashlib.sha256(patch_p.read_bytes()).hexdigest())
 
-            old = os.environ.get("TENGOKU_TOKEN")
-            os.environ["TENGOKU_TOKEN"] = "test_dummy_token_must_fail"
-            try:
-                with self.assertRaises(SystemExit):
-                    colab_worker._check_no_privileged_env()
-            finally:
-                if old is None:
-                    os.environ.pop("TENGOKU_TOKEN", None)
-                else:
-                    os.environ["TENGOKU_TOKEN"] = old
+            for env_var in ("TENGOKU_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_RUNTIME_TOKEN", "GITHUB_APP_PRIVATE_KEY"):
+                old = os.environ.get(env_var)
+                os.environ[env_var] = "test_dummy_token_must_fail"
+                try:
+                    with self.assertRaises(SystemExit, msg=f"{env_var} must be refused"):
+                        colab_worker._check_no_privileged_env()
+                    self.assertNotIn(env_var, colab_worker._scrubbed_env())
+                finally:
+                    if old is None:
+                        os.environ.pop(env_var, None)
+                    else:
+                        os.environ[env_var] = old
 
 
 class TestEvolutionControllerAndParity(unittest.TestCase):
@@ -215,11 +232,43 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertEqual(d2["action"], "DISPATCH_BUMPS")
         self.assertEqual(d2["dispatch"][0]["mode"], "colab-rescue")
 
+        # WAIT_IN_FLIGHT must be a pure no-op (zero dispatches), while ready_to_open triggers OPEN_EVOLUTION_PRS
+        s_wait = {**s2, "in_flight_libraries": ["demo"]}
+        d_wait = controller.decide_next_action(s_wait)
+        self.assertEqual(d_wait["action"], "WAIT_IN_FLIGHT")
+        self.assertEqual(d_wait["dispatch"], [])
+
+        s_open = {**s2, "in_flight_libraries": ["demo"], "ready_to_open_libraries": ["other"]}
+        d_open = controller.decide_next_action(s_open)
+        self.assertEqual(d_open["action"], "OPEN_EVOLUTION_PRS")
+        self.assertEqual(d_open["dispatch"][0]["workflow"], "intake-open.yml")
+        self.assertEqual(d_open["dispatch"][0]["base_branch"], "evolution/v4.37.1")
+        self.assertEqual(d_open["dispatch"][0]["keys"], ["other"])
+
         # After Colab patch applied and floor met -> independent check -> graduate!
         s3 = {**s2, "applied_colab_patches": {"demo": "c" * 64}, "preservation": {"meets_floor": True, "residuals": []}}
         self.assertEqual(controller.decide_next_action(s3)["action"], "DISPATCH_INDEPENDENT_CHECK")
         s4 = {**s3, "independent_check_passed": True}
         self.assertEqual(controller.decide_next_action(s4)["action"], "OPEN_GRADUATION_PR")
+
+    def test_evolution_controller_dispatch_inputs_match_target_workflows(self) -> None:
+        wf_dir = EVO_DIR.parents[1] / ".github" / "workflows"
+        ctrl = (wf_dir / "evolution-controller.yml").read_text(encoding="utf-8")
+        # WAIT_IN_FLIGHT must never invoke intake-open.yml
+        wait_block = ctrl.split('elif [ "$action" = "WAIT_IN_FLIGHT" ]; then', 1)[1].split("elif ", 1)[0]
+        self.assertNotIn("intake-open.yml", wait_block)
+        # Verify every workflow_dispatch input dispatched by evolution-controller exists in the target workflow
+        expected_inputs = {
+            "evolution-preflight.yml": {"bump_id", "toolchain", "tengoku_ref"},
+            "bump-sharded.yml": {"key", "mathlib", "toolchain", "tengoku_ref", "heavy"},
+            "bump-library.yml": {"key", "mathlib", "toolchain", "tengoku_ref", "frugal_fallback", "target_branch", "colab_patch"},
+            "intake-open.yml": {"target", "base_branch", "keys", "dry_run"},
+        }
+        for wf_name, keys in expected_inputs.items():
+            text = (wf_dir / wf_name).read_text(encoding="utf-8")
+            inputs_section = text.split("workflow_dispatch:", 1)[1].split("\npermissions:", 1)[0]
+            for k in keys:
+                self.assertRegex(inputs_section, rf"(?m)^\s+{k}\s*:", f"{wf_name} missing declared input {k}")
 
     def test_graduation_manifest_refuses_below_9999_without_override(self) -> None:
         parity = _make_valid_parity_doc()

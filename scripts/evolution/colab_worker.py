@@ -49,21 +49,62 @@ SECURITY_BANNER = (
 )
 
 
+FORBIDDEN_ENV_VARS: tuple[str, ...] = (
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "GITHUB_PRIVATE_KEY",
+    "GITHUB_APP_PRIVATE_KEY",
+    "TENGOKU_TOKEN",
+    "INTAKE_APP_KEY",
+    "DEAD_DROP_LEDGER_TOKEN",
+    "EMISSARY_TOKEN",
+)
+
+SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "ELAN_HOME",
+        "LEAN_PATH",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "TERM",
+    }
+)
+
+
+def _scrubbed_env() -> dict[str, str]:
+    """Return a minimal allowlisted environment for untrusted library build subprocesses."""
+    return {k: v for k, v in os.environ.items() if k in SAFE_SUBPROCESS_ENV_KEYS}
+
+
 def _sh(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=_scrubbed_env(), capture_output=True, text=True, check=False)
     if check and proc.returncode != 0:
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd[:6])}\n{(proc.stdout + proc.stderr)[-800:]}")
     return proc
 
 
 def _check_no_privileged_env() -> None:
-    """Refuse to run if a user accidentally exported a Tengoku/Emissary write secret into Colab."""
-    forbidden = ("TENGOKU_TOKEN", "INTAKE_APP_KEY", "DEAD_DROP_LEDGER_TOKEN", "GITHUB_PRIVATE_KEY")
-    leaked = [k for k in forbidden if os.environ.get(k, "").strip()]
+    """Refuse to run if a user accidentally exported any GitHub/Tengoku/Emissary credential into Colab."""
+    leaked = [k for k in FORBIDDEN_ENV_VARS if os.environ.get(k, "").strip()]
     if leaked:
         raise SystemExit(
             f"REFUSED: privileged credential env var(s) detected in untrusted worker environment: {leaked}. "
-            "Never place write tokens or App keys in Colab!"
+            "Never place GitHub tokens, Actions tokens, or App keys in Colab!"
         )
 
 
@@ -305,7 +346,7 @@ def run_parity_check(args: argparse.Namespace) -> int:
     ]
     if args.tengoku_dir:
         cmd.extend(["--tengoku-dir", args.tengoku_dir])
-    return subprocess.run(cmd, check=False).returncode
+    return subprocess.run(cmd, env=_scrubbed_env(), check=False).returncode
 
 
 def run_shadow_audit(args: argparse.Namespace) -> int:
@@ -324,7 +365,7 @@ def run_shadow_audit(args: argparse.Namespace) -> int:
         "--out",
         args.out,
     ]
-    return subprocess.run(cmd, check=False).returncode
+    return subprocess.run(cmd, env=_scrubbed_env(), check=False).returncode
 
 
 def main(argv: list[str] | None = None) -> int:
