@@ -25,7 +25,8 @@ on:
       regate: { type: string, default: "false", description: "REGATE (a build-once): this shard's Gate 2 ran out of budget; judge only the targets it gave no verdict, on its own build (restored, not built again), and hand on its pack with the new verdicts (shard_pack.py regate)" }
       regate_from: { type: string, default: "", description: "REGATE: the runs that may hold this shard's pack (shard-KEY-N), newest first, comma list: this run, then the runs it resumes" }
       frugal_fallback: { type: string, default: "off", description: "OOM-only bounded-memory rescue via frugal (off | auto | on)" }
-      colab_patch: { type: string, default: "", description: "Optional zero-trust Colab rescue patch drop (<bump_id>/<key>) from competemath/dead-drop" }
+      colab_patch: { type: string, default: "", description: "Optional zero-trust Colab rescue patch drop (<bump_id>/<key>@<sha256>) from competemath/dead-drop" }
+      tengoku_repo: { type: string, default: "competemath/tengoku", description: "Target Tengoku repository (competemath/tengoku or competemath/tengoku-sandbox)" }
 permissions: {}
 defaults:
   run:
@@ -56,6 +57,7 @@ jobs:
       REUSE_PACKS: ${{ inputs.reuse_packs }}
       FRUGAL_FALLBACK: ${{ inputs.frugal_fallback || 'off' }}
       COLAB_PATCH: ${{ inputs.colab_patch || '' }}
+      TENGOKU_REPO: ${{ inputs.tengoku_repo || 'competemath/tengoku' }}
       JOB_MIN: 345  # the job's timeout-minutes (a test keeps the two equal): the clock the build, Gate 2 and the keep step share
     steps:
       - name: The memory knobs are numbers (they reach shell and Python)
@@ -100,7 +102,11 @@ jobs:
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
           git -C emissary sparse-checkout set --no-cone --stdin < sparse.txt
           git -C emissary checkout -q "$GITHUB_SHA"
-          git clone -q --filter=blob:none --no-checkout https://github.com/competemath/tengoku tengoku
+          case "$TENGOKU_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid tengoku_repo: $TENGOKU_REPO"; exit 1 ;;
+          esac
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku
           git -C tengoku sparse-checkout set --no-cone $(python3 emissary/scripts/bump/tentative_files.py sparse emissary/sources.json "$KEY")
           # TENGOKU_REF: a branch of the tree repository that holds the records of a library whose PR is not merged yet (empty: main)
           ref=${TENGOKU_REF:+origin/$TENGOKU_REF}; git -C tengoku checkout -q "${ref:-main}"
@@ -188,10 +194,22 @@ jobs:
         working-directory: emissary
         run: |
           cp ../build.txt build.txt; cp ../targets.txt targets.txt; cp ../own.txt own.txt
+          FRUGAL_BIN=""
+          if [ "$FRUGAL_FALLBACK" != "off" ] && [ -x scripts/build-frugal.sh ]; then
+            slug="${TOOLCHAIN//[^A-Za-z0-9._-]/_}"
+            out_dir="/tmp/frugal-bin-$slug"
+            if [ ! -x "$out_dir/frugal" ]; then
+              bash scripts/build-frugal.sh "$TOOLCHAIN" "$out_dir" || echo "::warning::frugal build skipped on $TOOLCHAIN"
+            fi
+            if [ -x "$out_dir/frugal" ]; then
+              FRUGAL_BIN="$out_dir/frugal"
+              export FRUGAL_BIN
+            fi
+          fi
           # a build-once: the modules of earlier jobs are not built here and their errors are not repaired here. Every build stops at the deadline, and a repair or
           # portfolio round that runs out of time is undone (build_rounds.py): flt-anthropic's job 28 ended 2 minutes inside the limit on 10 Nov 2026
           python3 scripts/bump/build_rounds.py --lib lib --roots "$ROOTS" --modules build.txt $([ "$BUILD_ONCE" != true ] || echo --own own.txt) \
-            --deadline "$(( JOB_T0 + (JOB_MIN - ROUND_RESERVE_MIN) * 60 ))" --timeout "$BUILD_TIMEOUT_MIN" --repair-rounds 4 --portfolio-rounds 3 --frugal-fallback "$FRUGAL_FALLBACK" --colab-patch "$COLAB_PATCH" --key "$KEY" --toolchain "$TOOLCHAIN"
+            --deadline "$(( JOB_T0 + (JOB_MIN - ROUND_RESERVE_MIN) * 60 ))" --timeout "$BUILD_TIMEOUT_MIN" --repair-rounds 4 --portfolio-rounds 3 --frugal-fallback "$FRUGAL_FALLBACK" --frugal-bin "$FRUGAL_BIN" --colab-patch "$COLAB_PATCH" --colab-reserve-min 15 --key "$KEY" --toolchain "$TOOLCHAIN"
       - name: This job's work, for the jobs after it (a build-once; before Gate 2, so that a Gate 2 that dies does not cost the waves after it their build)
         if: inputs.build_once == 'true' && inputs.regate != 'true'
         working-directory: emissary

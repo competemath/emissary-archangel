@@ -143,6 +143,7 @@ DEFAULT_WORKFLOW_INPUTS: dict[str, set[str]] = {
         "preservation_floor_bps",
         "step_minors",
         "allow_colab_patches",
+        "upstream_updated_libs",
         "target",
         "dry_run",
     },
@@ -179,6 +180,8 @@ def _effective_target(entry: dict[str, Any], default_target: Any = "sandbox") ->
 def compute_config_hash(entry: dict[str, Any], default_target: Any = "sandbox") -> str:
     """Deterministic SHA-256 over the effective intake configuration."""
     if entry.get("kind") == "self-bump":
+        raw_up = entry.get("upstream_updated_libs", [])
+        norm_up = sorted(set(raw_up)) if isinstance(raw_up, list) and all(isinstance(x, str) for x in raw_up) else raw_up
         canonical_payload: dict[str, Any] = {
             "kind": "self-bump",
             "target": _effective_target(entry, default_target),
@@ -188,7 +191,7 @@ def compute_config_hash(entry: dict[str, Any], default_target: Any = "sandbox") 
             "preservation_floor_bps": entry.get("preservation_floor_bps", 9999),
             "step_minors": entry.get("step_minors", 2),
             "allow_colab_patches": entry.get("allow_colab_patches", True),
-            "upstream_updated_libs": entry.get("upstream_updated_libs", []),
+            "upstream_updated_libs": norm_up,
             "options": entry.get("options"),
         }
     else:
@@ -213,7 +216,7 @@ def _source_matches_title_or_branch(key: str, title: str, branch: str = "") -> b
         if branch_pat.search(branch):
             return True
     title_pat = re.compile(
-        rf"^(?:intake|extend|exports|setup|setup-auto|setup-sharded|bump|bump-sharded)\b.*"
+        rf"^(?:intake|extend|exports|setup|setup-auto|setup-sharded|bump|bump-sharded|evolution-controller)\b.*"
         rf"(?<![a-z0-9-]){key_esc}(?![a-z0-9-])",
         re.IGNORECASE,
     )
@@ -279,7 +282,7 @@ def discover_workflow_inputs(emissary_root: Path) -> dict[str, set[str]]:
 # ---- The 5 Independent Fail-Closed Veto Channels --------------------------------
 
 
-def ch1_tengoku_main(key: str, entry: dict[str, Any], world: dict[str, Any]) -> ChannelVote:
+def ch1_tengoku_main(key: str, entry: dict[str, Any], world: dict[str, Any], default_target: Any = "sandbox") -> ChannelVote:
     """Channel 1: Veto if `<key>` (or every requested `only_modules` target) is already merged in `tengoku` `main`."""
     try:
         tengoku_ingested = world.get("tengoku_ingested")
@@ -287,14 +290,22 @@ def ch1_tengoku_main(key: str, entry: dict[str, Any], world: dict[str, Any]) -> 
             return ChannelVote("ch1_tengoku_main", False, "fail-closed: tengoku main intake state unavailable")
         if entry.get("kind") == "self-bump":
             target_tc = entry.get("target_toolchain")
-            main_tc = world.get("tengoku_main_toolchain")
-            if not isinstance(main_tc, str) or not main_tc.strip():
-                return ChannelVote("ch1_tengoku_main", False, "fail-closed: tengoku main toolchain unavailable")
-            if not isinstance(target_tc, str) or not target_tc.strip():
-                return ChannelVote("ch1_tengoku_main", False, "fail-closed: self-bump target_toolchain missing")
+            eff_target = _effective_target(entry, default_target)
+            if eff_target == "sandbox":
+                main_tc = world.get("tengoku_sandbox_toolchain")
+                repo_lbl = "tengoku-sandbox"
+            elif eff_target == "prod":
+                main_tc = world.get("tengoku_main_toolchain")
+                repo_lbl = "tengoku"
+            else:
+                return ChannelVote("ch1_tengoku_main", False, f"fail-closed: invalid self-bump target {eff_target!r}")
+            if not isinstance(main_tc, str) or not TOOLCHAIN_RE.fullmatch(main_tc.strip()):
+                return ChannelVote("ch1_tengoku_main", False, f"fail-closed: {repo_lbl} main toolchain unavailable or invalid")
+            if not isinstance(target_tc, str) or not TOOLCHAIN_RE.fullmatch(target_tc.strip()):
+                return ChannelVote("ch1_tengoku_main", False, "fail-closed: self-bump target_toolchain missing or invalid")
             if main_tc.strip() == target_tc.strip():
-                return ChannelVote("ch1_tengoku_main", False, f"tengoku main is already on {target_tc}")
-            return ChannelVote("ch1_tengoku_main", True, f"tengoku main toolchain ({main_tc.strip()}) != {target_tc.strip()}")
+                return ChannelVote("ch1_tengoku_main", False, f"{repo_lbl} main is already on {target_tc.strip()}")
+            return ChannelVote("ch1_tengoku_main", True, f"{repo_lbl} main toolchain ({main_tc.strip()}) != {target_tc.strip()}")
         want_commit = entry.get("commit")
         opts = entry.get("options") if isinstance(entry.get("options"), dict) else {}
         only_mods = opts.get("only_modules") if isinstance(opts.get("only_modules"), list) else []
@@ -407,7 +418,13 @@ def ch3_runner_and_budget(
             wf = str(run.get("workflowName") or "")
             if _source_matches_title_or_branch(key, title):
                 return ChannelVote("ch3_runner_and_budget", False, f"workflow already running for {key} ({wf}: {title[:70]})")
-            if wf in ("setup-auto", "setup-sharded", "setup-libraries", "bump-sharded", "bump-library"):
+            if wf == "evolution-controller":
+                parts = title.split()
+                ev_key = parts[1] if len(parts) >= 2 and KEY_RE.match(parts[1]) else "__evolution-controller__"
+                if ev_key == key or (ev_key == "__evolution-controller__" and key == "tengoku-self"):
+                    return ChannelVote("ch3_runner_and_budget", False, f"evolution-controller already running for {key} ({title[:70]})")
+                active_cannon_sources.add(ev_key)
+            elif wf in ("setup-auto", "setup-sharded", "setup-libraries", "bump-sharded", "bump-library"):
                 parts = title.split()
                 if len(parts) >= 2 and KEY_RE.match(parts[1]):
                     active_cannon_sources.add(parts[1])
@@ -532,33 +549,43 @@ def ch5_registration_and_caps(
                 or not TOOLCHAIN_RE.fullmatch(t_tc)
                 or not isinstance(t_ml, str)
                 or not BUMP_ID_RE.fullmatch(t_ml)
+                or t_tc != f"leanprover/lean4:{t_ml}"
                 or evo_br != f"evolution/{t_ml}"
             ):
                 return ChannelVote(
                     "ch5_registration_and_caps",
                     False,
-                    "self-bump is reserved and requires valid target_toolchain, target_mathlib, and matching evolution_branch",
+                    "self-bump is reserved and requires matching target_toolchain, target_mathlib, and evolution_branch",
                 )
             floor_bps = entry.get("preservation_floor_bps", 9999)
-            if not isinstance(floor_bps, int) or isinstance(floor_bps, bool) or not (0 <= floor_bps <= 10000):
-                return ChannelVote("ch5_registration_and_caps", False, "self-bump preservation_floor_bps must be integer 0..10000")
-            if floor_bps < 9999:
-                ov = entry.get("override_reason")
-                if not isinstance(ov, str) or len(ov.strip()) < 20:
-                    return ChannelVote(
-                        "ch5_registration_and_caps",
-                        False,
-                        "self-bump below 99.99% requires explicit override_reason (>= 20 chars) and mikaelbashir14096545 review",
-                    )
+            if not isinstance(floor_bps, int) or isinstance(floor_bps, bool) or floor_bps != 9999:
+                return ChannelVote(
+                    "ch5_registration_and_caps",
+                    False,
+                    "self-bump preservation_floor_bps must be 9999 (waivers require CODEOWNER override.json + @mikaelbashir14096545 PR approval in tengoku)",
+                )
             step_m = entry.get("step_minors", 2)
             if not isinstance(step_m, int) or isinstance(step_m, bool) or not (1 <= step_m <= 4):
                 return ChannelVote("ch5_registration_and_caps", False, "self-bump step_minors must be integer 1..4")
+            allow_colab = entry.get("allow_colab_patches", True)
+            if not isinstance(allow_colab, bool):
+                return ChannelVote("ch5_registration_and_caps", False, "self-bump allow_colab_patches must be a boolean")
+            up_libs = entry.get("upstream_updated_libs", [])
+            if (
+                not isinstance(up_libs, list)
+                or len(up_libs) > 200
+                or any(not isinstance(u, str) or not KEY_RE.match(u) for u in up_libs)
+            ):
+                return ChannelVote("ch5_registration_and_caps", False, "self-bump upstream_updated_libs must be a list of valid source keys")
             nonce = entry.get("retry_nonce", 0)
             if not isinstance(nonce, int) or isinstance(nonce, bool) or not (0 <= nonce <= HARD_MAX_RETRY_NONCE):
                 return ChannelVote("ch5_registration_and_caps", False, f"retry_nonce out of bounds (0..{HARD_MAX_RETRY_NONCE})")
             wf_map = world.get("workflow_inputs")
             if not isinstance(wf_map, dict) or "evolution-controller.yml" not in wf_map:
                 return ChannelVote("ch5_registration_and_caps", False, "self-bump is reserved: evolution-controller.yml unavailable")
+            ev_inputs = set(wf_map["evolution-controller.yml"]) if isinstance(wf_map["evolution-controller.yml"], (set, list, tuple)) else set()
+            if up_libs and "upstream_updated_libs" not in ev_inputs:
+                return ChannelVote("ch5_registration_and_caps", False, "self-bump upstream_updated_libs is not accepted by evolution-controller.yml")
             return ChannelVote("ch5_registration_and_caps", True, f"self-bump validated for {evo_br} ({t_tc}, floor={floor_bps} bps)")
         if kind != "library":
             return ChannelVote("ch5_registration_and_caps", False, f"unsupported kind: {kind!r}")
@@ -686,7 +713,7 @@ def evaluate_poll(intake_cfg: Any, world: dict[str, Any]) -> list[SourceDecision
         )
 
         votes = [
-            ch1_tengoku_main(key, entry_dict, world),
+            ch1_tengoku_main(key, entry_dict, world, default_target=default_target),
             ch2_open_prs(key, entry_dict, world),
             ch3_runner_and_budget(key, global_cfg, world, dispatched_this_tick=dispatched),
             ch4_ledger(key, entry_dict, cfg_hash or "", world),
@@ -901,7 +928,7 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
 
     since_iso = (datetime.now(tz=UTC) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     recent_24h = 0
-    for wf_name in ("setup-auto.yml", "bump-sharded.yml"):
+    for wf_name in ("setup-auto.yml", "bump-sharded.yml", "evolution-controller.yml"):
         resp = _gh_json(
             [
                 "api",
@@ -925,18 +952,26 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
             except (OSError, ValueError):
                 pass
 
-    tengoku_tc_obj = _gh_json(["api", "repos/competemath/tengoku/contents/lean-toolchain?ref=main"])
-    tengoku_main_tc = (
-        base64.b64decode(str(tengoku_tc_obj.get("content") or "")).decode("utf-8").strip()
-        if isinstance(tengoku_tc_obj, dict) and tengoku_tc_obj.get("content")
-        else None
-    )
-    if not tengoku_main_tc:
-        tengoku_main_tc = None
+    def _read_validated_toolchain(repo: str) -> str:
+        tc_obj = _gh_json(["api", f"repos/{repo}/contents/lean-toolchain?ref=main"])
+        if not isinstance(tc_obj, dict) or not isinstance(tc_obj.get("content"), str) or not tc_obj["content"].strip():
+            raise RuntimeError(f"fail-closed: malformed {repo} lean-toolchain payload")
+        decoded = base64.b64decode(tc_obj["content"]).decode("utf-8").strip()
+        if not TOOLCHAIN_RE.fullmatch(decoded):
+            raise RuntimeError(f"fail-closed: invalid {repo} lean-toolchain payload: {decoded!r}")
+        return decoded
+
+    tengoku_main_tc = _read_validated_toolchain("competemath/tengoku")
+    tengoku_sandbox_tc: str | None = None
+    try:
+        tengoku_sandbox_tc = _read_validated_toolchain("competemath/tengoku-sandbox")
+    except Exception:
+        tengoku_sandbox_tc = None
 
     world = {
         "tengoku_ingested": tengoku_ingested,
         "tengoku_main_toolchain": tengoku_main_tc,
+        "tengoku_sandbox_toolchain": tengoku_sandbox_tc,
         "open_prs": open_prs,
         "active_runs": active_runs,
         "active_runner_jobs": active_runner_jobs,
@@ -974,7 +1009,16 @@ def build_dispatch_command(
     eff_target = raw_target
 
     if action == "evolution-controller.yml":
-        return [
+        allow_colab = entry.get("allow_colab_patches", True)
+        if not isinstance(allow_colab, bool):
+            raise ValueError(f"refusing dispatch for {key}: allow_colab_patches must be boolean, got {allow_colab!r}")
+        floor_bps = entry.get("preservation_floor_bps", 9999)
+        if not isinstance(floor_bps, int) or isinstance(floor_bps, bool) or floor_bps != 9999:
+            raise ValueError(f"refusing dispatch for {key}: preservation_floor_bps must be 9999, got {floor_bps!r}")
+        up_libs = entry.get("upstream_updated_libs", [])
+        if not isinstance(up_libs, list) or any(not isinstance(u, str) or not KEY_RE.match(u) for u in up_libs):
+            raise ValueError(f"refusing dispatch for {key}: invalid upstream_updated_libs")
+        cmd = [
             "gh",
             "workflow",
             "run",
@@ -990,16 +1034,19 @@ def build_dispatch_command(
             "-f",
             f"evolution_branch={entry['evolution_branch']}",
             "-f",
-            f"preservation_floor_bps={int(entry.get('preservation_floor_bps', 9999))}",
+            f"preservation_floor_bps={floor_bps}",
             "-f",
             f"step_minors={int(entry.get('step_minors', 2))}",
             "-f",
-            f"allow_colab_patches={'true' if entry.get('allow_colab_patches', True) else 'false'}",
+            f"allow_colab_patches={'true' if allow_colab else 'false'}",
             "-f",
             f"target={eff_target}",
             "-f",
             "dry_run=false",
         ]
+        if up_libs:
+            cmd.extend(["-f", f"upstream_updated_libs={','.join(sorted(set(up_libs)))}"])
+        return cmd
 
     opts = entry["options"]
     wf_map = workflow_inputs if workflow_inputs is not None else DEFAULT_WORKFLOW_INPUTS

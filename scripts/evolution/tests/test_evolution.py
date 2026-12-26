@@ -23,11 +23,71 @@ import plan_inputs  # noqa: E402
 import safe_patch  # noqa: E402
 
 BASE_SHA = "a" * 40
+NEW_UPSTREAM_SHA = "d" * 40
 EMISSARY_SHA = "e" * 40
 TOOLS_SHA = "f" * 64
 TREE_SHA_1 = "1" * 40
 TREE_SHA_2 = "2" * 40
-REPORT_SHA = "b" * 64
+
+EXPECTED_PARITY_TOOLS = frozenset(
+    {
+        "frugal",
+        "olean-export",
+        "splitcheck",
+        "gate2-vendor",
+        "tolerant-build",
+        "tengoku-axioms",
+        "tengoku-extract",
+        "tengoku-isnad",
+        "tengoku-leak",
+        "command-keywords",
+    }
+)
+
+EXPECTED_FORBIDDEN_ENV_VARS = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "ACTIONS_RUNTIME_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "GITHUB_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY",
+        "TENGOKU_TOKEN",
+        "INTAKE_APP_KEY",
+        "DEAD_DROP_LEDGER_TOKEN",
+        "EMISSARY_TOKEN",
+    }
+)
+
+
+def _make_ic_report_and_meta(
+    commit: str = BASE_SHA,
+    toolchain: str = "leanprover/lean4:v4.37.1",
+    tengoku_tree_sha: str = TREE_SHA_1,
+    data_intake_tree_sha: str = TREE_SHA_2,
+    nanoda_errors: int = 0,
+    axiom_passed: bool = True,
+) -> tuple[dict, bytes]:
+    rep = {
+        "commit": commit,
+        "toolchain": toolchain,
+        "tengoku_tree_sha": tengoku_tree_sha,
+        "data_intake_tree_sha": data_intake_tree_sha,
+        "nanoda": {"errors": nanoda_errors},
+        "axiom_scan": {"passed": axiom_passed, "sorry_axioms": 0, "unexpected_axioms": []},
+    }
+    raw = (json.dumps(rep, sort_keys=True) + "\n").encode("utf-8")
+    meta = {
+        "mode": "splitcheck",
+        "verdict": "PASS",
+        "sorry_axioms": 0,
+        "non_standard_axioms": 0,
+        "all_theorems": True,
+        "run_id": 12345,
+        "commit": commit,
+        "report_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    return meta, raw
 
 
 def _make_git_lib(tmp: Path, files: dict[str, str]) -> Path:
@@ -61,9 +121,9 @@ def _make_valid_parity_doc(
         "tengoku_commit": tengoku_commit,
         "tengoku_tools_sha256": tengoku_tools_sha256,
         "toolchain": tc,
-        "tools_verified": list(parity_proof.REQUIRED_PARITY_TOOLS),
+        "tools_verified": sorted(EXPECTED_PARITY_TOOLS),
         "all_passed": True,
-        "results": {t: {"passed": True, "seconds": 1.0, "detail": "ok"} for t in parity_proof.REQUIRED_PARITY_TOOLS},
+        "results": {t: {"passed": True, "seconds": 1.0, "detail": "ok"} for t in sorted(EXPECTED_PARITY_TOOLS)},
     }
     doc["sha256"] = parity_proof.compute_proof_digest(doc)
     return doc
@@ -104,6 +164,7 @@ class TestSafePatchZeroTrust(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            orig_pass_bytes = (lib / "Demo/PassMod.lean").read_bytes()
             receipt = safe_patch.apply_monotonic_rescue(
                 lib_dir=lib,
                 patch_path=patch_p,
@@ -120,7 +181,59 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             self.assertEqual(receipt["skipped_already_passing"], ["Demo/PassMod.lean"])
             self.assertIn("omega", (lib / "Demo/FailMod.lean").read_text(encoding="utf-8"))
             # Critical monotonicity invariant: already-passing file MUST be untouched byte-for-byte!
-            self.assertIn("rfl", (lib / "Demo/PassMod.lean").read_text(encoding="utf-8"))
+            self.assertEqual((lib / "Demo/PassMod.lean").read_bytes(), orig_pass_bytes)
+
+    def test_srcdir_internal_symlink_applies_while_external_escape_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            lib = _make_git_lib(tmp, {"Src/Demo/FailMod.lean": "theorem t : 1 + 1 = 2 := by\n  trivial\n"})
+            # Internal link_srcdir-style symlink stays strictly inside lib
+            (lib / "Demo").symlink_to("Src/Demo")
+            (lib / "Src/Demo/FailMod.lean").write_text("theorem t : 1 + 1 = 2 := by\n  omega\n", encoding="utf-8")
+            raw_diff = (
+                "diff --git a/Demo/FailMod.lean b/Demo/FailMod.lean\n"
+                "--- a/Demo/FailMod.lean\n+++ b/Demo/FailMod.lean\n"
+                "@@ -1,2 +1,2 @@\n theorem t : 1 + 1 = 2 := by\n-  trivial\n+  omega\n"
+            ).encode("utf-8")
+            (lib / "Src/Demo/FailMod.lean").write_text("theorem t : 1 + 1 = 2 := by\n  trivial\n", encoding="utf-8")
+            patch_p = tmp / "demo.patch"
+            meta_p = tmp / "demo.meta.json"
+            patch_p.write_bytes(raw_diff)
+            meta_p.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "bump_id": "v4.37.1",
+                        "source": "demo",
+                        "base_commit": BASE_SHA,
+                        "target_toolchain": "leanprover/lean4:v4.37.1",
+                        "patch_sha256": hashlib.sha256(raw_diff).hexdigest(),
+                        "rescued_modules": ["Demo.FailMod"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            receipt = safe_patch.apply_monotonic_rescue(
+                lib_dir=lib,
+                patch_path=patch_p,
+                meta_path=meta_p,
+                expected_bump_id="v4.37.1",
+                expected_source="demo",
+                expected_base_commit=BASE_SHA,
+                expected_toolchain="leanprover/lean4:v4.37.1",
+                allowed_roots=["Demo"],
+                baseline_failed_files={"Demo/FailMod.lean"},
+                baseline_passed_files=set(),
+            )
+            self.assertEqual(receipt["applied_files"], ["Demo/FailMod.lean"])
+            self.assertEqual(receipt["failed_to_apply"], {})
+            self.assertIn("omega", (lib / "Src/Demo/FailMod.lean").read_text(encoding="utf-8"))
+
+            # Symlink escaping lib MUST still be rejected
+            outside = tmp / "outside.lean"
+            outside.write_text("theorem t : True := trivial\n", encoding="utf-8")
+            (lib / "Escape.lean").symlink_to(outside)
+            self.assertIsNone(safe_patch._resolve_regular_file_inside(lib, "Escape.lean"))
 
     def test_attack_payloads_rejected_before_lean_runs(self) -> None:
         attacks = [
@@ -138,6 +251,8 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             ("Uncommenting block comment P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-/- axiom evil : False\n+theorem a : True := trivial\n"),
             ("Uncommenting line comment P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-  -- sorry\n+theorem a : True := trivial\n"),
             ("Disallowed set_option", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+set_option debug.skipKernelTC true\n"),
+            ("Multiline split set_option P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1,2 @@\n-theorem a : True := trivial\n+set_option\n+  debug.skipKernelTC true\n"),
+            ("Dangling set_option P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+set_option\n"),
             ("Path traversal", "diff --git a/../lakefile.lean b/../lakefile.lean\n--- a/../lakefile.lean\n+++ b/../lakefile.lean\n@@ -1 +1 @@\n-x\n+y\n"),
             ("Outside root", "diff --git a/Other/A.lean b/Other/A.lean\n--- a/Other/A.lean\n+++ b/Other/A.lean\n@@ -1 +1 @@\n-x\n+y\n"),
             ("Binary patch", "diff --git a/Demo/A.lean b/Demo/A.lean\nGIT binary patch\nliteral 4\n"),
@@ -146,14 +261,24 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             _, errs = safe_patch.validate_patch_bytes(payload.encode("utf-8"), allowed_roots=["Demo"], ctx=label)
             self.assertTrue(errs, f"Attack {label!r} MUST be rejected!")
 
-        # Benign inline comment mentioning harmless prose words must NOT be false-positived
+        # Benign inline comment AND benign string literal mentioning 'import' must NOT be false-positived
         benign = (
-            "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n"
+            "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1,2 @@\n"
             "-theorem a : 1 = 1 := by trivial\n"
+            "+def msg : String := \"please import Foo\"\n"
             "+theorem a : 1 = 1 := by rfl -- fixed after export rename\n"
         )
         _, benign_errs = safe_patch.validate_patch_bytes(benign.encode("utf-8"), allowed_roots=["Demo"], ctx="benign")
         self.assertEqual(benign_errs, [])
+        # Allowlisted multiline set_option works cleanly
+        good_opt = (
+            "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1,2 @@\n"
+            "-theorem a : 1 = 1 := by trivial\n"
+            "+set_option\n"
+            "+  maxHeartbeats 400000 in theorem a : 1 = 1 := by rfl\n"
+        )
+        _, opt_errs = safe_patch.validate_patch_bytes(good_opt.encode("utf-8"), allowed_roots=["Demo"], ctx="good-opt")
+        self.assertEqual(opt_errs, [])
         # Empty allowed_roots=[] MUST deny all (never act as allow-all!)
         _, empty_root_errs = safe_patch.validate_patch_bytes(benign.encode("utf-8"), allowed_roots=[], ctx="empty-roots")
         self.assertTrue(empty_root_errs)
@@ -178,7 +303,10 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             self.assertEqual(meta["patch_sha256"], hashlib.sha256(patch_p.read_bytes()).hexdigest())
 
-            for env_var in ("TENGOKU_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_RUNTIME_TOKEN", "GITHUB_APP_PRIVATE_KEY"):
+            # Independently assert full privileged-env denylist membership and test EVERY denylisted variable
+            self.assertEqual(set(colab_worker.FORBIDDEN_ENV_VARS), EXPECTED_FORBIDDEN_ENV_VARS)
+            self.assertEqual(len(colab_worker.FORBIDDEN_ENV_VARS), 10)
+            for env_var in sorted(EXPECTED_FORBIDDEN_ENV_VARS):
                 old = os.environ.get(env_var)
                 os.environ[env_var] = "test_dummy_token_must_fail"
                 try:
@@ -197,32 +325,68 @@ class TestSafePatchZeroTrust(unittest.TestCase):
 
 
 class TestEvolutionControllerAndParity(unittest.TestCase):
-    def test_exact_9999_bps_preservation_and_upstream_exclusion(self) -> None:
+    def test_exact_9999_bps_preservation_and_verified_upstream_exclusion(self) -> None:
         base = {
             "biglib": {
                 "names": {f"T.{i}" for i in range(10000)},
                 "name_to_path": {f"T.{i}": f"Big/M{i % 10}.lean" for i in range(10000)},
+                "commits": {BASE_SHA},
+                "toolchains": {"leanprover/lean4:v4.34.0-rc2"},
             },
             "updatedlib": {
                 "names": {"U.1", "U.2", "U.3"},
                 "name_to_path": {"U.1": "Up/A.lean", "U.2": "Up/A.lean", "U.3": "Up/A.lean"},
+                "commits": {BASE_SHA},
+                "toolchains": {"leanprover/lean4:v4.34.0-rc2"},
             },
         }
-        # Missing 1 of 10,000 => exactly 99.99% => meets_floor True
-        evo_pass = {"biglib": {"names": {f"T.{i}" for i in range(9999)}}, "updatedlib": {"names": {"U.new"}}}
-        rep_pass = controller.compute_preservation_and_residuals(base, evo_pass, upstream_excluded={"updatedlib"})
+        # Unverified exclusion (unchanged commit) MUST raise ValueError (P0)
+        evo_unchanged = {
+            "biglib": {"names": {f"T.{i}" for i in range(9999)}, "commits": {BASE_SHA}, "toolchains": {"leanprover/lean4:v4.37.1"}},
+            "updatedlib": {"names": {"U.new"}, "commits": {BASE_SHA}, "toolchains": {"leanprover/lean4:v4.37.1"}},
+        }
+        with self.assertRaises(ValueError):
+            controller.compute_preservation_and_residuals(base, evo_unchanged, upstream_excluded={"updatedlib"})
+
+        # Verified upstream commit advancement succeeds; missing 1 of 10,000 => exactly 99.99% => meets_floor True
+        evo_pass = {
+            "biglib": {"names": {f"T.{i}" for i in range(9999)}, "commits": {BASE_SHA}, "toolchains": {"leanprover/lean4:v4.37.1"}},
+            "updatedlib": {"names": {"U.new"}, "commits": {NEW_UPSTREAM_SHA}, "toolchains": {"leanprover/lean4:v4.37.1"}},
+        }
+        rep_pass = controller.compute_preservation_and_residuals(base, evo_pass, upstream_excluded={"updatedlib"}, target_toolchain="leanprover/lean4:v4.37.1")
         self.assertTrue(rep_pass["meets_floor"])
         self.assertEqual(rep_pass["actual_bps_floor"], 9999)
         self.assertEqual(rep_pass["missing_theorems"], 1)
 
         # Missing 2 of 10,000 => 99.98% => meets_floor False
-        evo_fail = {"biglib": {"names": {f"T.{i}" for i in range(9998)}}, "updatedlib": {"names": {"U.new"}}}
-        rep_fail = controller.compute_preservation_and_residuals(base, evo_fail, upstream_excluded={"updatedlib"})
+        evo_fail = {
+            "biglib": {"names": {f"T.{i}" for i in range(9998)}, "commits": {BASE_SHA}, "toolchains": {"leanprover/lean4:v4.37.1"}},
+            "updatedlib": {"names": {"U.new"}, "commits": {NEW_UPSTREAM_SHA}, "toolchains": {"leanprover/lean4:v4.37.1"}},
+        }
+        rep_fail = controller.compute_preservation_and_residuals(base, evo_fail, upstream_excluded={"updatedlib"}, target_toolchain="leanprover/lean4:v4.37.1")
         self.assertFalse(rep_fail["meets_floor"])
         self.assertEqual(rep_fail["actual_bps_floor"], 9998)
         self.assertEqual(rep_fail["residuals"][0]["source"], "biglib")
 
+        # Empty baseline MUST fail closed (meets_floor=False, actual_bps_floor=0)
+        rep_empty = controller.compute_preservation_and_residuals({}, {})
+        self.assertFalse(rep_empty["meets_floor"])
+        self.assertEqual(rep_empty["actual_bps_floor"], 0)
+
+        # Unresolvable git rev fails closed with RuntimeError
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_git_lib(Path(td), {"README.md": "hi\n"})
+            with self.assertRaises(RuntimeError):
+                controller.read_intake_manifests_from_git(repo, "refs/heads/does-not-exist")
+
     def test_parity_proof_requires_all_10_tools_including_frugal(self) -> None:
+        # Independently assert exact 10-tool membership and length
+        self.assertEqual(len(EXPECTED_PARITY_TOOLS), 10)
+        self.assertEqual(set(parity_proof.REQUIRED_PARITY_TOOLS), EXPECTED_PARITY_TOOLS)
+        self.assertEqual(len(parity_proof.REQUIRED_PARITY_TOOLS), 10)
+        self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.34.0-rc2"), parity_proof.LEAN4EXPORT_PINS["v4.34"])
+        self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.37.1"), parity_proof.LEAN4EXPORT_PINS["v4.37"])
+
         good = _make_valid_parity_doc()
         self.assertEqual(
             parity_proof.verify_proof_document(
@@ -231,15 +395,26 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
                 expected_emissary_commit=EMISSARY_SHA,
                 expected_tengoku_commit=BASE_SHA,
                 expected_tengoku_tools_sha256=TOOLS_SHA,
+                expected_bump_id="v4.37.1",
             ),
             [],
         )
         self.assertTrue(parity_proof.verify_proof_document(good, expected_emissary_commit="0" * 40))
         self.assertTrue(parity_proof.verify_proof_document(good, expected_tengoku_commit="0" * 40))
         self.assertTrue(parity_proof.verify_proof_document(good, expected_tengoku_tools_sha256="0" * 64))
+        self.assertTrue(parity_proof.verify_proof_document(good, expected_bump_id="v4.36.0"))
+
+        # Missing per-tool results dict or failed tool result MUST be rejected
+        no_res = dict(good)
+        no_res.pop("results")
+        no_res["sha256"] = parity_proof.compute_proof_digest(no_res)
+        self.assertTrue(parity_proof.verify_proof_document(no_res, expected_toolchain="leanprover/lean4:v4.37.1"))
+        failed_res = dict(good, results={**good["results"], "frugal": {"passed": False, "seconds": 1.0, "detail": "fail"}})
+        failed_res["sha256"] = parity_proof.compute_proof_digest(failed_res)
+        self.assertTrue(any("frugal" in e for e in parity_proof.verify_proof_document(failed_res, expected_toolchain="leanprover/lean4:v4.37.1")))
 
         bad = dict(good)
-        bad["tools_verified"] = [t for t in parity_proof.REQUIRED_PARITY_TOOLS if t != "frugal"]
+        bad["tools_verified"] = [t for t in sorted(EXPECTED_PARITY_TOOLS) if t != "frugal"]
         bad["sha256"] = parity_proof.compute_proof_digest(bad)
         errs = parity_proof.verify_proof_document(bad, "leanprover/lean4:v4.37.1")
         self.assertTrue(any("frugal" in e for e in errs))
@@ -262,17 +437,35 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         s1 = {**s0, "parity_proof_valid": True, "evolution_branch_seeded": False, "seed_pr_open": False}
         self.assertEqual(controller.decide_next_action(s1)["action"], "OPEN_SEED_PR")
 
+        # Freshly seeded branch with unchanged manifests (residuals == [], completed == []) MUST still dispatch all planned libraries!
+        s_fresh = {
+            **s1,
+            "evolution_branch_seeded": True,
+            "plan_libraries": [{"source": "demo", "workflow": "bump-library.yml", "frugal_fallback": "auto"}],
+            "attempted_libraries": [],
+            "completed_libraries": [],
+            "preservation": {"meets_floor": True, "residuals": [], "completed_libraries": []},
+        }
+        d_fresh = controller.decide_next_action(s_fresh)
+        self.assertEqual(d_fresh["action"], "DISPATCH_BUMPS")
+        self.assertEqual(d_fresh["dispatch"][0]["source"], "demo")
+        self.assertEqual(d_fresh["dispatch"][0]["mode"], "initial-bump")
+
         s2 = {
             **s1,
             "evolution_branch_seeded": True,
             "plan_libraries": [{"source": "demo", "workflow": "bump-library.yml", "frugal_fallback": "auto"}],
             "attempted_libraries": ["demo"],
+            "completed_libraries": [],
             "available_colab_patches": {"demo": "c" * 64},
             "applied_colab_patches": {},
             "preservation": {"meets_floor": False, "eligible_theorems": 100, "preserved_theorems": 95, "actual_bps_floor": 9500, "floor_bps": 9999, "residuals": [{"source": "demo", "missing_count": 5}]},
         }
         d2 = controller.decide_next_action(s2)
         self.assertEqual(d2["action"], "DISPATCH_BUMPS")
+        self.assertEqual(d2["dispatch"][0]["source"], "demo")
+        self.assertEqual(d2["dispatch"][0]["workflow"], "bump-library.yml")
+        self.assertEqual(d2["dispatch"][0]["colab_patch_sha256"], "c" * 64)
         self.assertEqual(d2["dispatch"][0]["mode"], "colab-rescue")
 
         # WAIT_IN_FLIGHT must be a pure no-op (zero dispatches), while ready_to_open triggers OPEN_EVOLUTION_PRS
@@ -289,64 +482,131 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertEqual(d_open["dispatch"][0]["keys"], ["other"])
 
         # After Colab patch applied and floor met -> independent check -> graduate!
-        s3 = {**s2, "applied_colab_patches": {"demo": "c" * 64}, "preservation": {"meets_floor": True, "residuals": []}}
+        s3 = {**s2, "applied_colab_patches": {"demo": "c" * 64}, "completed_libraries": ["demo"], "preservation": {"meets_floor": True, "residuals": [], "completed_libraries": ["demo"]}}
         self.assertEqual(controller.decide_next_action(s3)["action"], "DISPATCH_INDEPENDENT_CHECK")
         s4 = {**s3, "independent_check_passed": True}
         self.assertEqual(controller.decide_next_action(s4)["action"], "OPEN_GRADUATION_PR")
 
     def test_evolution_controller_dispatch_inputs_match_target_workflows(self) -> None:
+        import re
+        import cannon_poll
+
         wf_dir = EVO_DIR.parents[1] / ".github" / "workflows"
         ctrl = (wf_dir / "evolution-controller.yml").read_text(encoding="utf-8")
         # WAIT_IN_FLIGHT must never invoke intake-open.yml
         wait_block = ctrl.split('elif [ "$action" = "WAIT_IN_FLIGHT" ]; then', 1)[1].split("elif ", 1)[0]
         self.assertNotIn("intake-open.yml", wait_block)
-        # Verify every workflow_dispatch input dispatched by evolution-controller exists in the target workflow
-        expected_inputs = {
-            "evolution-preflight.yml": {"bump_id", "toolchain", "tengoku_ref"},
-            "bump-sharded.yml": {"key", "mathlib", "toolchain", "tengoku_ref", "heavy"},
-            "bump-library.yml": {"key", "mathlib", "toolchain", "tengoku_ref", "frugal_fallback", "target_branch", "colab_patch"},
-            "intake-open.yml": {"target", "base_branch", "keys", "dry_run"},
-        }
-        for wf_name, keys in expected_inputs.items():
-            text = (wf_dir / wf_name).read_text(encoding="utf-8")
-            inputs_section = text.split("workflow_dispatch:", 1)[1].split("\npermissions:", 1)[0]
-            for k in keys:
-                self.assertRegex(inputs_section, rf"(?m)^\s+{k}\s*:", f"{wf_name} missing declared input {k}")
 
-    def test_graduation_manifest_refuses_below_9999_without_override(self) -> None:
+        # Parse EVERY `gh workflow run <wf> ... -f <key>=...` dispatch in evolution-controller.yml (shell + Python)
+        declared = {
+            wf.name: cannon_poll.parse_workflow_dispatch_inputs(wf.read_text(encoding="utf-8"))
+            for wf in wf_dir.glob("*.yml")
+        }
+        exec_block = re.sub(r"\\\n\s*", " ", ctrl.split("Execute next evolution step", 1)[1])
+        shell_dispatches = re.findall(r"gh workflow run ([A-Za-z0-9_.-]+\.yml)", exec_block)
+        self.assertIn("evolution-preflight.yml", shell_dispatches)
+        self.assertIn("intake-open.yml", shell_dispatches)
+        for m in re.finditer(r"gh workflow run ([A-Za-z0-9_.-]+\.yml)([^\n]*)", exec_block):
+            wf_name, rest = m.group(1), m.group(2)
+            if wf_name not in declared:
+                continue  # cross-repo workflow (e.g. tengoku's independent-check.yml)
+            passed_keys = set(re.findall(r"-f\s+([A-Za-z0-9_]+)=", rest))
+            self.assertTrue(passed_keys, f"expected -f keys for {wf_name}")
+            self.assertLessEqual(passed_keys, declared[wf_name], f"{wf_name} received undeclared inputs: {passed_keys - declared[wf_name]}")
+
+        # Also validate Python bump dispatch keys for both bump-library.yml and bump-sharded.yml
+        py_block = exec_block.split('elif [ "$action" = "DISPATCH_BUMPS" ]; then', 1)[1].split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        common_keys = set(re.findall(r'"-f",\s*f?"([A-Za-z0-9_]+)=', py_block.split("if wf ==", 1)[0]))
+        sharded_keys = common_keys | set(re.findall(r'"-f",\s*f?"([A-Za-z0-9_]+)=', py_block.split("if wf ==", 1)[1].split("else:", 1)[0]))
+        lib_keys = common_keys | set(re.findall(r'"-f",\s*f?"([A-Za-z0-9_]+)=', py_block.split("else:", 1)[1]))
+        self.assertTrue(sharded_keys <= declared["bump-sharded.yml"], sharded_keys - declared["bump-sharded.yml"])
+        self.assertTrue(lib_keys <= declared["bump-library.yml"], lib_keys - declared["bump-library.yml"])
+
+    def test_graduation_manifest_enforces_authenticated_override_and_verified_ic_report(self) -> None:
         parity = _make_valid_parity_doc()
-        ic = {
-            "mode": "splitcheck",
-            "verdict": "PASS",
-            "sorry_axioms": 0,
-            "non_standard_axioms": 0,
-            "all_theorems": True,
-            "run_id": 12345,
-            "commit": BASE_SHA,
-            "report_sha256": REPORT_SHA,
-        }
+        ic, ic_raw = _make_ic_report_and_meta()
         pres_fail = {"eligible_theorems": 10000, "preserved_theorems": 9998, "missing_theorems": 2, "actual_bps_floor": 9998, "floor_bps": 9999, "meets_floor": False}
+        # Below 99.99% without override -> refused
         with self.assertRaises(ValueError):
-            controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_fail)
+            controller.make_graduation_manifest(
+                "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_fail,
+                evo_head_sha=BASE_SHA, independent_check_report_bytes=ic_raw,
+            )
 
-        pres_ok = {**pres_fail, "preserved_theorems": 9999, "missing_theorems": 1, "actual_bps_floor": 9999, "meets_floor": True}
-        # Mismatched bump_id vs target_toolchain MUST fail even when parity doc matches target_toolchain!
-        parity_436 = dict(parity, bump_id="v4.36.0", toolchain="leanprover/lean4:v4.36.0")
-        parity_436["sha256"] = parity_proof.compute_proof_digest(parity_436)
+        # Unauthenticated or wrong-approver or wrong-commit override -> refused
+        ov_doc = {
+            "schema": 1,
+            "bump_id": "v4.37.1",
+            "approved_by": "mikaelbashir14096545",
+            "approved_floor_bps": 9995,
+            "max_missing_theorems": 5,
+            "reason": "Two deprecated upstream theorems removed in Lean v4.37.1 core",
+        }
+        wrong_user_reviews = [{"user": {"login": "someone-else"}, "state": "APPROVED", "commit_id": BASE_SHA, "body": "evolution-override: v4.37.1"}]
         with self.assertRaises(ValueError):
-            controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.36.0", TREE_SHA_1, TREE_SHA_2, parity_436, ic, pres_ok)
-        grad = controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_ok)
+            controller.make_graduation_manifest(
+                "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_fail,
+                evo_head_sha=BASE_SHA, independent_check_report_bytes=ic_raw,
+                override_doc=ov_doc, override_reviews=wrong_user_reviews,
+            )
+        wrong_sha_reviews = [{"user": {"login": "mikaelbashir14096545"}, "state": "APPROVED", "commit_id": "0" * 40, "body": "evolution-override: v4.37.1"}]
+        with self.assertRaises(ValueError):
+            controller.make_graduation_manifest(
+                "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_fail,
+                evo_head_sha=BASE_SHA, independent_check_report_bytes=ic_raw,
+                override_doc=ov_doc, override_reviews=wrong_sha_reviews,
+            )
+        # Authentic active approval by @mikaelbashir14096545 on exact evo_head_sha -> succeeds!
+        good_reviews = [{"user": {"login": "mikaelbashir14096545"}, "state": "APPROVED", "commit_id": BASE_SHA, "body": "LGTM\nevolution-override: v4.37.1\n"}]
+        grad_ov = controller.make_graduation_manifest(
+            "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_fail,
+            evo_head_sha=BASE_SHA, independent_check_report_bytes=ic_raw,
+            override_doc=ov_doc, override_reviews=good_reviews,
+        )
+        self.assertEqual(grad_ov["evolution_branch"], "evolution/v4.37.1")
+
+        # Tampered/unverified independent-check report bytes or mismatched commit -> refused (P0)
+        pres_ok = {**pres_fail, "preserved_theorems": 9999, "missing_theorems": 1, "actual_bps_floor": 9999, "meets_floor": True}
+        with self.assertRaises(ValueError):
+            controller.make_graduation_manifest(
+                "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_ok,
+                evo_head_sha=BASE_SHA, independent_check_report_bytes=b"{}",
+            )
+        bad_ic, bad_ic_raw = _make_ic_report_and_meta(nanoda_errors=1)
+        with self.assertRaises(ValueError):
+            controller.make_graduation_manifest(
+                "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, bad_ic, pres_ok,
+                evo_head_sha=BASE_SHA, independent_check_report_bytes=bad_ic_raw,
+            )
+        # Mismatched bump_id vs target_toolchain MUST fail even when parity doc matches target_toolchain!
+        parity_436 = _make_valid_parity_doc("v4.36.0", "leanprover/lean4:v4.36.0")
+        ic_436, ic_436_raw = _make_ic_report_and_meta(toolchain="leanprover/lean4:v4.36.0")
+        with self.assertRaises(ValueError):
+            controller.make_graduation_manifest(
+                "v4.37.1", "leanprover/lean4:v4.36.0", TREE_SHA_1, TREE_SHA_2, parity_436, ic_436, pres_ok,
+                evo_head_sha=BASE_SHA, independent_check_report_bytes=ic_436_raw,
+            )
+        grad = controller.make_graduation_manifest(
+            "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_ok,
+            evo_head_sha=BASE_SHA, independent_check_report_bytes=ic_raw,
+        )
         self.assertEqual(grad["evolution_branch"], "evolution/v4.37.1")
 
     def test_plan_inputs_heavy_supports_evolution_knobs(self) -> None:
-        pin = f"v4.37.1/demo@{'a' * 64}"
-        parsed = plan_inputs.parse_heavy(f"swap_gb=32;frugal_fallback=auto;target_branch=evolution/v4.37.1;colab_patch={pin}")
+        long_key = "a" * 80
+        pin = f"v4.37.1/{long_key}@{'a' * 64}"
+        parsed = plan_inputs.parse_heavy(
+            f"swap_gb=32;frugal_fallback=auto;target_branch=evolution/v4.37.1;target_repo=competemath/tengoku-sandbox;colab_patch={pin}"
+        )
         self.assertEqual(parsed["swap_gb"], "32")
         self.assertEqual(parsed["frugal_fallback"], "auto")
         self.assertEqual(parsed["target_branch"], "evolution/v4.37.1")
+        self.assertEqual(parsed["target_repo"], "competemath/tengoku-sandbox")
         self.assertEqual(parsed["colab_patch"], pin)
         with self.assertRaises(ValueError):
             plan_inputs.parse_heavy("target_branch=feature/evil")
+        with self.assertRaises(ValueError):
+            plan_inputs.parse_heavy("target_repo=evil/tengoku")
         with self.assertRaises(ValueError):
             plan_inputs.parse_heavy("colab_patch=v4.37.1/demo")
         with self.assertRaises(ValueError):

@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -161,6 +162,38 @@ def internal_missing_imports(lib: Path, mods: dict, imports: dict[str, list[str]
     return out
 
 
+def _run_pgroup(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run `cmd` in its own process group so timeouts kill all descendants (e.g. `lake build` under `lake_module.py`)."""
+    p = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, stdout, stderr)
+
+
 class Builder:
     def __init__(self, a: argparse.Namespace):
         self.lib = Path(a.lib).resolve()
@@ -179,7 +212,9 @@ class Builder:
         self.frugal_fallback = str(getattr(a, "frugal_fallback", "off") or "off")
         if self.frugal_fallback not in ("off", "auto", "on"):
             sys.exit(f"tolerant_build: --frugal-fallback must be off, auto, or on, got {self.frugal_fallback!r}")
-        self.frugal_bin = str(getattr(a, "frugal_bin", "") or os.environ.get("FRUGAL_BIN", ""))
+        raw_frugal_bin = str(getattr(a, "frugal_bin", "") or os.environ.get("FRUGAL_BIN", ""))
+        self.frugal_bin = str(Path(raw_frugal_bin).expanduser().resolve()) if raw_frugal_bin else ""
+        self.frugal_lock = threading.Lock()
         self.jobs = a.jobs or os.cpu_count() or 2
         self.mods = module_files(self.lib, self.roots, follow_imports=True)
         if a.modules:  # a shard: only these (a dependency-closed set: everything they import is in it)
@@ -321,67 +356,77 @@ class Builder:
                 and self.frugal_bin
                 and Path(self.frugal_bin).is_file()
             ):
-                # OOM rescue: retry this single module via bounded-memory frugal front end
-                for f in self.outputs(olean):
-                    f.unlink(missing_ok=True)
-                lake_mod = HERE.parent / "frugal" / "lake_module.py"
-                job_file = self.lib / ".lake" / "build" / "emissary-frugal-job.json"
-                job_file.parent.mkdir(parents=True, exist_ok=True)
-                job_file.write_text(
-                    json.dumps(
-                        {
-                            "frugal_bin": self.frugal_bin,
-                            "module": mod,
-                            "olean": str(olean.relative_to(self.lib)),
-                            "src_file": rel,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                try:
-                    fr = subprocess.run(
-                        [sys.executable, str(lake_mod)],
-                        cwd=self.lib,
-                        env=self.env,
-                        capture_output=True,
-                        text=True,
-                        timeout=max(60.0, self.time_left()),
-                    )
-                    if fr.returncode == 0 and olean.exists():
-                        ranges_p = Path(f"{olean}.ranges.json")
-                        dump_script = HERE / "DumpRanges.lean"
-                        ranges_ok = ranges_p.is_file()
-                        if not ranges_ok and dump_script.is_file():
-                            dr = subprocess.run(
-                                ["lean", "--run", str(dump_script), mod, str(olean)],
-                                cwd=self.lib,
-                                env=self.env,
-                                capture_output=True,
-                                text=True,
-                                timeout=min(120.0, max(30.0, self.time_left())),
-                            )
-                            if dr.returncode == 0 and ranges_p.is_file():
-                                ranges_ok = True
-                            else:
-                                out = out + "\n" + dr.stdout + dr.stderr
-                        if ranges_ok:
-                            code, out = 0, out + "\n" + fr.stdout + fr.stderr
-                            state = "clean"
-                            lines.append(f"info: {rel}:1:0: tolerant_build: rescued OOM module via frugal bounded-memory front end")
-                        else:
-                            for f in self.outputs(olean):
-                                f.unlink(missing_ok=True)
-                            ranges_p.unlink(missing_ok=True)
-                            nerr += 1
-                            lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue failed to emit .olean.ranges.json sidecar")
-                except subprocess.TimeoutExpired:
+                # OOM rescue: serialize per-module bounded-memory frugal retries (protects shared job file & Lake lock)
+                with self.frugal_lock:
+                    rescue_left = self.time_left()
+                    if rescue_left <= 0:
+                        self.stopped(mod, olean, kf)
+                        return
+                    rescue_limit = min(float(self.timeout), rescue_left)
                     for f in self.outputs(olean):
                         f.unlink(missing_ok=True)
-                    Path(f"{olean}.ranges.json").unlink(missing_ok=True)
-                    nerr += 1
-                    lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue timed out")
-                finally:
-                    job_file.unlink(missing_ok=True)
+                    lake_mod = HERE.parent / "frugal" / "lake_module.py"
+                    job_file = self.lib / ".lake" / "build" / "emissary-frugal-job.json"
+                    job_file.parent.mkdir(parents=True, exist_ok=True)
+                    job_file.write_text(
+                        json.dumps(
+                            {
+                                "frugal_bin": self.frugal_bin,
+                                "module": mod,
+                                "olean": str(olean.relative_to(self.lib)),
+                                "src_file": rel,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    try:
+                        fr = _run_pgroup(
+                            [sys.executable, str(lake_mod)],
+                            cwd=self.lib,
+                            env=self.env,
+                            timeout=rescue_limit,
+                        )
+                        if fr.returncode == 0 and olean.exists():
+                            ranges_p = Path(f"{olean}.ranges.json")
+                            dump_script = HERE / "DumpRanges.lean"
+                            ranges_ok = ranges_p.is_file()
+                            if not ranges_ok and dump_script.is_file():
+                                dr_left = self.time_left()
+                                if dr_left <= 0:
+                                    self.stopped(mod, olean, kf)
+                                    return
+                                dr_limit = min(120.0, dr_left)
+                                dr = _run_pgroup(
+                                    ["lean", "--run", str(dump_script), mod, str(olean)],
+                                    cwd=self.lib,
+                                    env=self.env,
+                                    timeout=dr_limit,
+                                )
+                                if dr.returncode == 0 and ranges_p.is_file():
+                                    ranges_ok = True
+                                else:
+                                    out = out + "\n" + dr.stdout + dr.stderr
+                            if ranges_ok:
+                                code, out = 0, out + "\n" + fr.stdout + fr.stderr
+                                state = "clean"
+                                lines.append(f"info: {rel}:1:0: tolerant_build: rescued OOM module via frugal bounded-memory front end")
+                            else:
+                                for f in self.outputs(olean):
+                                    f.unlink(missing_ok=True)
+                                ranges_p.unlink(missing_ok=True)
+                                nerr += 1
+                                lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue failed to emit .olean.ranges.json sidecar")
+                    except subprocess.TimeoutExpired:
+                        if rescue_limit < float(self.timeout) or self.time_left() <= 0:
+                            self.stopped(mod, olean, kf)
+                            return
+                        for f in self.outputs(olean):
+                            f.unlink(missing_ok=True)
+                        Path(f"{olean}.ranges.json").unlink(missing_ok=True)
+                        nerr += 1
+                        lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue timed out")
+                    finally:
+                        job_file.unlink(missing_ok=True)
             st = {"state": state, "errors": nerr, "warnings": nwarn, "seconds": round(time.time() - t0, 1), "exit": code}
             if state == "crashed":
                 st["tail"] = out[-600:]

@@ -42,6 +42,24 @@ class ParsePrs(unittest.TestCase):
     def test_a_branch_that_is_not_an_intake_branch_is_ignored(self):
         self.assertEqual(io.parse_prs(rows((1, "OPEN", "isnad/tags", ""), (2, "OPEN", "intake/short-1", ""))), {})
 
+    def test_evolution_branch_prefix_normalizes_key_and_isolates_from_main(self):
+        pr_rows = rows(
+            (10, "MERGED", "intake/v4.37.1/erdos-unit-distance-1-38055889087-part-001", "intake: erdos-unit-distance-1 part 1 of 2"),
+            (11, "OPEN", "intake/erdos-unit-distance-1-38055889087-part-001", "intake: erdos-unit-distance-1 part 1 of 2"),
+        )
+        evo_got = io.parse_prs(pr_rows, base_branch="evolution/v4.37.1")
+        self.assertEqual(list(evo_got), ["erdos-unit-distance-1"])
+        self.assertEqual(evo_got["erdos-unit-distance-1"][0].number, 10)
+        main_got = io.parse_prs(pr_rows, base_branch="main")
+        self.assertEqual(list(main_got), ["erdos-unit-distance-1"])
+        self.assertEqual(main_got["erdos-unit-distance-1"][0].number, 11)
+
+    def test_evolution_runs_are_isolated_from_main_bundles(self):
+        evo_run = {"databaseId": 100, "displayTitle": "bump demo [evolution/v4.37.1]", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        main_run = {"databaseId": 101, "displayTitle": "bump demo", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        self.assertEqual(list(io.newest_bundles([evo_run, main_run], NOW, base_branch="main").values())[0][0], 101)
+        self.assertEqual(list(io.newest_bundles([evo_run, main_run], NOW, base_branch="evolution/v4.37.1").values())[0][0], 100)
+
 
 class NewestBundles(unittest.TestCase):
     def run_row(self, run, title, concl="success", hours_ago=1):

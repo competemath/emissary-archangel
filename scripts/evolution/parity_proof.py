@@ -168,27 +168,19 @@ def _check_olean_export(toolchain: str, work: Path, env: dict[str, str]) -> tupl
     return True, "built and exported Smoke.olean (parity_ok) cleanly"
 
 
-def _resolve_lean4export_commit(sc_dir: Path, toolchain: str, env: dict[str, str]) -> str:
-    """Select pinned lean4export commit for known toolchain families, else highest matching <= minor."""
+def _resolve_lean4export_commit(toolchain: str) -> str:
+    """Select an audited pinned lean4export commit for `toolchain` (never mutable upstream HEAD)."""
     m = re.search(r"v(\d+)\.(\d+)\.", toolchain)
-    major, minor = (int(m.group(1)), int(m.group(2))) if m else (4, 34)
+    if not m:
+        return ""
+    major, minor = int(m.group(1)), int(m.group(2))
     pin = LEAN4EXPORT_PINS.get(f"v{major}.{minor}")
     if pin:
-        chk = _run(["git", "-C", str(sc_dir), "cat-file", "-e", f"{pin}^{{commit}}"], env=env, timeout=30)
-        if chk.returncode == 0:
-            return pin
-    r_log = _run(["git", "-C", str(sc_dir), "log", "--format=%H", "--all", "--", "lean-toolchain"], env=env, timeout=60)
-    commits = [h.strip() for h in r_log.stdout.splitlines() if h.strip()]
-    for h in commits:
-        r_tc = _run(["git", "-C", str(sc_dir), "show", f"{h}:lean-toolchain"], env=env, timeout=30)
-        if r_tc.returncode == 0 and r_tc.stdout.strip() == toolchain:
-            return h
-    for target_m in range(minor, -1, -1):
-        prefix = f"v{major}.{target_m}."
-        for h in commits:
-            r_tc = _run(["git", "-C", str(sc_dir), "show", f"{h}:lean-toolchain"], env=env, timeout=30)
-            if r_tc.returncode == 0 and prefix in r_tc.stdout:
-                return h
+        return pin
+    if major == 4 and minor >= 36:
+        return LEAN4EXPORT_PINS["v4.37"]
+    if major == 4 and 33 <= minor <= 35:
+        return LEAN4EXPORT_PINS["v4.34"]
     return ""
 
 
@@ -196,19 +188,31 @@ def _check_splitcheck(toolchain: str, tengoku_dir: Path, work: Path, env: dict[s
     patch_src = tengoku_dir / "tools" / "splitcheck" / "olean_export" / "patch_lean4export.py"
     if not patch_src.is_file():
         return False, f"missing {patch_src}"
+    commit = _resolve_lean4export_commit(toolchain)
+    if not commit or not SHA_RE.fullmatch(commit):
+        return False, f"no pinned lean4export commit in LEAN4EXPORT_PINS for {toolchain}"
     # Stage trusted files inside isolated `work` directory (prevents CLI path taint into subprocess calls)
     patch_py = work / "patch_lean4export.py"
     shutil.copy2(patch_src, patch_py)
     sc_dir = work / "splitcheck-l4e"
-    r_clone = _run(["git", "clone", "-q", "https://github.com/leanprover/lean4export.git", "splitcheck-l4e"], cwd=work, env=env, timeout=180)
-    if r_clone.returncode != 0:
-        return False, f"git clone lean4export failed: {r_clone.stderr[-200:]}"
-    commit = _resolve_lean4export_commit(sc_dir, toolchain, env)
-    if not commit or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        return False, f"no valid lean4export commit found for {toolchain}"
-    r_co = _run(["git", "checkout", "-q", commit], cwd=sc_dir, env=env, timeout=60)
+    sc_dir.mkdir(parents=True, exist_ok=True)
+    r_init = _run(["git", "init", "-q"], cwd=sc_dir, env=env, timeout=30)
+    if r_init.returncode != 0:
+        return False, f"git init splitcheck-l4e failed: {r_init.stderr[-200:]}"
+    r_fetch = _run(
+        ["git", "fetch", "-q", "--no-tags", "--depth=1", "https://github.com/leanprover/lean4export.git", commit],
+        cwd=sc_dir,
+        env=env,
+        timeout=180,
+    )
+    if r_fetch.returncode != 0:
+        return False, f"git fetch pinned lean4export {commit[:10]} failed: {r_fetch.stderr[-200:]}"
+    r_co = _run(["git", "checkout", "-q", "FETCH_HEAD"], cwd=sc_dir, env=env, timeout=60)
     if r_co.returncode != 0:
-        return False, f"git checkout {commit[:10]} failed: {r_co.stderr[-200:]}"
+        return False, f"git checkout pinned lean4export {commit[:10]} failed: {r_co.stderr[-200:]}"
+    r_head = _run(["git", "rev-parse", "HEAD"], cwd=sc_dir, env=env, timeout=30)
+    if r_head.returncode != 0 or r_head.stdout.strip() != commit:
+        return False, f"pinned lean4export HEAD mismatch: got {r_head.stdout.strip()!r}, expected {commit!r}"
     (sc_dir / "lean-toolchain").write_text(toolchain + "\n", encoding="utf-8")
     r_patch = _run([sys.executable, "patch_lean4export.py", "splitcheck-l4e"], cwd=work, env=env, timeout=60)
     if r_patch.returncode != 0:
@@ -246,7 +250,7 @@ def _check_gate2_vendor(toolchain: str, work: Path, env: dict[str, str]) -> tupl
     r = _run(["lake", "build", "Vendor"], cwd=vdir, env=env, timeout=600)
     if r.returncode != 0:
         return False, f"lake build Vendor failed: {(r.stdout + r.stderr)[-300:]}"
-    # Smoke-test Vendor imports + kernel defeq positive/negative control
+    # Smoke-test Vendor imports + kernel defeq positive AND negative controls
     (vdir / "SmokeVendor.lean").write_text(
         "import Vendor\n"
         "theorem pos_check : (fun (n : Nat) => n + 0) = (fun (n : Nat) => n) := rfl\n"
@@ -256,8 +260,16 @@ def _check_gate2_vendor(toolchain: str, work: Path, env: dict[str, str]) -> tupl
     )
     r2 = _run(["lake", "env", "lean", "SmokeVendor.lean"], cwd=vdir, env=env, timeout=180)
     if r2.returncode != 0:
-        return False, f"Vendor smoke check failed: {(r2.stdout + r2.stderr)[-250:]}"
-    return True, "gate2/Vendor built and passed smoke check"
+        return False, f"Vendor positive smoke check failed: {(r2.stdout + r2.stderr)[-250:]}"
+    (vdir / "SmokeVendorNeg.lean").write_text(
+        "import Vendor\n"
+        "theorem neg_check : (1 : Nat) = 2 := rfl\n",
+        encoding="utf-8",
+    )
+    r3 = _run(["lake", "env", "lean", "SmokeVendorNeg.lean"], cwd=vdir, env=env, timeout=180)
+    if r3.returncode == 0:
+        return False, "Vendor negative control unexpectedly succeeded (kernel accepted 1 = 2)"
+    return True, "gate2/Vendor built and passed positive + negative kernel controls"
 
 
 def _check_tolerant_build(toolchain: str, work: Path, env: dict[str, str]) -> tuple[bool, str]:
@@ -301,6 +313,44 @@ def _check_tengoku_tool(name: str, script_path: Path, work: Path, env: dict[str,
         if r_run.returncode != 0 or len(lines) < 30:
             return False, f"CommandKeywords.lean produced only {len(lines)} keywords (rc={r_run.returncode}): {r_run.stderr[-200:]}"
         return True, f"compiled cleanly (0 warnings) and emitted {len(lines)} parser keywords"
+
+    # Build a real SmokeMod.olean on target_toolchain and verify runtime tool behavior
+    (tdir / "SmokeMod.lean").write_text(
+        "theorem parity_smoke_thm (p : Prop) (h : p) : p := h\n",
+        encoding="utf-8",
+    )
+    rc_m = _run(["lean", "SmokeMod.lean", "-o", "SmokeMod.olean"], cwd=tdir, env=env, timeout=180)
+    if rc_m.returncode != 0:
+        return False, f"SmokeMod.lean compile failed: {(rc_m.stdout + rc_m.stderr)[-200:]}"
+    run_env = dict(env)
+    run_env["LEAN_PATH"] = f"{tdir}:{run_env.get('LEAN_PATH', '')}".rstrip(":")
+    if name == "tengoku-axioms":
+        r_run = _run(["lean", "--run", script_path.name, "--module", "SmokeMod"], cwd=tdir, env=run_env, timeout=180)
+        if r_run.returncode != 0:
+            return False, f"TengokuAxioms runtime check failed (rc={r_run.returncode}): {(r_run.stdout + r_run.stderr)[-250:]}"
+        return True, "compiled cleanly (0 warnings) and audited SmokeMod axioms"
+    if name == "tengoku-extract":
+        r_run = _run(
+            ["lean", "--run", script_path.name, "--module", "SmokeMod", "--out", "extract.jsonl"],
+            cwd=tdir,
+            env=run_env,
+            timeout=180,
+        )
+        ex_p = tdir / "extract.jsonl"
+        ex_txt = ex_p.read_text(encoding="utf-8") if ex_p.is_file() else r_run.stdout
+        if r_run.returncode != 0 or "parity_smoke_thm" not in ex_txt:
+            return False, f"TengokuExtract runtime check failed (rc={r_run.returncode}): {(r_run.stdout + r_run.stderr)[-250:]}"
+        return True, "compiled cleanly (0 warnings) and extracted parity_smoke_thm"
+    if name == "tengoku-isnad":
+        r_run = _run(["lean", "--run", script_path.name, "--module", "SmokeMod"], cwd=tdir, env=run_env, timeout=180)
+        if r_run.returncode != 0 or "parity_smoke_thm" not in r_run.stdout:
+            return False, f"TengokuIsnad runtime check failed (rc={r_run.returncode}): {(r_run.stdout + r_run.stderr)[-250:]}"
+        return True, "compiled cleanly (0 warnings) and emitted isnad record for parity_smoke_thm"
+    if name == "tengoku-leak":
+        r_run = _run(["lean", "--run", script_path.name, "--module", "SmokeMod", "--strict"], cwd=tdir, env=run_env, timeout=180)
+        if r_run.returncode != 0:
+            return False, f"TengokuLeak runtime check failed (rc={r_run.returncode}): {(r_run.stdout + r_run.stderr)[-250:]}"
+        return True, "compiled cleanly (0 warnings) and verified clean SmokeMod under --strict"
     return True, f"{script_path.name} compiled cleanly with 0 errors and 0 warnings"
 
 
@@ -313,6 +363,7 @@ def compute_proof_digest(payload: dict[str, Any]) -> str:
 def verify_proof_document(
     doc: Any,
     expected_toolchain: str | None = None,
+    expected_bump_id: str | None = None,
     expected_emissary_commit: str | None = None,
     expected_tengoku_commit: str | None = None,
     expected_tengoku_tools_sha256: str | None = None,
@@ -327,6 +378,11 @@ def verify_proof_document(
         errs.append("repo must be 'competemath/emissary-archangel'")
     if not isinstance(doc.get("run_id"), int) or isinstance(doc.get("run_id"), bool) or doc["run_id"] <= 0:
         errs.append("run_id must be a positive integer")
+    bid = doc.get("bump_id")
+    if not isinstance(bid, str) or not BUMP_ID_RE.fullmatch(bid):
+        errs.append(f"invalid bump_id: {bid!r}")
+    elif expected_bump_id and bid != expected_bump_id:
+        errs.append(f"bump_id mismatch: {bid!r} != {expected_bump_id!r}")
     em_c = doc.get("emissary_commit")
     if not isinstance(em_c, str) or not SHA_RE.fullmatch(em_c):
         errs.append(f"invalid emissary_commit: {em_c!r}")
@@ -345,8 +401,11 @@ def verify_proof_document(
     tc = doc.get("toolchain")
     if not isinstance(tc, str) or not TOOLCHAIN_RE.fullmatch(tc):
         errs.append(f"invalid toolchain: {tc!r}")
-    elif expected_toolchain and tc != expected_toolchain:
-        errs.append(f"toolchain mismatch: {tc!r} != {expected_toolchain!r}")
+    else:
+        if expected_toolchain and tc != expected_toolchain:
+            errs.append(f"toolchain mismatch: {tc!r} != {expected_toolchain!r}")
+        if isinstance(bid, str) and BUMP_ID_RE.fullmatch(bid) and tc != f"leanprover/lean4:{bid}":
+            errs.append(f"bump_id {bid!r} does not match toolchain {tc!r}")
     tools = doc.get("tools_verified")
     if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
         errs.append("tools_verified must be a list of tool names")
@@ -354,6 +413,16 @@ def verify_proof_document(
         missing = sorted(set(REQUIRED_PARITY_TOOLS) - set(tools))
         if missing:
             errs.append(f"missing verified tools: {missing}")
+    results = doc.get("results")
+    if not isinstance(results, dict):
+        errs.append("results must be a JSON object mapping every required tool to a passed record")
+    else:
+        failed_results = [
+            t for t in REQUIRED_PARITY_TOOLS
+            if not isinstance(results.get(t), dict) or results[t].get("passed") is not True
+        ]
+        if failed_results:
+            errs.append(f"missing or unpassed per-tool results: {sorted(failed_results)}")
     if doc.get("all_passed") is not True:
         errs.append("all_passed must be true")
     expected_sha = compute_proof_digest(doc)
@@ -448,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         errs = verify_proof_document(
             doc,
             expected_toolchain=args.toolchain,
+            expected_bump_id=args.bump_id,
             expected_emissary_commit=args.emissary_commit or None,
             expected_tengoku_commit=args.tengoku_commit or None,
         )

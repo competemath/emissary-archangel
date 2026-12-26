@@ -185,7 +185,7 @@ def main() -> None:
         sys.exit(f"{a.repo} ({a.base_branch}) does not have {a.key} yet: part 1 (the intake PR) must be in before part {a.part}")
     if not extend and in_tree:
         sys.exit(f"{a.repo} ({a.base_branch}) already has Tengoku/{ns}: a library is intaken once")
-    evo_tag = "" if a.base_branch == "main" else f"{a.base_branch.split('/', 1)[1]}-"
+    evo_tag = "" if a.base_branch == "main" else f"{a.base_branch.split('/', 1)[1]}/"
     branch = f"intake/{evo_tag}{a.key}-{a.run}{suffix}"
     sh("git", "checkout", "-q", "-b", branch, cwd=str(repo))
     place(stage, repo, a.key, ns, a.part)

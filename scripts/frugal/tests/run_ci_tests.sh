@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Equivalence and Lake-integration tests for the frugal bounded-memory Lean front end.
-# Runs on Linux CI against Lean v4.33.0 (flt-anthropic) and v4.34.0-rc2 (tengoku):
+# Runs on Linux CI against Lean v4.33.0 (flt-anthropic), v4.34.0-rc2 (tengoku), and v4.37.1 (evolution):
 #   1. Tactic-script cut cases (scripts/frugal/tests/cases/*.lean): exit/diagnostic parity, Inspect.lean, axiom parity, leanchecker, per-case EXPECT assertions.
 #   2. Term-scope & lazy-bracket cases (scripts/frugal/tests/term_cases/*.lean): scopes + lazy modes, diagnostic/#eval parity, Inspect.lean, axiom parity, leanchecker, per-case EXPECT assertions.
 #   3. Rolling-parts + driver.py pruned-window cases: RollDump.lean declaration/type/value/extension parity + planner/fallback/clash assertions.
@@ -558,7 +558,7 @@ else
   elif ! (cd "$SNAP" && LEAN_PATH="$SNAP" "$LEAN_BIN/lean" Downstream.lean -o Downstream.olean > downstream.log 2>&1); then
     fail_case "[snap-abi]: downstream realization of SnapAbi.baseVal failed after dropTheoremSnapshots"
     cat "$SNAP/downstream.log" || true
-  elif ! check_leanchecker "$SNAP/Downstream.olean" Downstream; then
+  elif ! (cd "$SNAP" && LEAN_PATH="$SNAP" "$LEAN_BIN/leanchecker" Downstream); then
     fail_case "[snap-abi]: leanchecker rejected Downstream.olean"
   else
     echo "  ok snap-abi (multi-link CompactedRegion save/load + dropTheoremSnapshots + downstream def realization)"

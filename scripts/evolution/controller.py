@@ -38,11 +38,18 @@ EVO_BRANCH_RE = re.compile(r"^evolution/(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BLOB_COMMIT_RE = re.compile(r"/blob/([0-9a-f]{40})/")
+OVERRIDE_LINE_RE = re.compile(r"^[ \t]*evolution-override:[ \t]*(?P<id>\S+)[ \t]*$", re.MULTILINE | re.IGNORECASE)
 
+OVERRIDE_APPROVER = "mikaelbashir14096545"
+MIN_OVERRIDE_REASON_CHARS = 20
 DEFAULT_PRESERVATION_FLOOR_BPS = 9999
 SHARDED_THRESHOLD_THEOREMS = 250
 SHARDED_THRESHOLD_MODULES = 25
 MAX_ACTIVE_ORG_JOBS = 12
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def _git(repo_dir: Path, *args: str, check: bool = True) -> str:
@@ -61,30 +68,42 @@ def _git_blob(repo_dir: Path, rev: str, path: str) -> bytes | None:
 
 
 def read_intake_manifests_from_git(repo_dir: Path, rev: str) -> dict[str, dict[str, Any]]:
-    """Read every `data/intake/<lib>/manifest.jsonl` at `rev` -> `{lib: {names, modules_by_name, commits, toolchains}}`."""
-    listing = _git(repo_dir, "ls-tree", "-r", "--name-only", rev, "data/intake", check=False)
+    """Read every `data/intake/<lib>/manifest.jsonl` at `rev` -> `{lib: {names, name_to_path, commits, toolchains}}`.
+
+    Fails closed (`RuntimeError`) if `rev` cannot be resolved or any manifest is unreadable/malformed.
+    """
+    _git(repo_dir, "rev-parse", "--verify", f"{rev}^{{commit}}", check=True)
+    listing = _git(repo_dir, "ls-tree", "-r", "--name-only", rev, "--", "data/intake", check=True)
     out: dict[str, dict[str, Any]] = {}
     for raw_path in listing.splitlines():
         m = re.fullmatch(r"data/intake/([^/]+)/manifest\.jsonl", raw_path.strip())
         if not m:
             continue
         lib = m.group(1)
-        data = _git_blob(repo_dir, rev, raw_path.strip()) or b""
+        data = _git_blob(repo_dir, rev, raw_path.strip())
+        if data is None:
+            raise RuntimeError(f"failed to read git blob {rev}:{raw_path.strip()}")
         names: set[str] = set()
         name_to_path: dict[str, str] = {}
         commits: set[str] = set()
         toolchains: set[str] = set()
-        for line in data.decode("utf-8", errors="replace").splitlines():
+        for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
             s = line.strip()
             if not s:
                 continue
-            rec = json.loads(s)
+            try:
+                rec = json.loads(s)
+            except ValueError as exc:
+                raise RuntimeError(f"{raw_path.strip()}:{lineno} at {rev}: malformed JSON ({exc})") from exc
+            if not isinstance(rec, dict):
+                raise RuntimeError(f"{raw_path.strip()}:{lineno} at {rev}: expected JSON object")
             nm = rec.get("name")
-            if isinstance(nm, str) and nm:
-                names.add(nm)
-                sp = rec.get("source_path")
-                if isinstance(sp, str) and sp:
-                    name_to_path[nm] = sp
+            if not isinstance(nm, str) or not nm:
+                raise RuntimeError(f"{raw_path.strip()}:{lineno} at {rev}: missing valid theorem 'name'")
+            names.add(nm)
+            sp = rec.get("source_path")
+            if isinstance(sp, str) and sp:
+                name_to_path[nm] = sp
             tc = rec.get("toolchain")
             if isinstance(tc, str) and tc:
                 toolchains.add(tc)
@@ -102,27 +121,94 @@ def read_intake_manifests_from_git(repo_dir: Path, rev: str) -> dict[str, dict[s
     return out
 
 
+def _verify_upstream_exclusion(
+    lib: str,
+    base_manifests: dict[str, dict[str, Any]],
+    evo_manifests: dict[str, dict[str, Any]],
+    upstream_updates: dict[str, Any] | None = None,
+) -> None:
+    """Verify concrete per-library old/new upstream commit evidence before excluding `lib` from preservation."""
+    if lib not in base_manifests:
+        raise ValueError(f"refusing upstream exclusion for {lib!r}: library not present in base manifests")
+    base_commits = {c for c in (base_manifests[lib].get("commits") or ()) if isinstance(c, str) and SHA_RE.fullmatch(c)}
+    evo_entry = evo_manifests.get(lib) or {}
+    evo_commits = {c for c in (evo_entry.get("commits") or ()) if isinstance(c, str) and SHA_RE.fullmatch(c)}
+    evo_names = set(evo_entry.get("names") or ())
+    if not evo_names:
+        raise ValueError(f"refusing upstream exclusion for {lib!r}: evolution manifest has zero theorems")
+
+    if upstream_updates is not None:
+        if not isinstance(upstream_updates, dict) or not isinstance(upstream_updates.get("libraries"), dict):
+            raise ValueError("upstream_updates must be a dict with a 'libraries' mapping")
+        rec = upstream_updates["libraries"].get(lib)
+        if not isinstance(rec, dict):
+            raise ValueError(f"refusing upstream exclusion for {lib!r}: missing entry in upstream-updates.json")
+        old_c = rec.get("old_commit")
+        new_c = rec.get("new_commit")
+        if not isinstance(old_c, str) or not SHA_RE.fullmatch(old_c) or not isinstance(new_c, str) or not SHA_RE.fullmatch(new_c):
+            raise ValueError(f"refusing upstream exclusion for {lib!r}: invalid old_commit/new_commit SHA")
+        if old_c == new_c:
+            raise ValueError(f"refusing upstream exclusion for {lib!r}: old_commit equals new_commit ({old_c[:10]})")
+        if not base_commits or old_c not in base_commits:
+            raise ValueError(f"refusing upstream exclusion for {lib!r}: old_commit {old_c[:10]} not verified in base manifest")
+        if not evo_commits or new_c not in evo_commits or new_c in base_commits:
+            raise ValueError(f"refusing upstream exclusion for {lib!r}: new_commit {new_c[:10]} not verified as new commit in evolution manifest")
+        return
+
+    if not base_commits or not evo_commits or evo_commits <= base_commits:
+        raise ValueError(
+            f"refusing unverified upstream exclusion for {lib!r}: requires distinct old/new 40-char commit evidence "
+            f"(base={sorted(base_commits)}, evo={sorted(evo_commits)})"
+        )
+
+
 def compute_preservation_and_residuals(
     base_manifests: dict[str, dict[str, Any]],
     evo_manifests: dict[str, dict[str, Any]],
     upstream_excluded: set[str] | None = None,
     floor_bps: int = DEFAULT_PRESERVATION_FLOOR_BPS,
+    upstream_updates: dict[str, Any] | None = None,
+    target_toolchain: str | None = None,
 ) -> dict[str, Any]:
-    """Compute exact integer basis-point preservation and prioritized residuals matching `evolution_check.py`."""
+    """Compute exact integer basis-point preservation and prioritized residuals matching `evolution_check.py`.
+
+    Fails closed when:
+      - `floor_bps` is outside 0..10000
+      - any library in `upstream_excluded` lacks verifiable old/new upstream commit evidence
+      - baseline `eligible == 0` (`meets_floor` is strictly False, `actual_bps_floor` is 0)
+    """
+    if not _is_int(floor_bps) or not (0 <= floor_bps <= 10000):
+        raise ValueError(f"invalid floor_bps: {floor_bps!r}")
+    if target_toolchain is not None and not TOOLCHAIN_RE.fullmatch(target_toolchain):
+        raise ValueError(f"invalid target_toolchain: {target_toolchain!r}")
+
     excluded = set(upstream_excluded or ())
+    if upstream_updates is not None and isinstance(upstream_updates.get("libraries"), dict):
+        excluded |= set(upstream_updates["libraries"].keys())
+    for lib in sorted(excluded):
+        _verify_upstream_exclusion(lib, base_manifests, evo_manifests, upstream_updates=upstream_updates)
+
     eligible = 0
     preserved = 0
     residuals: list[dict[str, Any]] = []
+    completed_libraries: list[str] = []
 
     for lib in sorted(base_manifests):
+        evo_rec = evo_manifests.get(lib) or {}
+        evo_tcs = set(evo_rec.get("toolchains") or ())
+        tc_matches = target_toolchain is None or evo_tcs == {target_toolchain}
         if lib in excluded:
+            if tc_matches and evo_rec.get("names"):
+                completed_libraries.append(lib)
             continue
         base_names: set[str] = set(base_manifests[lib]["names"])
-        evo_names: set[str] = set(evo_manifests.get(lib, {}).get("names", set()))
+        evo_names: set[str] = set(evo_rec.get("names") or ()) if tc_matches else set()
         eligible += len(base_names)
         kept = base_names & evo_names
         preserved += len(kept)
         missing = sorted(base_names - evo_names)
+        if not missing and base_names and tc_matches:
+            completed_libraries.append(lib)
         if missing:
             name_to_path = base_manifests[lib].get("name_to_path") or {}
             failed_paths = sorted({name_to_path[n] for n in missing if n in name_to_path})
@@ -143,14 +229,15 @@ def compute_preservation_and_residuals(
 
     residuals.sort(key=lambda r: (-r["missing_count"], r["source"]))
     missing_total = eligible - preserved
-    meets_floor = eligible == 0 or (preserved * 10000 >= eligible * floor_bps)
-    exact_bps = (preserved * 10000 // eligible) if eligible else 10000
+    meets_floor = eligible > 0 and (preserved * 10000 >= eligible * floor_bps)
+    exact_bps = (preserved * 10000 // eligible) if eligible > 0 else 0
     return {
         "schema": 1,
         "eligible_theorems": eligible,
         "preserved_theorems": preserved,
         "missing_theorems": missing_total,
         "excluded_upstream_libraries": sorted(excluded),
+        "completed_libraries": completed_libraries,
         "floor_bps": floor_bps,
         "actual_bps_floor": exact_bps,
         "meets_floor": meets_floor,
@@ -251,7 +338,10 @@ def make_seed_manifest(
     if not SHA_RE.fullmatch(base_commit):
         raise ValueError(f"invalid base_commit: {base_commit!r}")
     errs = parity_proof.verify_proof_document(
-        parity_doc, expected_toolchain=target_toolchain, expected_tengoku_commit=base_commit
+        parity_doc,
+        expected_toolchain=target_toolchain,
+        expected_tengoku_commit=base_commit,
+        expected_bump_id=bump_id,
     )
     if errs:
         raise ValueError("cannot create seed manifest with invalid parity proof: " + "; ".join(errs))
@@ -279,6 +369,121 @@ def make_seed_manifest(
     }
 
 
+def verify_override_authorization(
+    bump_id: str,
+    evo_head_sha: str,
+    preservation_report: dict[str, Any],
+    override_doc: Any,
+    override_reviews: Any,
+) -> list[str]:
+    """Authenticate an explicit `@mikaelbashir14096545` override document + active APPROVED review on `evo_head_sha`."""
+    errs: list[str] = []
+    if not BUMP_ID_RE.fullmatch(bump_id):
+        errs.append(f"invalid bump_id: {bump_id!r}")
+    if not SHA_RE.fullmatch(evo_head_sha):
+        errs.append(f"invalid evo_head_sha: {evo_head_sha!r}")
+    if not isinstance(override_doc, dict):
+        return errs + ["override_doc must be a JSON object"]
+    if override_doc.get("schema") != 1:
+        errs.append("override.json schema must be 1")
+    if override_doc.get("bump_id") != bump_id:
+        errs.append(f"override.json bump_id mismatch ({override_doc.get('bump_id')!r} != {bump_id!r})")
+    if override_doc.get("approved_by") != OVERRIDE_APPROVER:
+        errs.append(f"override.json approved_by must be {OVERRIDE_APPROVER!r}")
+    app_floor = override_doc.get("approved_floor_bps")
+    if not _is_int(app_floor) or not (0 <= app_floor <= 10000):
+        errs.append("override.json approved_floor_bps must be integer 0..10000")
+    max_missing = override_doc.get("max_missing_theorems")
+    if not _is_int(max_missing) or max_missing < 0:
+        errs.append("override.json max_missing_theorems must be integer >= 0")
+    reason = override_doc.get("reason")
+    if not isinstance(reason, str) or len(reason.strip()) < MIN_OVERRIDE_REASON_CHARS:
+        errs.append(f"override.json reason must be at least {MIN_OVERRIDE_REASON_CHARS} non-space chars")
+
+    eligible = preservation_report.get("eligible_theorems")
+    preserved = preservation_report.get("preserved_theorems")
+    missing = preservation_report.get("missing_theorems")
+    if not _is_int(eligible) or eligible <= 0 or not _is_int(preserved) or not _is_int(missing):
+        errs.append("preservation_report has invalid or zero eligible_theorems")
+    elif _is_int(app_floor) and _is_int(max_missing):
+        if preserved * 10000 < eligible * app_floor:
+            errs.append(f"preserved {preserved}/{eligible} is below override approved_floor_bps {app_floor}")
+        if missing > max_missing:
+            errs.append(f"missing_theorems {missing} exceeds override max_missing_theorems {max_missing}")
+
+    if not isinstance(override_reviews, list):
+        return errs + ["override_reviews must be a list of GitHub PR review objects"]
+    approver_reviews = [
+        r for r in override_reviews
+        if isinstance(r, dict)
+        and str(((r.get("user") or {}).get("login")) or "").lower() == OVERRIDE_APPROVER.lower()
+    ]
+    active_approved = False
+    for r in approver_reviews:
+        st = str(r.get("state") or "").upper()
+        if st in ("CHANGES_REQUESTED", "DISMISSED"):
+            active_approved = False
+        elif st == "APPROVED":
+            commit_id = str(r.get("commit_id") or "")
+            body = str(r.get("body") or "")
+            has_marker = any(m.group("id") == bump_id for m in OVERRIDE_LINE_RE.finditer(body))
+            if commit_id == evo_head_sha and has_marker:
+                active_approved = True
+            else:
+                active_approved = False
+    if not active_approved:
+        errs.append(
+            f"missing active APPROVED review by @{OVERRIDE_APPROVER} on exact commit {evo_head_sha[:10]} "
+            f"containing 'evolution-override: {bump_id}'"
+        )
+    return errs
+
+
+def verify_independent_check_report(
+    independent_check: dict[str, Any],
+    report_bytes: bytes,
+    *,
+    expected_commit: str,
+    expected_toolchain: str,
+    expected_tengoku_tree_sha: str,
+    expected_data_intake_tree_sha: str,
+) -> list[str]:
+    """Verify independent-check report digest, contents, commit, toolchain, and tree bindings."""
+    errs: list[str] = []
+    if not isinstance(report_bytes, (bytes, bytearray)) or not report_bytes:
+        return ["missing independent_check_report_bytes"]
+    actual_sha = hashlib.sha256(report_bytes).hexdigest()
+    claimed_sha = str(independent_check.get("report_sha256") or "")
+    if not SHA256_RE.fullmatch(claimed_sha) or actual_sha != claimed_sha:
+        errs.append(f"independent_check report_sha256 mismatch ({claimed_sha[:12]} != {actual_sha[:12]})")
+    try:
+        rep = json.loads(bytes(report_bytes).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return errs + [f"independent_check report is not valid UTF-8 JSON: {exc}"]
+    if not isinstance(rep, dict):
+        return errs + ["independent_check report root must be a JSON object"]
+    if rep.get("commit") != expected_commit:
+        errs.append(f"independent_check report commit {rep.get('commit')!r} != {expected_commit!r}")
+    if rep.get("toolchain") != expected_toolchain:
+        errs.append(f"independent_check report toolchain {rep.get('toolchain')!r} != {expected_toolchain!r}")
+    if "tengoku_tree_sha" in rep and rep.get("tengoku_tree_sha") != expected_tengoku_tree_sha:
+        errs.append(f"independent_check report tengoku_tree_sha mismatch")
+    if "data_intake_tree_sha" in rep and rep.get("data_intake_tree_sha") != expected_data_intake_tree_sha:
+        errs.append(f"independent_check report data_intake_tree_sha mismatch")
+    nanoda = rep.get("nanoda")
+    if not isinstance(nanoda, dict) or nanoda.get("errors") != 0:
+        errs.append("independent_check report nanoda.errors must be 0")
+    ax = rep.get("axiom_scan")
+    if not isinstance(ax, dict) or ax.get("passed") is not True:
+        errs.append("independent_check report axiom_scan.passed must be true")
+    else:
+        if ax.get("sorry_axioms", 0) != 0:
+            errs.append("independent_check report axiom_scan.sorry_axioms must be 0")
+        if ax.get("unexpected_axioms"):
+            errs.append("independent_check report axiom_scan.unexpected_axioms must be empty")
+    return errs
+
+
 def make_graduation_manifest(
     bump_id: str,
     target_toolchain: str,
@@ -287,37 +492,67 @@ def make_graduation_manifest(
     parity_doc: dict[str, Any],
     independent_check: dict[str, Any],
     preservation_report: dict[str, Any],
-    allow_override: bool = False,
+    *,
+    evo_head_sha: str,
+    independent_check_report_bytes: bytes,
+    override_doc: dict[str, Any] | None = None,
+    override_reviews: list[dict[str, Any]] | None = None,
     parity_artifact_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Create `data/evolution/<bump_id>/graduation.json` matching `tengoku/scripts/ci/evolution_check.py`."""
     _assert_bump_matches_toolchain(bump_id, target_toolchain)
+    if not SHA_RE.fullmatch(evo_head_sha):
+        raise ValueError(f"invalid evo_head_sha: {evo_head_sha!r}")
+    if not SHA_RE.fullmatch(tengoku_tree_sha) or not SHA_RE.fullmatch(data_intake_tree_sha):
+        raise ValueError("tengoku_tree_sha and data_intake_tree_sha must be 40-char git tree SHAs")
     ic_commit = str(independent_check.get("commit") or "")
+    if ic_commit != evo_head_sha:
+        raise ValueError(f"independent_check commit ({ic_commit!r}) must match evolution HEAD ({evo_head_sha!r})")
     errs = parity_proof.verify_proof_document(
-        parity_doc, expected_toolchain=target_toolchain, expected_tengoku_commit=ic_commit or None
+        parity_doc,
+        expected_toolchain=target_toolchain,
+        expected_tengoku_commit=evo_head_sha,
+        expected_bump_id=bump_id,
     )
     if errs:
         raise ValueError("cannot graduate with invalid parity proof: " + "; ".join(errs))
-    if not SHA_RE.fullmatch(tengoku_tree_sha) or not SHA_RE.fullmatch(data_intake_tree_sha):
-        raise ValueError("tengoku_tree_sha and data_intake_tree_sha must be 40-char git tree SHAs")
-    if not preservation_report.get("meets_floor") and not allow_override:
-        raise ValueError(
-            f"refusing to generate graduation manifest: preserved {preservation_report['preserved_theorems']}/"
-            f"{preservation_report['eligible_theorems']} < floor {preservation_report['floor_bps']} bps "
-            "(explicit mikaelbashir14096545 override required)"
+
+    eligible = preservation_report.get("eligible_theorems")
+    if not _is_int(eligible) or eligible <= 0:
+        raise ValueError("refusing to generate graduation manifest with zero eligible baseline theorems")
+    if not preservation_report.get("meets_floor"):
+        ov_errs = verify_override_authorization(
+            bump_id=bump_id,
+            evo_head_sha=evo_head_sha,
+            preservation_report=preservation_report,
+            override_doc=override_doc,
+            override_reviews=override_reviews,
         )
+        if ov_errs:
+            raise ValueError(
+                f"refusing to generate graduation manifest: preserved {preservation_report.get('preserved_theorems')}/"
+                f"{eligible} < floor {preservation_report.get('floor_bps')} bps; override invalid: " + "; ".join(ov_errs)
+            )
     if (
         independent_check.get("verdict") != "PASS"
         or independent_check.get("sorry_axioms") != 0
         or independent_check.get("non_standard_axioms") != 0
         or independent_check.get("all_theorems") is not True
-        or not isinstance(independent_check.get("run_id"), int)
-        or isinstance(independent_check.get("run_id"), bool)
+        or not _is_int(independent_check.get("run_id"))
         or independent_check["run_id"] <= 0
-        or not SHA_RE.fullmatch(ic_commit)
         or not SHA256_RE.fullmatch(str(independent_check.get("report_sha256") or ""))
     ):
         raise ValueError("refusing to generate graduation manifest without verified zero-sorry PASS independent_check (run_id + commit + report_sha256)")
+    ic_errs = verify_independent_check_report(
+        independent_check,
+        independent_check_report_bytes,
+        expected_commit=evo_head_sha,
+        expected_toolchain=target_toolchain,
+        expected_tengoku_tree_sha=tengoku_tree_sha,
+        expected_data_intake_tree_sha=data_intake_tree_sha,
+    )
+    if ic_errs:
+        raise ValueError("refusing to generate graduation manifest: invalid independent_check report: " + "; ".join(ic_errs))
     raw_sha = parity_artifact_sha256 or parity_doc["sha256"]
     if not SHA256_RE.fullmatch(raw_sha):
         raise ValueError(f"invalid parity_artifact_sha256: {raw_sha!r}")
@@ -392,18 +627,21 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
     plan_libs: list[dict[str, Any]] = list(state.get("plan_libraries") or [])
     preservation = state.get("preservation") or {}
     residuals_by_lib = {r["source"]: r for r in (preservation.get("residuals") or [])}
+    completed = set(
+        state.get("completed_libraries")
+        if state.get("completed_libraries") is not None
+        else (preservation.get("completed_libraries") or [])
+    )
 
-    # First: any library with a freshly dropped validated Colab patch that hasn't been re-run yet
+    # First: dispatch any planned library not yet completed on evolution/<bump_id> (initial bump or fresh Colab rescue)
     re_dispatch: list[dict[str, Any]] = []
     for lib_spec in plan_libs:
         src = lib_spec["source"]
-        if src in in_flight:
-            continue
-        if src not in residuals_by_lib:
+        if src in in_flight or src in completed:
             continue
         patch_sha = colab_patches.get(src)
         applied_sha = (state.get("applied_colab_patches") or {}).get(src)
-        if patch_sha and patch_sha != applied_sha:
+        if src in residuals_by_lib and patch_sha and patch_sha != applied_sha:
             re_dispatch.append({**lib_spec, "colab_patch_sha256": patch_sha, "mode": "colab-rescue"})
         elif src not in attempted:
             re_dispatch.append({**lib_spec, "mode": "initial-bump"})
@@ -490,7 +728,9 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--tengoku-dir", required=True)
     p_res.add_argument("--base-ref", default="origin/main")
     p_res.add_argument("--evo-ref", required=True)
+    p_res.add_argument("--target-toolchain", default="", help="if set, only count evolution manifests matching this toolchain")
     p_res.add_argument("--upstream-excluded", default="")
+    p_res.add_argument("--upstream-updates", default="", help="optional path to upstream-updates.json")
     p_res.add_argument("--floor-bps", type=int, default=DEFAULT_PRESERVATION_FLOOR_BPS)
     p_res.add_argument("--out", required=True)
 
@@ -510,9 +750,12 @@ def main(argv: list[str] | None = None) -> int:
     p_grad.add_argument("--evo-ref", required=True)
     p_grad.add_argument("--parity-proof", required=True)
     p_grad.add_argument("--independent-check", required=True)
+    p_grad.add_argument("--independent-check-report", required=True, help="raw independent-check report JSON whose sha256 matches independent_check.report_sha256")
     p_grad.add_argument("--upstream-excluded", default="")
+    p_grad.add_argument("--upstream-updates", default="", help="optional path to upstream-updates.json (defaults to data/evolution/<bump_id>/upstream-updates.json on evo-ref if present)")
     p_grad.add_argument("--floor-bps", type=int, default=DEFAULT_PRESERVATION_FLOOR_BPS)
-    p_grad.add_argument("--allow-override", action="store_true")
+    p_grad.add_argument("--override-json", default="", help="optional path to override.json (or read from evo-ref if present)")
+    p_grad.add_argument("--override-reviews-json", default="", help="GitHub PR reviews JSON authenticating @mikaelbashir14096545 override on exact evo_head_sha")
     p_grad.add_argument("--out", required=True)
 
     p_adv = sub.add_parser("advance", help="Evaluate evolution state JSON and print next state-machine action")
@@ -545,7 +788,21 @@ def main(argv: list[str] | None = None) -> int:
         base_m = read_intake_manifests_from_git(tg, args.base_ref)
         evo_m = read_intake_manifests_from_git(tg, args.evo_ref)
         excl = {x.strip() for x in args.upstream_excluded.split(",") if x.strip()}
-        rep = compute_preservation_and_residuals(base_m, evo_m, upstream_excluded=excl, floor_bps=args.floor_bps)
+        up_updates: dict[str, Any] | None = None
+        if args.upstream_updates:
+            up_updates = json.loads(Path(args.upstream_updates).read_text(encoding="utf-8"))
+        else:
+            raw_up = _git_blob(tg, args.evo_ref, f"data/evolution/{args.bump_id}/upstream-updates.json")
+            if raw_up is not None:
+                up_updates = json.loads(raw_up.decode("utf-8"))
+        rep = compute_preservation_and_residuals(
+            base_m,
+            evo_m,
+            upstream_excluded=excl,
+            floor_bps=args.floor_bps,
+            upstream_updates=up_updates,
+            target_toolchain=args.target_toolchain or None,
+        )
         rep["bump_id"] = args.bump_id
         Path(args.out).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
         print(
@@ -579,12 +836,40 @@ def main(argv: list[str] | None = None) -> int:
         base_m = read_intake_manifests_from_git(tg, args.base_ref)
         evo_m = read_intake_manifests_from_git(tg, args.evo_ref)
         excl = {x.strip() for x in args.upstream_excluded.split(",") if x.strip()}
-        pres = compute_preservation_and_residuals(base_m, evo_m, upstream_excluded=excl, floor_bps=args.floor_bps)
-        tengoku_tree = _git(tg, "rev-parse", f"{args.evo_ref}:Tengoku").strip()
-        intake_tree = _git(tg, "rev-parse", f"{args.evo_ref}:data/intake").strip()
+        up_updates_g: dict[str, Any] | None = None
+        if args.upstream_updates:
+            up_updates_g = json.loads(Path(args.upstream_updates).read_text(encoding="utf-8"))
+        else:
+            raw_up_g = _git_blob(tg, args.evo_ref, f"data/evolution/{args.bump_id}/upstream-updates.json")
+            if raw_up_g is not None:
+                up_updates_g = json.loads(raw_up_g.decode("utf-8"))
+        pres = compute_preservation_and_residuals(
+            base_m,
+            evo_m,
+            upstream_excluded=excl,
+            floor_bps=args.floor_bps,
+            upstream_updates=up_updates_g,
+            target_toolchain=args.target_toolchain,
+        )
+        evo_head = _git(tg, "rev-parse", f"{args.evo_ref}^{{commit}}").strip()
+        tengoku_tree = _git(tg, "rev-parse", f"{evo_head}:Tengoku").strip()
+        intake_tree = _git(tg, "rev-parse", f"{evo_head}:data/intake").strip()
         parity_raw = Path(args.parity_proof).read_bytes()
         parity_doc = json.loads(parity_raw.decode("utf-8"))
         ic_doc = json.loads(Path(args.independent_check).read_text(encoding="utf-8"))
+        ic_report_bytes = Path(args.independent_check_report).read_bytes()
+        override_doc = None
+        if args.override_json:
+            override_doc = json.loads(Path(args.override_json).read_text(encoding="utf-8"))
+        else:
+            raw_ov = _git_blob(tg, evo_head, f"data/evolution/{args.bump_id}/override.json")
+            if raw_ov is not None:
+                override_doc = json.loads(raw_ov.decode("utf-8"))
+        override_reviews = (
+            json.loads(Path(args.override_reviews_json).read_text(encoding="utf-8"))
+            if args.override_reviews_json
+            else None
+        )
         grad = make_graduation_manifest(
             bump_id=args.bump_id,
             target_toolchain=args.target_toolchain,
@@ -593,7 +878,10 @@ def main(argv: list[str] | None = None) -> int:
             parity_doc=parity_doc,
             independent_check=ic_doc,
             preservation_report=pres,
-            allow_override=args.allow_override,
+            evo_head_sha=evo_head,
+            independent_check_report_bytes=ic_report_bytes,
+            override_doc=override_doc,
+            override_reviews=override_reviews,
             parity_artifact_sha256=hashlib.sha256(parity_raw).hexdigest(),
         )
         Path(args.out).write_text(json.dumps(grad, indent=2) + "\n", encoding="utf-8")

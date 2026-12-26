@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 BUMP_ID_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
-KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
@@ -45,7 +45,7 @@ BANNED_ADDED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\b(?:IO|System|Lean\.(?:Elab|Meta|Core|Compiler|Parser|Server|Environment|addDecl|loadDynlib))\b"),
     ),
     ("open IO/System/Lean namespace", re.compile(r"\bopen\b[^\n;]*\b(?:IO|System|Lean)\b")),
-    ("added import line", re.compile(r"(?:^|[;\s])(?:public\s+|meta\s+)?import\s+")),
+    ("added import line", re.compile(r"^\s*(?:public\s+|meta\s+)?import\s+")),
     ("FFI/extern/implemented_by/csimp", re.compile(r"\b(?:extern|implemented_by|loadDynlib|csimp)\b")),
     ("unsafe", re.compile(r"(?:^|[\s(\[])unsafe\b")),
     ("initialize/builtin_initialize", re.compile(r"\b(?:builtin_initialize|initialize)\b")),
@@ -67,6 +67,8 @@ BANNED_ADDED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 SET_OPTION_RE = re.compile(r"\bset_option\s+([A-Za-z0-9_.]+)")
+SET_OPTION_BARE_RE = re.compile(r"\bset_option\b")
+SET_OPTION_LEADING_NAME_RE = re.compile(r"^\s*([A-Za-z0-9_.]+)")
 
 ALLOWED_SET_OPTIONS = frozenset(
     {
@@ -113,20 +115,30 @@ FORBIDDEN_DIFF_HEADERS = (
 )
 
 
-def _strip_inline_lean_comment(line: str) -> str:
+def _strip_inline_lean_comment_and_strings(line: str) -> str:
+    """Strip inline `--` comments and mask double-quoted string literal contents (`"..."` -> `""`)."""
+    out: list[str] = []
     in_str = False
     esc = False
     for idx, ch in enumerate(line):
         if esc:
             esc = False
             continue
-        if ch == "\\" and in_str:
-            esc = True
-        elif ch == '"':
-            in_str = not in_str
-        elif not in_str and ch == "-" and idx + 1 < len(line) and line[idx + 1] == "-":
-            return line[:idx]
-    return line
+        if in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+                out.append('"')
+            continue
+        if ch == '"':
+            in_str = True
+            out.append('"')
+        elif ch == "-" and idx + 1 < len(line) and line[idx + 1] == "-":
+            break
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _is_under_roots(rel: str, allowed_roots: list[str] | None) -> bool:
@@ -188,13 +200,21 @@ def validate_patch_bytes(
     touched: list[str] = []
     in_hunk = False
     pending_old: str | None = None
+    pending_set_option_line: int | None = None
     hunk_count = 0
+
+    def _flush_pending_set_option() -> None:
+        nonlocal pending_set_option_line
+        if pending_set_option_line is not None:
+            errs.append(f"{ctx}:{pending_set_option_line}: incomplete/multiline set_option without allowlisted option name")
+            pending_set_option_line = None
 
     for lineno, line in enumerate(text.splitlines(), start=1):
         for bad_hdr in FORBIDDEN_DIFF_HEADERS:
             if line.startswith(bad_hdr):
                 errs.append(f"{ctx}:{lineno}: forbidden git diff header {bad_hdr!r}")
         if line.startswith("diff --git "):
+            _flush_pending_set_option()
             in_hunk = False
             pending_old = None
             parts = line.split()
@@ -211,6 +231,7 @@ def validate_patch_bytes(
                     errs.append(f"{ctx}:{lineno}: cross-file rename/patch forbidden ({rel_a} != {rel_b})")
             continue
         if line.startswith("--- "):
+            _flush_pending_set_option()
             in_hunk = False
             rel, err = _validate_rel_lean_path(line[4:].strip(), f"{ctx}:{lineno}", allowed_roots)
             if err:
@@ -220,6 +241,7 @@ def validate_patch_bytes(
                 pending_old = rel
             continue
         if line.startswith("+++ "):
+            _flush_pending_set_option()
             in_hunk = False
             rel, err = _validate_rel_lean_path(line[4:].strip(), f"{ctx}:{lineno}", allowed_roots)
             if err:
@@ -233,6 +255,7 @@ def validate_patch_bytes(
             pending_old = None
             continue
         if line.startswith("@@ "):
+            _flush_pending_set_option()
             if not touched:
                 errs.append(f"{ctx}:{lineno}: hunk before file header")
             in_hunk = True
@@ -245,14 +268,35 @@ def validate_patch_bytes(
             continue
         if in_hunk and line.startswith("+"):
             body = line[1:]
-            stripped = _strip_inline_lean_comment(body)
+            stripped = _strip_inline_lean_comment_and_strings(body)
+            if pending_set_option_line is not None and stripped.strip():
+                lead_m = SET_OPTION_LEADING_NAME_RE.match(stripped)
+                if not lead_m or lead_m.group(1) not in ALLOWED_SET_OPTIONS:
+                    opt_label = lead_m.group(1) if lead_m else stripped.strip()[:40]
+                    errs.append(f"{ctx}:{lineno}: disallowed multiline set_option {opt_label!r} in Colab patch")
+                pending_set_option_line = None
             for label, rx in BANNED_ADDED_PATTERNS:
                 if rx.search(stripped):
                     errs.append(f"{ctx}:{lineno}: forbidden Lean construct ({label}) in added line")
+            matched_spans: list[tuple[int, int]] = []
             for opt_m in SET_OPTION_RE.finditer(stripped):
+                matched_spans.append(opt_m.span())
                 opt_name = opt_m.group(1)
                 if opt_name not in ALLOWED_SET_OPTIONS:
                     errs.append(f"{ctx}:{lineno}: disallowed set_option {opt_name!r} in Colab patch")
+            for bare_m in SET_OPTION_BARE_RE.finditer(stripped):
+                if any(s <= bare_m.start() < e for s, e in matched_spans):
+                    continue
+                tail = stripped[bare_m.end() :]
+                if tail.strip() == "":
+                    pending_set_option_line = lineno
+                else:
+                    errs.append(f"{ctx}:{lineno}: malformed or disallowed set_option syntax in Colab patch")
+        elif in_hunk and line.startswith(" "):
+            # Context line after a dangling added `set_option` could bind to an existing non-allowlisted token!
+            _flush_pending_set_option()
+
+    _flush_pending_set_option()
 
     if not touched or hunk_count == 0:
         errs.append(f"{ctx}: patch contains no valid unified diff hunks")
@@ -362,21 +406,41 @@ def validate_patch_drop(
     return touched, meta, errs
 
 
-def _resolve_regular_file_inside(lib_dir: Path, rel: str) -> Path | None:
-    """Resolve `lib_dir / rel` while rejecting any symlink anywhere along the relative path or escaping `lib_dir`."""
+def _resolve_regular_file_inside(lib_dir: Path, rel: str) -> tuple[Path, str] | None:
+    """Resolve `lib_dir / rel` strictly inside `lib_dir`, returning `(real_path, real_rel)`.
+
+    Allows internal `link_srcdir.py` directory symlinks whose resolved target stays strictly inside
+    `lib_dir.resolve()`, while rejecting any symlink/path escaping `lib_dir` or non-regular files.
+    """
     root_real = lib_dir.resolve()
-    cur = root_real
-    for part in Path(rel).parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return None
-    if not cur.is_file():
-        return None
+    cand = root_real.joinpath(*Path(rel).parts)
     try:
-        cur.resolve().relative_to(root_real)
-    except ValueError:
+        real = cand.resolve(strict=True)
+        real_rel = real.relative_to(root_real).as_posix()
+    except (OSError, ValueError):
         return None
-    return cur
+    if not real.is_file() or real.is_symlink():
+        return None
+    parts = Path(real_rel).parts
+    if not real_rel.endswith(".lean") or any(p == ".git" for p in parts) or parts[-1] == "lakefile.lean":
+        return None
+    return real, real_rel
+
+
+def _retarget_single_file_diff(patch_text: str, old_rel: str, new_rel: str) -> str:
+    if old_rel == new_rel:
+        return patch_text
+    out_lines: list[str] = []
+    for line in patch_text.splitlines(keepends=True):
+        if line.startswith(f"diff --git a/{old_rel} b/{old_rel}"):
+            out_lines.append(line.replace(f"a/{old_rel} b/{old_rel}", f"a/{new_rel} b/{new_rel}", 1))
+        elif line.startswith(f"--- a/{old_rel}"):
+            out_lines.append(line.replace(f"--- a/{old_rel}", f"--- a/{new_rel}", 1))
+        elif line.startswith(f"+++ b/{old_rel}"):
+            out_lines.append(line.replace(f"+++ b/{old_rel}", f"+++ b/{new_rel}", 1))
+        else:
+            out_lines.append(line)
+    return "".join(out_lines)
 
 
 def _apply_single_file_diff(lib_dir: Path, patch_text: str) -> tuple[bool, str]:
@@ -449,17 +513,19 @@ def apply_monotonic_rescue(
         if rel not in baseline_failed_files:
             skipped_unlisted.append(rel)
             continue
-        target = _resolve_regular_file_inside(lib_dir, rel)
-        if target is None:
+        resolved = _resolve_regular_file_inside(lib_dir, rel)
+        if resolved is None:
             failed_apply[rel] = "missing file or symlink/path escape refused"
             continue
+        target, real_rel = resolved
         file_patch = per_file.get(rel)
         if not file_patch:
             failed_apply[rel] = "no hunks parsed for file"
             continue
+        file_patch = _retarget_single_file_diff(file_patch, rel, real_rel)
         orig_bytes = target.read_bytes()
         before_hex = hashlib.sha256(orig_bytes).hexdigest()
-        ok, msg = _apply_single_file_diff(lib_dir, file_patch)
+        ok, msg = _apply_single_file_diff(lib_dir.resolve(), file_patch)
         if not ok:
             target.write_bytes(orig_bytes)
             failed_apply[rel] = msg

@@ -21,6 +21,11 @@ on:
         required: false
         default: "main"
         type: string
+      tengoku_repo:
+        description: "Tengoku repository to verify tools from (competemath/tengoku or competemath/tengoku-sandbox)"
+        required: false
+        default: "competemath/tengoku"
+        type: string
 
 permissions: {}
 
@@ -42,23 +47,29 @@ jobs:
       BUMP_ID: ${{ inputs.bump_id }}
       TOOLCHAIN: ${{ inputs.toolchain }}
       TENGOKU_REF: ${{ inputs.tengoku_ref || 'main' }}
+      TENGOKU_REPO: ${{ inputs.tengoku_repo || 'competemath/tengoku' }}
     steps:
       - name: Validate inputs
         run: |
           [[ "$BUMP_ID" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid bump_id: $BUMP_ID"; exit 1; }
           [[ "$TOOLCHAIN" =~ ^leanprover/lean4:v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid toolchain: $TOOLCHAIN"; exit 1; }
-          [[ "$TENGOKU_REF" =~ ^[A-Za-z0-9._/-]{1,120}$ ]] || { echo "::error::invalid tengoku_ref: $TENGOKU_REF"; exit 1; }
+          [[ "$TOOLCHAIN" == "leanprover/lean4:$BUMP_ID" ]] || { echo "::error::bump_id and toolchain must name the same release"; exit 1; }
+          [[ "$TENGOKU_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$ ]] || { echo "::error::invalid tengoku_ref: $TENGOKU_REF"; exit 1; }
+          case "$TENGOKU_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid tengoku_repo: $TENGOKU_REPO"; exit 1 ;;
+          esac
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: emissary
           persist-credentials: false
       - name: Checkout competemath/tengoku tool sources
         run: |
-          git clone -q --filter=blob:none --no-checkout https://github.com/competemath/tengoku tengoku
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku
           git -C tengoku sparse-checkout set --no-cone \
             /TengokuAxioms.lean /TengokuExtract.lean /TengokuIsnad.lean /TengokuLeak.lean \
             /tools/CommandKeywords.lean /tools/splitcheck/
-          git -C tengoku fetch -q --no-tags --depth=1 origin "$TENGOKU_REF"
+          git -C tengoku fetch -q --no-tags --depth=1 origin -- "$TENGOKU_REF"
           git -C tengoku checkout -q FETCH_HEAD
           TENGOKU_COMMIT="$(git -C tengoku rev-parse HEAD)"
           echo "TENGOKU_COMMIT=$TENGOKU_COMMIT" >> "$GITHUB_ENV"

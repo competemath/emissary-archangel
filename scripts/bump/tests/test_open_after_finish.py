@@ -111,7 +111,13 @@ class OpenAfterFinish(unittest.TestCase):
         for name in ("target", "dry_run", "keys"):
             self.assertIn(name, inputs)
         self.assertEqual(inputs["keys"].get("default", ""), "")  # no keys: every library with a finished bundle
-        self.assertEqual(d["concurrency"], {"group": "intake-open", "cancel-in-progress": False})
+        self.assertEqual(
+            d["concurrency"],
+            {
+                "group": "intake-open-${{ inputs.target || 'competemath/tengoku' }}-${{ inputs.base_branch || 'main' }}",
+                "cancel-in-progress": False,
+            },
+        )
 
 
 if __name__ == "__main__":

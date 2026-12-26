@@ -645,11 +645,21 @@ class TestCannonPoll(unittest.TestCase):
         self.assertIn("target_toolchain=leanprover/lean4:v4.37.1", cmd)
         self.assertIn("preservation_floor_bps=9999", cmd)
 
-        # Channel 1 fails closed when tengoku main toolchain lookup failed (None / empty)
-        world["tengoku_main_toolchain"] = None
-        dec_missing_tc = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
-        self.assertFalse(dec_missing_tc.fire)
-        self.assertFalse(next(v for v in dec_missing_tc.votes if v.channel == "ch1_tengoku_main").go)
+        # Channel 1 fails closed when tengoku main toolchain lookup failed (None / empty / malformed "unknown")
+        for bad_tc in (None, "", "unknown"):
+            world["tengoku_main_toolchain"] = bad_tc
+            dec_missing_tc = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+            self.assertFalse(dec_missing_tc.fire)
+            self.assertFalse(next(v for v in dec_missing_tc.votes if v.channel == "ch1_tengoku_main").go)
+
+        # Sandbox target checks tengoku_sandbox_toolchain rather than prod tengoku_main_toolchain
+        world["tengoku_main_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        world["tengoku_sandbox_toolchain"] = "leanprover/lean4:v4.37.1"
+        intake_sb = json.loads(json.dumps(intake))
+        intake_sb["sources"]["tengoku-self"]["target"] = "sandbox"
+        dec_sb_done = self._decision_for(cp.evaluate_poll(intake_sb, world), "tengoku-self")
+        self.assertFalse(dec_sb_done.fire)
+        self.assertFalse(next(v for v in dec_sb_done.votes if v.channel == "ch1_tengoku_main").go)
 
         # Channel 1 vetoes once tengoku main is already on v4.37.1
         world["tengoku_main_toolchain"] = "leanprover/lean4:v4.37.1"
@@ -657,9 +667,39 @@ class TestCannonPoll(unittest.TestCase):
         self.assertFalse(dec_done.fire)
         self.assertFalse(next(v for v in dec_done.votes if v.channel == "ch1_tengoku_main").go)
 
-        # Floor < 9999 without override_reason is vetoed by Channel 5
+        # Channel 3 duplicate-run guard vetoes when an evolution-controller run is already active for tengoku-self
         world["tengoku_main_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        world["active_runs"] = [{"databaseId": 999, "displayTitle": "evolution-controller tengoku-self v4.37.1", "workflowName": "evolution-controller"}]
+        dec_dup = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+        self.assertFalse(dec_dup.fire)
+        self.assertFalse(next(v for v in dec_dup.votes if v.channel == "ch3_runner_and_budget").go)
+        world["active_runs"] = []
+
+        # Channel 5 vetoes mismatched target_toolchain vs target_mathlib
+        intake_mm = json.loads(json.dumps(intake))
+        intake_mm["sources"]["tengoku-self"]["target_toolchain"] = "leanprover/lean4:v4.36.0"
+        dec_mm = self._decision_for(cp.evaluate_poll(intake_mm, world), "tengoku-self")
+        self.assertFalse(dec_mm.fire)
+        self.assertFalse(next(v for v in dec_mm.votes if v.channel == "ch5_registration_and_caps").go)
+
+        # Channel 5 vetoes non-boolean allow_colab_patches (e.g. string "false")
+        intake_str_bool = json.loads(json.dumps(intake))
+        intake_str_bool["sources"]["tengoku-self"]["allow_colab_patches"] = "false"
+        dec_sb_bool = self._decision_for(cp.evaluate_poll(intake_str_bool, world), "tengoku-self")
+        self.assertFalse(dec_sb_bool.fire)
+        self.assertFalse(next(v for v in dec_sb_bool.votes if v.channel == "ch5_registration_and_caps").go)
+
+        # Channel 5 forwards validated upstream_updated_libs into evolution-controller dispatch
+        intake_up = json.loads(json.dumps(intake))
+        intake_up["sources"]["tengoku-self"]["upstream_updated_libs"] = ["pfr", "flt-anthropic"]
+        dec_up = self._decision_for(cp.evaluate_poll(intake_up, world), "tengoku-self")
+        self.assertTrue(dec_up.fire, dec_up.votes)
+        cmd_up = cp.build_dispatch_command(dec_up, intake_up, workflow_inputs=world["workflow_inputs"])
+        self.assertIn("upstream_updated_libs=flt-anthropic,pfr", cmd_up)
+
+        # Floor < 9999 MUST be vetoed by Channel 5 even with arbitrary override_reason text in untrusted dead-drop
         intake["sources"]["tengoku-self"]["preservation_floor_bps"] = 9900
+        intake["sources"]["tengoku-self"]["override_reason"] = "untrusted attacker text longer than twenty chars"
         dec_low = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
         self.assertFalse(dec_low.fire)
         self.assertFalse(next(v for v in dec_low.votes if v.channel == "ch5_registration_and_caps").go)

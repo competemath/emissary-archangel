@@ -7,12 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       since: { description: "When the opener run that started this wait began (ISO 8601, UTC): a part merged after it counts as a change", required: false, default: "" }
+      base_branch: { description: "Target branch in target repository (main or evolution/v4.XX.Y)", required: false, default: "main" }
 
 permissions: {}
 
 concurrency:
-  group: intake-next
-  cancel-in-progress: false  # one waits, at most one more is pending: GitHub keeps the newest pending run
+  group: intake-next-${{ inputs.base_branch || 'main' }}
+  cancel-in-progress: false  # one waits, at most one more is pending per lane: GitHub keeps the newest pending run
 
 defaults:
   run:
@@ -27,8 +28,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       SINCE: ${{ inputs.since }}
+      BASE_BRANCH: ${{ inputs.base_branch || 'main' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { filter: "blob:none", sparse-checkout: "scripts/bump", persist-credentials: false }
       - name: Wait for an open intake pull request to merge, then start the opener
-        run: python3 scripts/bump/intake_next.py --target competemath/tengoku --deadline-min 330 --since "$SINCE"
+        run: |
+          if [ "$BASE_BRANCH" != "main" ]; then
+            [[ "$BASE_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid base_branch: $BASE_BRANCH"; exit 1; }
+          fi
+          python3 scripts/bump/intake_next.py --target competemath/tengoku --deadline-min 330 --since "$SINCE" --base-branch "$BASE_BRANCH"

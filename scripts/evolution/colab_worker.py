@@ -425,6 +425,13 @@ def run_repair_residuals(args: argparse.Namespace) -> int:
 
 
 def run_parity_check(args: argparse.Namespace) -> int:
+    if not args.tengoku_dir:
+        raise SystemExit("parity-check requires --tengoku-dir pointing to a competemath/tengoku checkout")
+    tg_dir = Path(args.tengoku_dir).resolve()
+    em_sha = _sh(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
+    tg_sha = _sh(["git", "rev-parse", "HEAD"], cwd=tg_dir).stdout.strip()
+    if not safe_patch.SHA_RE.fullmatch(em_sha) or not safe_patch.SHA_RE.fullmatch(tg_sha):
+        raise SystemExit(f"could not resolve 40-hex commit SHAs (emissary={em_sha!r}, tengoku={tg_sha!r})")
     cmd = [
         sys.executable,
         str(HERE / "parity_proof.py"),
@@ -432,11 +439,15 @@ def run_parity_check(args: argparse.Namespace) -> int:
         args.toolchain,
         "--bump-id",
         args.bump_id,
+        "--tengoku-dir",
+        str(tg_dir),
+        "--emissary-commit",
+        em_sha,
+        "--tengoku-commit",
+        tg_sha,
         "--out",
         args.out,
     ]
-    if args.tengoku_dir:
-        cmd.extend(["--tengoku-dir", args.tengoku_dir])
     return subprocess.run(cmd, env=_scrubbed_env(), check=False).returncode
 
 

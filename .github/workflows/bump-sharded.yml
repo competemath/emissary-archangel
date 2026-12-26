@@ -3,7 +3,7 @@
 # dependency-closed shards (a module goes to the shard that already builds most of what it imports); the merge unions what every shard
 # found passed and prunes the library once.
 name: bump-sharded
-run-name: bump-sharded ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}
+run-name: bump-sharded ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}${{ startsWith(inputs.tengoku_ref, 'evolution/') && format(' [{0}]', inputs.tengoku_ref) || '' }}
 on:
   workflow_dispatch:
     inputs:
@@ -49,7 +49,8 @@ jobs:
       swap_gb: ${{ steps.heavy.outputs.swap_gb }}
       build_timeout_min: ${{ steps.heavy.outputs.build_timeout_min }}
       frugal_fallback: ${{ steps.heavy.outputs.frugal_fallback }}
-      target_branch: ${{ steps.heavy.outputs.target_branch }}
+      target_branch: ${{ steps.heavy.outputs.target_branch || 'main' }}
+      target_repo: ${{ steps.heavy.outputs.target_repo || 'competemath/tengoku' }}
       colab_patch: ${{ steps.heavy.outputs.colab_patch }}
     steps:
       - name: This repository (scripts, the library's setup) and tengoku's entries for it
@@ -57,7 +58,13 @@ jobs:
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
           git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
           git -C emissary checkout -q "$GITHUB_SHA"
-          git clone -q --filter=blob:none --no-checkout https://github.com/competemath/tengoku tengoku
+          target_repo=$(python3 emissary/scripts/bump/plan_inputs.py heavy "$HEAVY" | awk -F= '$1=="target_repo"{print $2}')
+          target_repo="${target_repo:-competemath/tengoku}"
+          case "$target_repo" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid target_repo: $target_repo"; exit 1 ;;
+          esac
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$target_repo" tengoku
           git -C tengoku sparse-checkout set --no-cone $(python3 emissary/scripts/bump/tentative_files.py sparse emissary/sources.json "$KEY")
           # TENGOKU_REF: a branch of the tree repository that holds the records of a library whose PR is not merged yet (empty: main)
           ref=${TENGOKU_REF:+origin/$TENGOKU_REF}; git -C tengoku checkout -q "${ref:-main}"
@@ -66,7 +73,10 @@ jobs:
       - name: A library in the tree is cut from the tree
         working-directory: emissary
         env: { FROM_TREE: "${{ inputs.from_tree }}", PARTS: "${{ inputs.parts }}" }
-        run: git -C ../tengoku ls-tree -r --name-only main -- "data/intake/$KEY" | python3 scripts/bump/in_tree.py --key "$KEY" --from-tree "$FROM_TREE" --parts "$PARTS"
+        run: |
+          ref=main
+          case "${TENGOKU_REF:-}" in evolution/*) ref="origin/$TENGOKU_REF" ;; esac
+          git -C ../tengoku ls-tree -r --name-only "$ref" -- "data/intake/$KEY" | python3 scripts/bump/in_tree.py --key "$KEY" --from-tree "$FROM_TREE" --parts "$PARTS"
       - name: The heavy settings (swap, build timeout, only these modules), checked
         id: heavy
         working-directory: emissary
@@ -156,6 +166,7 @@ jobs:
       build_timeout_min: ${{ needs.plan.outputs.build_timeout_min }}
       frugal_fallback: ${{ needs.plan.outputs.frugal_fallback || 'off' }}
       colab_patch: ${{ needs.plan.outputs.colab_patch || '' }}
+      tengoku_repo: ${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}
     permissions: { contents: read, actions: read }  # bump-shard.yml asks for it for a build-once; a plain bump's shards never use it
   # A shard killed for memory: the whole plan again with swap, once (rerun_killed.py). A run that already has `heavy`, or is a resume, never starts another.
   rerun-with-swap:
@@ -181,7 +192,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     permissions: { contents: read, actions: read }  # actions: read = the shard artifacts of an earlier run (recut)
-    env: { KEY: "${{ inputs.key }}", TOOLCHAIN: "${{ inputs.toolchain }}", DROP: "${{ inputs.drop }}", SCOPE: "${{ inputs.scope }}", VERIFY: "${{ inputs.verify }}", VERIFY_MODES: "${{ inputs.verify_modes }}", DUPS: "${{ inputs.dups }}", IMPORTS: "${{ inputs.imports }}" }
+    env: { KEY: "${{ inputs.key }}", TOOLCHAIN: "${{ inputs.toolchain }}", DROP: "${{ inputs.drop }}", SCOPE: "${{ inputs.scope }}", VERIFY: "${{ inputs.verify }}", VERIFY_MODES: "${{ inputs.verify_modes }}", DUPS: "${{ inputs.dups }}", IMPORTS: "${{ inputs.imports }}", TENGOKU_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}" }
     outputs:
       modes: ${{ steps.draft.outputs.modes }}
       swap_gb: ${{ steps.built.outputs.swap_gb }}
@@ -242,9 +253,13 @@ jobs:
           python3 emissary/scripts/bump/shard_pack.py complete --shards shards --key "$KEY" --planned "$PLANNED"
       - name: The record names the tree already has (tengoku data files, read as text and never run)
         run: |
-          git clone -q --filter=blob:none --no-checkout https://github.com/competemath/tengoku tengoku
+          case "$TENGOKU_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
+          esac
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku
           git -C tengoku sparse-checkout set --no-cone "/data/trusted/" "/data/intake/" "/Tengoku/" "!/Tengoku/Seed/"
-          git -C tengoku checkout -q main
+          git -C tengoku checkout -q "$TARGET_BRANCH"
           python3 emissary/scripts/bump/tree_names.py --root tengoku --lib "$KEY" --out tree-names.txt --decls-out tree-decls.txt
       - name: Merge the shards and cut the bundle
         working-directory: emissary
@@ -290,7 +305,7 @@ jobs:
   # modules copied in, `lake build` of every one of them. The modules that fail (and what imports them) are dropped by `finish`. This job compiles the library's code, so it
   # holds nothing: read-only token, no signing identity, and the one token it ever sees (the cache download) is only in that step's environment.
   verify:
-    needs: compose
+    needs: [plan, compose]
     if: ${{ !cancelled() && needs.compose.result == 'success' && needs.compose.outputs.modes != '[]' }}
     strategy:
       fail-fast: false
@@ -298,7 +313,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 355
     permissions: { contents: read }
-    env: { KEY: "${{ inputs.key }}", MODE: "${{ matrix.mode }}", VERIFY_PARTIAL: "${{ inputs.verify_partial }}", DUPS: "${{ inputs.dups }}", FORK_IDENTICAL: "${{ inputs.fork_identical }}", SWAP_GB: "${{ needs.compose.outputs.swap_gb }}" }
+    env: { KEY: "${{ inputs.key }}", MODE: "${{ matrix.mode }}", VERIFY_PARTIAL: "${{ inputs.verify_partial }}", DUPS: "${{ inputs.dups }}", FORK_IDENTICAL: "${{ inputs.fork_identical }}", TENGOKU_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}", SWAP_GB: "${{ needs.compose.outputs.swap_gb }}" }
     steps:
       # the copies-of-tree-modules steps spend what is left of the job after the steps that must still run (axiom check 15, clash scan 20, whole-tree import 50, verdict and upload 25: 110 minutes)
       - name: The clock
@@ -333,7 +348,11 @@ jobs:
       - name: The tree, seeded from the newest published cache (verified), as the merge queue seeds it
         env: { GH_TOKEN: "${{ github.token }}", TENGOKU_VERIFY: require, TENGOKU_TOPUPS: "1" }
         run: |
-          git clone -q --filter=blob:none https://github.com/competemath/tengoku tree
+          case "$TENGOKU_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
+          esac
+          git clone -q --filter=blob:none -b "$TARGET_BRANCH" "https://github.com/$TENGOKU_REPO" tree
           mkdir -p out
           echo "tree: $(git -C tree rev-parse HEAD)" | tee out/tree-sha.txt
           cd tree && scripts/cache.sh get 2>&1 | tail -3
@@ -804,7 +823,7 @@ jobs:
   # a rehearsal of this workflow elsewhere (the sandbox campaign) must never open pull requests in the tree.
   open:
     needs: [finish]
-    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && !contains(inputs.heavy, 'target_branch=evolution/') && !contains(inputs.heavy, 'target_repo=competemath/tengoku-sandbox') && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: { actions: write }  # workflow_dispatch of intake-open.yml, nothing else
@@ -814,3 +833,25 @@ jobs:
         run: |
           gh workflow run intake-open.yml -R "$GITHUB_REPOSITORY" --ref main -f target=competemath/tengoku -f dry_run=false
           echo "::notice::the opener was started (intake-open.yml, every library with a finished bundle): this run's pull requests open in a few minutes"
+  open-evolution:
+    needs: [plan, finish]
+    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && ((needs.plan.outputs.target_branch != '' && needs.plan.outputs.target_branch != 'main') || (needs.plan.outputs.target_repo != '' && needs.plan.outputs.target_repo != 'competemath/tengoku')) && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: { actions: write }
+    env:
+      GH_TOKEN: "${{ github.token }}"
+      TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}"
+      TARGET_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}"
+    steps:
+      - name: Start the opener for the evolution branch
+        run: |
+          case "$TARGET_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid target_repo: $TARGET_REPO"; exit 1 ;;
+          esac
+          if [ "$TARGET_BRANCH" != "main" ]; then
+            [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_branch: $TARGET_BRANCH"; exit 1; }
+          fi
+          gh workflow run intake-open.yml -R "$GITHUB_REPOSITORY" --ref main -f target="$TARGET_REPO" -f base_branch="$TARGET_BRANCH" -f dry_run=false
+          echo "::notice::the opener was started for $TARGET_REPO ($TARGET_BRANCH)"

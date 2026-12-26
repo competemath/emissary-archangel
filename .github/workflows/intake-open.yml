@@ -18,7 +18,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: intake-open
+  group: intake-open-${{ inputs.target || 'competemath/tengoku' }}-${{ inputs.base_branch || 'main' }}
   cancel-in-progress: false
 
 defaults:
@@ -83,8 +83,12 @@ jobs:
     permissions: { actions: write }  # workflow_dispatch of intake-next.yml, nothing else
     env:
       GH_TOKEN: ${{ github.token }}
+      BASE_BRANCH: ${{ inputs.base_branch || 'main' }}
     steps:
       - name: Wait for the next merge (intake-next.yml)
         run: |
+          if [ "$BASE_BRANCH" != "main" ]; then
+            [[ "$BASE_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid base_branch: $BASE_BRANCH"; exit 1; }
+          fi
           since=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)  # this run's start: a part merged after the opener looked still counts
-          gh workflow run intake-next.yml -R "$GITHUB_REPOSITORY" --ref main -f since="$since"
+          gh workflow run intake-next.yml -R "$GITHUB_REPOSITORY" --ref main -f since="$since" -f base_branch="$BASE_BRANCH"
