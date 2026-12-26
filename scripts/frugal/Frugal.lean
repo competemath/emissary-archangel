@@ -816,7 +816,7 @@ def mkStmtDef (p : Expr) : TermElabM (Option Expr) := do
   let value ← instantiateMVars (← mkLambdaFVars fvars p (usedLetOnly := false))
   if type.hasMVar || type.hasFVar || value.hasMVar || value.hasFVar then return none
   -- the piece is kept only here (the statement holds its name), so store it with equal sub-terms once
-  let value := if (← stmtShare.get) then ShareCommon.shareCommon' value else value
+  let value := if (← stmtShare.get) then ShareCommon.shareCommon value else value
   let us := (collectLevelParams (collectLevelParams {} type) value).params.toList
   let some declName ← getDeclName? | return none
   let env ← getEnv
@@ -966,8 +966,24 @@ unsafe def termScope : TermElab := fun stx expectedType? => do
               throwInterruptException
     return e
 
+local syntax (name := frugalIfConst) "frugal_if_const " ident " then " command " else " command : command
+@[command_elab frugalIfConst] private def elabFrugalIfConst : Command.CommandElab
+  | `(frugal_if_const $c:ident then $t:command else $e:command) => do
+    if (← getEnv).contains c.getId then Command.elabCommand t else Command.elabCommand e
+  | _ => throwUnsupportedSyntax
+
 open Lean.Elab.Term in
-/-- Puts `termScope` in front of every built-in term elaborator. -/
+frugal_if_const Lean.KeyedDeclsAttribute.builtinsRef then
+/-- Puts `termScope` in front of every built-in term elaborator (Lean >= v4.38). -/
+unsafe def installTermScope : IO Unit := do
+  let entries ← termElabAttribute.builtinsRef.get
+  let mut seen : NameSet := {}
+  for e in entries do
+    if !seen.contains e.key then
+      seen := seen.insert e.key
+      KeyedDeclsAttribute.addBuiltin termElabAttribute e.key `Frugal.termScope termScope
+else
+/-- Puts `termScope` in front of every built-in term elaborator (Lean <= v4.37). -/
 unsafe def installTermScope : IO Unit := do
   let table ← termElabAttribute.tableRef.get
   let kinds := table.fold (init := #[]) fun acc k _ => acc.push k

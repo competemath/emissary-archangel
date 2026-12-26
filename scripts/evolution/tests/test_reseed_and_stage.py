@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Unit tests for reseed_tengoku.py, stage_from_tengoku.py, and v4.38 warrant/parity wiring."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+import controller
+import parity_proof
+import reseed_tengoku
+import stage_from_tengoku
+
+
+class TestReseedTengoku(unittest.TestCase):
+    def test_extract_lean_exe_tail_and_strip_non_module(self) -> None:
+        lake = (
+            'name = "tengoku"\n[[lean_lib]]\nname = "Tengoku"\n\n'
+            '# Extractor\n[[lean_exe]]\nname = "tengoku-extract"\nroot = "TengokuExtract"\n'
+            '# Isnad\n[[lean_exe]]\nname = "tengoku-isnad"\nroot = "TengokuIsnad"\n'
+        )
+        tail = reseed_tengoku.extract_lean_exe_tail(lake)
+        self.assertTrue(tail.startswith("# Extractor\n[[lean_exe]]"))
+        self.assertIn("tengoku-isnad", tail)
+
+        root_src = "module\npublic import Tengoku.Seed.Std\npublic import Tengoku.EquationalTheories\nset_option a false\n"
+        cleaned = reseed_tengoku.strip_non_module_imports(root_src)
+        self.assertNotIn("EquationalTheories", cleaned)
+        self.assertIn("public import Tengoku.Seed.Std", cleaned)
+
+    def test_filter_all_lean_preserves_non_intake(self) -> None:
+        all_src = (
+            "-- header\n"
+            "import Tengoku\n"
+            "import Tengoku.EquationalTheories\n"
+            "import Tengoku.AlphaLib\n"
+            "import Tengoku.BetaLib\n"
+        )
+        filtered = reseed_tengoku.filter_all_lean(all_src, {"AlphaLib", "BetaLib"})
+        self.assertEqual(
+            filtered, "-- header\nimport Tengoku\nimport Tengoku.EquationalTheories\n"
+        )
+
+    def test_reseed_end_to_end_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tg = root / "tengoku"
+            (tg / "scripts").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed").mkdir(parents=True)
+            (tg / "Tengoku" / "AlphaLib").mkdir(parents=True)
+            (tg / "Tengoku" / "EquationalTheories").mkdir(parents=True)
+            (tg / "data" / "intake" / "alpha-lib").mkdir(parents=True)
+            (tg / "widget" / "src").mkdir(parents=True)
+            (tg / "widget" / "src" / "old.dsl").write_text("old\n", encoding="utf-8")
+            (tg / "Tengoku" / "AlphaLib.lean").write_text(
+                "import Tengoku\n", encoding="utf-8"
+            )
+            (tg / "Tengoku" / "AlphaLib" / "Mod.lean").write_text(
+                "theorem t : True := trivial\n", encoding="utf-8"
+            )
+            (tg / "data" / "intake" / "alpha-lib" / "manifest.jsonl").write_text(
+                '{"name":"t"}\n', encoding="utf-8"
+            )
+            (tg / "Tengoku" / "EquationalTheories.lean").write_text(
+                "import Tengoku\n", encoding="utf-8"
+            )
+            (tg / "Tengoku" / "All.lean").write_text(
+                "-- Everything\nimport Tengoku\nimport Tengoku.EquationalTheories\nimport Tengoku.AlphaLib\n",
+                encoding="utf-8",
+            )
+            (tg / "lakefile.toml").write_text(
+                'name = "tengoku"\n[[lean_lib]]\nname = "Tengoku"\n\n# Tool\n[[lean_exe]]\nname = "tengoku-isnad"\nroot = "TengokuIsnad"\n',
+                encoding="utf-8",
+            )
+            # Stub seed.py simulating tengoku/scripts/seed.py side effects (overwriting lakefile.toml, adding public import EquationalTheories)
+            (tg / "scripts" / "seed.py").write_text(
+                "import argparse\nfrom pathlib import Path\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--from', dest='src', required=True)\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--manifest', default=None)\n"
+                "a = ap.parse_args()\n"
+                "out = Path(a.out)\n"
+                "(out / 'Tengoku' / 'Seed' / 'Fresh.lean').write_text('theorem fresh : True := trivial\\n')\n"
+                "(out / 'Tengoku.lean').write_text('module\\npublic import Tengoku.Seed.Fresh\\npublic import Tengoku.EquationalTheories\\n')\n"
+                "(out / 'lakefile.toml').write_text('name = \"tengoku\"\\n[[lean_lib]]\\nname = \"Tengoku\"\\n')\n"
+                "(out / 'SEED.md').write_text('# Seed\\n')\n",
+                encoding="utf-8",
+            )
+            pkgs = root / "stage" / ".lake" / "packages"
+            (pkgs / "mathlib").mkdir(parents=True)
+            seed_manifest = root / "seed.json"
+            seed_manifest.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "bump_id": "v4.38.0-rc2",
+                        "baseline_intake_counts": {"alpha-lib": 1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            summary = reseed_tengoku.reseed_tengoku(
+                bump_id="v4.38.0-rc2",
+                target_toolchain="leanprover/lean4:v4.38.0-rc2",
+                tengoku_dir=tg,
+                seed_manifest_path=seed_manifest,
+                packages_dir=pkgs,
+            )
+            self.assertTrue(summary["preserved_lean_exe"])
+            self.assertTrue(summary["removed_widget"])
+            self.assertEqual(summary["cleared_intake_libraries"], 1)
+            self.assertIn(
+                "tengoku-isnad", (tg / "lakefile.toml").read_text(encoding="utf-8")
+            )
+            self.assertNotIn(
+                "EquationalTheories", (tg / "Tengoku.lean").read_text(encoding="utf-8")
+            )
+            self.assertFalse((tg / "widget").exists())
+            self.assertFalse((tg / "Tengoku" / "AlphaLib").exists())
+            self.assertFalse((tg / "data" / "intake" / "alpha-lib").exists())
+            self.assertTrue((tg / "Tengoku" / "EquationalTheories.lean").is_file())
+            self.assertEqual(
+                (tg / "Tengoku" / "All.lean").read_text(encoding="utf-8"),
+                "-- Everything\nimport Tengoku\nimport Tengoku.EquationalTheories\n",
+            )
+            self.assertEqual(
+                (tg / "lean-toolchain").read_text(encoding="utf-8"),
+                "leanprover/lean4:v4.38.0-rc2\n",
+            )
+            self.assertTrue(
+                (tg / "data" / "evolution" / "v4.38.0-rc2" / "seed.json").is_file()
+            )
+
+
+class TestStageFromTengoku(unittest.TestCase):
+    def test_inverse_rewrite_source(self) -> None:
+        src = (
+            "import Tengoku\n"
+            "import Tengoku.Seed.Data.Nat.Basic\n"
+            "import Tengoku.Seed.Std.Data.List\n"
+            "import Tengoku.Seed.Tactic.Aesop\n"
+            "import Tengoku.Seed.Meta.Qq\n"
+            "import Tengoku.Hellingerrepolean4.Hellinger.BentSmall\n"
+            "public import Tengoku.Seed.Widgets.Component.Basic\n"
+            "/-- doc\n"
+            "@isnad1 id=foo from=translated src=- shape=1 vocab=2\n"
+            "-/\n"
+            "theorem t : True := trivial\n"
+        )
+        out = stage_from_tengoku.inverse_rewrite_source(src, "Hellingerrepolean4")
+        self.assertIn("import Mathlib\n", out)
+        self.assertIn("import Mathlib.Data.Nat.Basic\n", out)
+        self.assertIn("import Batteries.Data.List\n", out)
+        self.assertIn("import Aesop\n", out)
+        self.assertIn("import Qq\n", out)
+        self.assertIn("import Hellinger.BentSmall\n", out)
+        self.assertIn("public import ProofWidgets.Component.Basic\n", out)
+        self.assertNotIn("@isnad1", out)
+
+    def test_stage_from_local_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tg = root / "tg"
+            tg.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tg, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=tg, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=tg, check=True)
+            (tg / "lean-toolchain").write_text(
+                "leanprover/lean4:v4.34.0-rc2\n", encoding="utf-8"
+            )
+            mod_dir = tg / "Tengoku" / "Hellingerrepolean4" / "Hellinger"
+            mod_dir.mkdir(parents=True)
+            (tg / "Tengoku" / "Hellingerrepolean4" / "Deps.lean").write_text(
+                "-- marker\n", encoding="utf-8"
+            )
+            (mod_dir / "Basic.lean").write_text(
+                "import Tengoku.Seed.Algebra.Ring.Basic\nimport Tengoku.Hellingerrepolean4.Hellinger.Sub\n",
+                encoding="utf-8",
+            )
+            (mod_dir / "Sub.lean").write_text(
+                "import Tengoku\ntheorem s : True := trivial\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "-A"], cwd=tg, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tg, check=True)
+
+            out = root / "staged"
+            info = stage_from_tengoku.stage_from_local_tengoku(
+                key="hellingerrepolean4",
+                roots=["Hellinger"],
+                tengoku_dir=tg,
+                tengoku_ref="main",
+                out_dir=out,
+            )
+            self.assertEqual(info["modules_staged"], 2)
+            self.assertFalse((out / "Deps.lean").exists())
+            self.assertIn(
+                "import Mathlib.Algebra.Ring.Basic",
+                (out / "Hellinger" / "Basic.lean").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "import Hellinger.Sub",
+                (out / "Hellinger" / "Basic.lean").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "import Hellinger.Basic",
+                (out / "Hellinger.lean").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                'rev = "v4.34.0-rc2"',
+                (out / "lakefile.toml").read_text(encoding="utf-8"),
+            )
+
+
+class TestV438Wiring(unittest.TestCase):
+    def test_parity_proof_v438_lean4export_pin(self) -> None:
+        self.assertEqual(
+            parity_proof.LEAN4EXPORT_PINS["v4.38"],
+            "cd26dd8cde59abdaac66874e05bbfd4131d8452b",
+        )
+
+    def test_controller_accepts_warrant_independent_check_report(self) -> None:
+        rep = {
+            "warrant": {
+                "repo": "https://github.com/competemath/warrant",
+                "commit": "a" * 40,
+                "declarations_checked": 68493,
+                "errors": 0,
+            },
+            "shards": [{"shard": 0, "declarations_checked": 68493}],
+            "axiom_scan": {
+                "passed": True,
+                "failures": [],
+                "resting_on_other_axioms": {},
+                "trusted_records": {
+                    "total": 100,
+                    "in_export": 100,
+                    "resting_only_on_standard_axioms": 100,
+                    "resting_on_more": [],
+                    "missing_from_compiled_libraries": [],
+                    "intake_not_under_manifest_name": [],
+                    "not_in_export_libraries_not_compiled": {},
+                },
+            },
+        }
+        summary, errs = controller.extract_independent_check_summary(rep)
+        self.assertEqual(errs, [])
+        self.assertEqual(summary["mode"], "splitcheck")
+        self.assertEqual(summary["verdict"], "PASS")
+
+
+if __name__ == "__main__":
+    unittest.main()

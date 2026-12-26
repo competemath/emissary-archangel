@@ -44,13 +44,28 @@ EOF
   rm -rf "$td"
 }
 
+LEANCHECKER_EXPORT_ONLY=0
+_lc_help=$("$LEAN_BIN/leanchecker" --help 2>&1 || true)
+case "$_lc_help" in
+  *--from-export*) LEANCHECKER_EXPORT_ONLY=1 ;;
+esac
+
+run_leanchecker() {
+  local mod=$1
+  if [ "$LEANCHECKER_EXPORT_ONLY" -eq 1 ]; then
+    "$LEAN_BIN/lean" --run "$TESTS/ReplayCheck.lean" "$mod"
+  else
+    "$LEAN_BIN/leanchecker" "$mod"
+  fi
+}
+
 check_leanchecker() {
   local ol=$1 mod=$2
   local td
   td=$(mktemp -d "$WORK/lc.XXXXXX")
   mkdir -p "$td/lib"
   cp "$ol" "$td/lib/${mod}.olean"
-  (cd "$td" && LEAN_PATH="$td/lib" "$LEAN_BIN/leanchecker" "$mod" > /dev/null 2>&1)
+  (cd "$td" && LEAN_PATH="$td/lib" run_leanchecker "$mod" > /dev/null 2>&1)
   rm -rf "$td"
 }
 
@@ -499,7 +514,11 @@ sha_b_after=$(sha256sum "$PROJ/.lake/build/lib/lean/Lib/B.olean" | cut -d' ' -f1
 if [ "$sha_b_before" != "$sha_b_after" ]; then
   fail_case "[lake-int]: stock lake build Lib.C rebuilt frugal-compiled Lib.B"
 fi
-(cd "$PROJ" && "$LEAN_BIN/lake" env "$LEAN_BIN/leanchecker" Lib.C)
+if [ "$LEANCHECKER_EXPORT_ONLY" -eq 1 ]; then
+  (cd "$PROJ" && "$LEAN_BIN/lake" env "$LEAN_BIN/lean" --run "$TESTS/ReplayCheck.lean" Lib.C)
+else
+  (cd "$PROJ" && "$LEAN_BIN/lake" env "$LEAN_BIN/leanchecker" Lib.C)
+fi
 
 closure_out=$(cd "$PROJ" && "$LEAN_BIN/lake" env "$LEAN_BIN/lean" --run "$ROOT/scripts/corpus-closure-batch.lean" Lib Lib.B Lib.C)
 if ! printf '%s\n' "$closure_out" | grep -q $'^Lib\\.b1\tLib\\.B\t'; then
@@ -558,7 +577,7 @@ else
   elif ! (cd "$SNAP" && LEAN_PATH="$SNAP" "$LEAN_BIN/lean" Downstream.lean -o Downstream.olean > downstream.log 2>&1); then
     fail_case "[snap-abi]: downstream realization of SnapAbi.baseVal failed after dropTheoremSnapshots"
     cat "$SNAP/downstream.log" || true
-  elif ! (cd "$SNAP" && LEAN_PATH="$SNAP" "$LEAN_BIN/leanchecker" Downstream); then
+  elif ! (cd "$SNAP" && LEAN_PATH="$SNAP" run_leanchecker Downstream); then
     fail_case "[snap-abi]: leanchecker rejected Downstream.olean"
   else
     echo "  ok snap-abi (multi-link CompactedRegion save/load + dropTheoremSnapshots + downstream def realization)"

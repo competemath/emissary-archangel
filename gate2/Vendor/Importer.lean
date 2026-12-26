@@ -4,6 +4,12 @@ open Lean
 
 namespace TengokuImport
 
+local syntax (name := vendorIfConst) "vendor_if_const " ident " then " command " else " command : command
+@[command_elab vendorIfConst] private def elabVendorIfConst : Elab.Command.CommandElab
+  | `(vendor_if_const $c:ident then $t:command else $e:command) => do
+    if (← getEnv).contains c.getId then Elab.Command.elabCommand t else Elab.Command.elabCommand e
+  | _ => Elab.throwUnsupportedSyntax
+
 /-- Known cross-toolchain renames of equation-compiler-generated per-constructor helpers
 (`.below`, and potentially siblings like `.brecOn`), where the underlying constructor itself
 was renamed between the source and target toolchain but no `@[deprecated]` alias covers the
@@ -148,6 +154,29 @@ def handleLevel (j : Json) (idx : Nat) : ImportM Unit := do
   else
     throw s!"unrecognized level entry at {idx}"
 
+private def hexNibble (c : Char) : Except String UInt8 :=
+  if '0' ≤ c && c ≤ '9' then .ok (c.toNat - '0'.toNat).toUInt8
+  else if 'a' ≤ c && c ≤ 'f' then .ok (c.toNat - 'a'.toNat + 10).toUInt8
+  else if 'A' ≤ c && c ≤ 'F' then .ok (c.toNat - 'A'.toNat + 10).toUInt8
+  else .error s!"bad hex char {c}"
+
+private def decodeHexBytes (s : String) : ImportM ByteArray := do
+  let chars := s.toList.toArray
+  if chars.size % 2 != 0 then throw s!"odd-length byteArrayVal {s}"
+  let mut out := ByteArray.emptyWithCapacity (chars.size / 2)
+  for i in [0 : chars.size / 2] do
+    let hi ← match hexNibble chars[2 * i]! with | .ok b => pure b | .error e => throw e
+    let lo ← match hexNibble chars[2 * i + 1]! with | .ok b => pure b | .error e => throw e
+    out := out.push ((hi <<< 4) ||| lo)
+  pure out
+
+vendor_if_const Lean.Literal.byteArrayVal then
+private def mkByteArrayExpr (b : ByteArray) : ImportM Expr :=
+  pure (Expr.lit (Literal.byteArrayVal b))
+else
+private def mkByteArrayExpr (_ : ByteArray) : ImportM Expr :=
+  throw "byteArrayVal requires Lean >= v4.38"
+
 def handleExpr (j : Json) (idx : Nat) : ImportM Unit := do
   if let .ok v := j.getObjValAs? Nat "bvar" then
     pushExpr (Expr.bvar v)
@@ -191,6 +220,9 @@ def handleExpr (j : Json) (idx : Nat) : ImportM Unit := do
     | none => throw s!"bad natVal {v}"
   else if let .ok v := j.getObjValAs? String "strVal" then
     pushExpr (Expr.lit (Literal.strVal v))
+  else if let .ok v := j.getObjValAs? String "byteArrayVal" then
+    let b ← decodeHexBytes v
+    pushExpr (← mkByteArrayExpr b)
   else if let .ok o := j.getObjVal? "mdata" then
     let e ← getExpr (← natField o "expr")
     pushExpr e
@@ -213,7 +245,18 @@ def parseSafety (s : String) : ImportM DefinitionSafety :=
   | "partial" => pure .partial
   | _ => throw s!"unknown safety {s}"
 
-def handleInductiveVal (j : Json) : ImportM InductiveVal := do
+private def boolFieldOpt (j : Json) (k : String) : ImportM (Option Bool) := do
+  match j.getObjVal? k with
+  | .error _ => pure none
+  | .ok v => pure (some (← asBool v))
+
+private partial def resultSortIsProp : Expr → Bool
+  | .forallE _ _ b _ => resultSortIsProp b
+  | .sort l => l.isZero
+  | _ => false
+
+vendor_if_const Lean.InductiveVal.isReflexive then
+def handleInductiveVal (j : Json) (_recs : Array RecursorVal := #[]) : ImportM InductiveVal := do
   let cv ← constVal j
   let numParams ← natField j "numParams"
   let numIndices ← natField j "numIndices"
@@ -222,8 +265,39 @@ def handleInductiveVal (j : Json) : ImportM InductiveVal := do
   let numNested ← natField j "numNested"
   let isRec ← boolField j "isRec"
   let isUnsafe ← boolField j "isUnsafe"
-  let isReflexive ← boolField j "isReflexive"
+  let isReflexive := (← boolFieldOpt j "isReflexive").getD false
   pure { toConstantVal := cv, numParams := numParams, numIndices := numIndices, all := all.toList, ctors := ctors.toList, numNested := numNested, isRec := isRec, isUnsafe := isUnsafe, isReflexive := isReflexive }
+else
+def handleInductiveVal (j : Json) (recs : Array RecursorVal := #[]) : ImportM InductiveVal := do
+  let cv ← constVal j
+  let numParams ← natField j "numParams"
+  let numIndices ← natField j "numIndices"
+  let all ← nameArrField j "all"
+  let ctors ← nameArrField j "ctors"
+  let numNested ← natField j "numNested"
+  let isRec ← boolField j "isRec"
+  let isUnsafe ← boolField j "isUnsafe"
+  let recMatch := recs.find? fun r => r.name == Name.str cv.name "rec"
+  let dLargeElim := match recMatch with
+    | some r => r.levelParams.length > cv.levelParams.length
+    | none => !resultSortIsProp cv.type
+  let dIsK := match recMatch with | some r => r.k | none => false
+  let dImpred := !dLargeElim && resultSortIsProp cv.type
+  let dHasProjs := ctors.size == 1 && numIndices == 0 && !dImpred
+  let dHasEta := dHasProjs && !isRec
+  let isImpredicative := (← boolFieldOpt j "isImpredicative").getD dImpred
+  let isK := (← boolFieldOpt j "isK").getD dIsK
+  let hasProjections := (← boolFieldOpt j "hasProjections").getD dHasProjs
+  let hasEta := (← boolFieldOpt j "hasEta").getD dHasEta
+  let hasLargeElim := (← boolFieldOpt j "hasLargeElim").getD dLargeElim
+  pure {
+    toConstantVal := cv, numParams := numParams, numIndices := numIndices,
+    all := all.toList, ctors := ctors.toList, numNested := numNested,
+    isRec := isRec, isUnsafe := isUnsafe,
+    isImpredicative := isImpredicative, isK := isK,
+    hasProjections := hasProjections, hasEta := hasEta,
+    hasLargeElim := hasLargeElim
+  }
 
 def handleConstructorVal (j : Json) : ImportM ConstructorVal := do
   let cv ← constVal j
@@ -284,14 +358,16 @@ def handleDecl (j : Json) : ImportM Unit := do
     let typesArr ← arrField o "types"
     let ctorsArr ← arrField o "ctors"
     let recsArr ← arrField o "recs"
+    let mut recVals : Array RecursorVal := #[]
+    for r in recsArr do
+      recVals := recVals.push (← handleRecursorVal r)
     for t in typesArr do
-      let iv ← handleInductiveVal t
+      let iv ← handleInductiveVal t recVals
       addDeclEntry iv.name (.inductInfo iv)
     for c in ctorsArr do
       let cv ← handleConstructorVal c
       addDeclEntry cv.name (.ctorInfo cv)
-    for r in recsArr do
-      let rv ← handleRecursorVal r
+    for rv in recVals do
       addDeclEntry rv.name (.recInfo rv)
   else
     throw "unrecognized declaration entry"

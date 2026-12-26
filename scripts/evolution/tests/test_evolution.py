@@ -409,7 +409,8 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.34.0-rc2"), parity_proof.LEAN4EXPORT_PINS["v4.34"])
         self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.37.1"), parity_proof.LEAN4EXPORT_PINS["v4.37"])
         # Unpinned future/unlisted minors MUST fail closed (never silently reuse v4.37 pin)
-        self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.38.0"), "")
+        self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.38.0-rc2"), "cd26dd8cde59abdaac66874e05bbfd4131d8452b")
+        self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.39.0"), "")
         self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.36.0"), "")
 
         good = _make_valid_parity_doc()

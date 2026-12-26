@@ -15,6 +15,46 @@ namespace TengokuImport
 
 open Lean
 
+local syntax (name := replayIfConst) "replay_if_const " ident " then " command " else " command : command
+@[command_elab replayIfConst] private def elabReplayIfConst : Elab.Command.CommandElab
+  | `(replay_if_const $c:ident then $t:command else $e:command) => do
+    if (← getEnv).contains c.getId then Elab.Command.elabCommand t else Elab.Command.elabCommand e
+  | _ => Elab.throwUnsupportedSyntax
+
+replay_if_const Lean.InductiveVal.isReflexive then
+private def mkInductiveType (ci : ConstantInfo) (ctors : List ConstantInfo) : InductiveType :=
+  { name := ci.name
+    type := ci.type
+    ctors := ctors.map fun c => { name := c.name, type := c.type } }
+else
+private def mkInductiveType (ci : ConstantInfo) (ctors : List ConstantInfo) : InductiveType :=
+  let iv := ci.inductiveVal!
+  { name := ci.name
+    type := ci.type
+    ctors := ctors.map fun c => { name := c.name, type := c.type }
+    isImpredicative := iv.isImpredicative
+    isK := iv.isK
+    hasProjections := iv.hasProjections
+    hasEta := iv.hasEta
+    hasLargeElim := iv.hasLargeElim }
+
+private def recursorsCompatible (actual exported : RecursorVal) : Bool :=
+  if actual == exported then true
+  else
+    -- Cross-toolchain replay from format 3.1.x into Lean >= v4.38: small-eliminating recursors
+    -- have empty computation rules in v4.38 while 3.1.x exports carried them.
+    actual.rules.isEmpty &&
+    actual.name == exported.name &&
+    actual.levelParams == exported.levelParams &&
+    actual.type == exported.type &&
+    actual.all == exported.all &&
+    actual.numParams == exported.numParams &&
+    actual.numIndices == exported.numIndices &&
+    actual.numMotives == exported.numMotives &&
+    actual.numMinors == exported.numMinors &&
+    actual.k == exported.k &&
+    actual.isUnsafe == exported.isUnsafe
+
 structure ReplayState where
   remaining             : NameSet := {}
   pending               : NameSet := {}
@@ -73,9 +113,7 @@ partial def replayConstant (name : Name) : ReplayM Unit := do
           for ctor in ctors do
             replayConstants ctor.getUsedConstantsAsSet
         let types : List InductiveType := ctorInfo.map fun (ci, ctors) =>
-          { name := ci.name
-            type := ci.type
-            ctors := ctors.map fun ci => { name := ci.name, type := ci.type } }
+          mkInductiveType ci ctors
         Lean.addDecl (Declaration.inductDecl lparams nparams types false)
       | .ctorInfo info =>
         modify fun s => { s with postponedConstructors := s.postponedConstructors.insert info.name }
@@ -106,7 +144,7 @@ def checkPostponedRecursors : ReplayM Unit := do
   for ctor in (← get).postponedRecursors do
     match env.find? ctor, newConstants[ctor]? with
     | some (.recInfo info), some (.recInfo info') =>
-      if !(info == info') then throwError "Invalid recursor {ctor}"
+      if !(recursorsCompatible info info') then throwError "Invalid recursor {ctor}"
     | _, _ => throwError "No such recursor {ctor}"
 
 /-- Replay `newConstants` directly into the ambient `CoreM` environment via `Lean.addDecl`,
@@ -117,6 +155,9 @@ def replayIntoCoreEnv (newConstants : Std.HashMap Name ConstantInfo) : CoreM Uni
     if !ci.isUnsafe && !ci.isPartial then
       remaining := remaining.insert n
   let go : ReplayM Unit := do
+    replayConstant ``String
+    replayConstant ``ByteArray
+    replayConstant ``UInt8.ofNat
     for n in remaining do
       replayConstant n
     checkPostponedConstructors
