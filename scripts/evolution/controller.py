@@ -20,6 +20,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -243,14 +244,20 @@ def make_seed_manifest(
     target_toolchain: str,
     base_manifests: dict[str, dict[str, Any]],
     parity_doc: dict[str, Any],
+    parity_artifact_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Create `data/evolution/<bump_id>/seed.json` matching `tengoku/scripts/ci/evolution_check.py`."""
     _assert_bump_matches_toolchain(bump_id, target_toolchain)
-    errs = parity_proof.verify_proof_document(parity_doc, expected_toolchain=target_toolchain)
-    if errs:
-        raise ValueError("cannot create seed manifest with invalid parity proof: " + "; ".join(errs))
     if not SHA_RE.fullmatch(base_commit):
         raise ValueError(f"invalid base_commit: {base_commit!r}")
+    errs = parity_proof.verify_proof_document(
+        parity_doc, expected_toolchain=target_toolchain, expected_tengoku_commit=base_commit
+    )
+    if errs:
+        raise ValueError("cannot create seed manifest with invalid parity proof: " + "; ".join(errs))
+    raw_sha = parity_artifact_sha256 or parity_doc["sha256"]
+    if not SHA256_RE.fullmatch(raw_sha):
+        raise ValueError(f"invalid parity_artifact_sha256: {raw_sha!r}")
     return {
         "schema": 1,
         "bump_id": bump_id,
@@ -262,7 +269,10 @@ def make_seed_manifest(
         "feature_parity_proof": {
             "repo": parity_doc["repo"],
             "run_id": parity_doc["run_id"],
-            "sha256": parity_doc["sha256"],
+            "head_sha": parity_doc["emissary_commit"],
+            "tengoku_commit": parity_doc["tengoku_commit"],
+            "tengoku_tools_sha256": parity_doc["tengoku_tools_sha256"],
+            "sha256": raw_sha,
             "toolchain": parity_doc["toolchain"],
             "tools_verified": list(parity_doc["tools_verified"]),
         },
@@ -278,10 +288,14 @@ def make_graduation_manifest(
     independent_check: dict[str, Any],
     preservation_report: dict[str, Any],
     allow_override: bool = False,
+    parity_artifact_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Create `data/evolution/<bump_id>/graduation.json` matching `tengoku/scripts/ci/evolution_check.py`."""
     _assert_bump_matches_toolchain(bump_id, target_toolchain)
-    errs = parity_proof.verify_proof_document(parity_doc, expected_toolchain=target_toolchain)
+    ic_commit = str(independent_check.get("commit") or "")
+    errs = parity_proof.verify_proof_document(
+        parity_doc, expected_toolchain=target_toolchain, expected_tengoku_commit=ic_commit or None
+    )
     if errs:
         raise ValueError("cannot graduate with invalid parity proof: " + "; ".join(errs))
     if not SHA_RE.fullmatch(tengoku_tree_sha) or not SHA_RE.fullmatch(data_intake_tree_sha):
@@ -300,10 +314,13 @@ def make_graduation_manifest(
         or not isinstance(independent_check.get("run_id"), int)
         or isinstance(independent_check.get("run_id"), bool)
         or independent_check["run_id"] <= 0
-        or not SHA_RE.fullmatch(str(independent_check.get("commit") or ""))
+        or not SHA_RE.fullmatch(ic_commit)
         or not SHA256_RE.fullmatch(str(independent_check.get("report_sha256") or ""))
     ):
         raise ValueError("refusing to generate graduation manifest without verified zero-sorry PASS independent_check (run_id + commit + report_sha256)")
+    raw_sha = parity_artifact_sha256 or parity_doc["sha256"]
+    if not SHA256_RE.fullmatch(raw_sha):
+        raise ValueError(f"invalid parity_artifact_sha256: {raw_sha!r}")
 
     return {
         "schema": 1,
@@ -315,7 +332,10 @@ def make_graduation_manifest(
         "feature_parity_proof": {
             "repo": parity_doc["repo"],
             "run_id": parity_doc["run_id"],
-            "sha256": parity_doc["sha256"],
+            "head_sha": parity_doc["emissary_commit"],
+            "tengoku_commit": parity_doc["tengoku_commit"],
+            "tengoku_tools_sha256": parity_doc["tengoku_tools_sha256"],
+            "sha256": raw_sha,
             "toolchain": parity_doc["toolchain"],
             "tools_verified": list(parity_doc["tools_verified"]),
         },
@@ -539,8 +559,17 @@ def main(argv: list[str] | None = None) -> int:
         base_commit = _git(tg, "rev-parse", args.base_ref).strip()
         base_tc = (_git_blob(tg, args.base_ref, "lean-toolchain") or b"").decode("utf-8").strip()
         base_m = read_intake_manifests_from_git(tg, args.base_ref)
-        parity_doc = json.loads(Path(args.parity_proof).read_text(encoding="utf-8"))
-        seed = make_seed_manifest(args.bump_id, base_commit, base_tc, args.target_toolchain, base_m, parity_doc)
+        parity_raw = Path(args.parity_proof).read_bytes()
+        parity_doc = json.loads(parity_raw.decode("utf-8"))
+        seed = make_seed_manifest(
+            args.bump_id,
+            base_commit,
+            base_tc,
+            args.target_toolchain,
+            base_m,
+            parity_doc,
+            parity_artifact_sha256=hashlib.sha256(parity_raw).hexdigest(),
+        )
         Path(args.out).write_text(json.dumps(seed, indent=2) + "\n", encoding="utf-8")
         print(f"wrote seed manifest for {args.bump_id} ({len(seed['baseline_intake_counts'])} libraries)")
         return 0
@@ -553,7 +582,8 @@ def main(argv: list[str] | None = None) -> int:
         pres = compute_preservation_and_residuals(base_m, evo_m, upstream_excluded=excl, floor_bps=args.floor_bps)
         tengoku_tree = _git(tg, "rev-parse", f"{args.evo_ref}:Tengoku").strip()
         intake_tree = _git(tg, "rev-parse", f"{args.evo_ref}:data/intake").strip()
-        parity_doc = json.loads(Path(args.parity_proof).read_text(encoding="utf-8"))
+        parity_raw = Path(args.parity_proof).read_bytes()
+        parity_doc = json.loads(parity_raw.decode("utf-8"))
         ic_doc = json.loads(Path(args.independent_check).read_text(encoding="utf-8"))
         grad = make_graduation_manifest(
             bump_id=args.bump_id,
@@ -564,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
             independent_check=ic_doc,
             preservation_report=pres,
             allow_override=args.allow_override,
+            parity_artifact_sha256=hashlib.sha256(parity_raw).hexdigest(),
         )
         Path(args.out).write_text(json.dumps(grad, indent=2) + "\n", encoding="utf-8")
         print(f"wrote graduation manifest for {args.bump_id} (preserved {pres['preserved_theorems']}/{pres['eligible_theorems']})")

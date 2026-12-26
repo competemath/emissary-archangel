@@ -36,6 +36,43 @@ EMISSARY_ROOT = HERE.parents[1]
 
 BUMP_ID_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
 TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+TENGOKU_PARITY_REQUIRED_FILES: tuple[str, ...] = (
+    "TengokuAxioms.lean",
+    "TengokuExtract.lean",
+    "TengokuIsnad.lean",
+    "TengokuLeak.lean",
+    "tools/CommandKeywords.lean",
+)
+TENGOKU_PARITY_SPLITCHECK_REQUIRED = "tools/splitcheck/olean_export/patch_lean4export.py"
+
+
+def compute_tengoku_tools_sha256(tengoku_dir: Path) -> str:
+    """Compute deterministic SHA-256 of all 6 Tengoku tool inputs verified by `evolution-preflight.yml`."""
+    root = tengoku_dir.resolve()
+    paths: set[str] = set()
+    for rel in TENGOKU_PARITY_REQUIRED_FILES:
+        if not (root / rel).is_file():
+            raise ValueError(f"missing required Tengoku tool source: {rel}")
+        paths.add(rel)
+    if not (root / TENGOKU_PARITY_SPLITCHECK_REQUIRED).is_file():
+        raise ValueError(f"missing required splitcheck source: {TENGOKU_PARITY_SPLITCHECK_REQUIRED}")
+    sc_root = root / "tools" / "splitcheck"
+    for p in sc_root.rglob("*"):
+        if not p.is_file() or p.name.endswith(".pyc"):
+            continue
+        rel = p.relative_to(root).as_posix()
+        if any(part in ("target", ".git", "__pycache__") for part in rel.split("/")):
+            continue
+        paths.add(rel)
+    h = hashlib.sha256()
+    for rel in sorted(paths):
+        raw = (root / rel).read_bytes()
+        h.update(f"{rel}\0{len(raw)}\0".encode())
+        h.update(raw)
+    return h.hexdigest()
 
 REQUIRED_PARITY_TOOLS: tuple[str, ...] = (
     "frugal",
@@ -273,7 +310,13 @@ def compute_proof_digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def verify_proof_document(doc: Any, expected_toolchain: str | None = None) -> list[str]:
+def verify_proof_document(
+    doc: Any,
+    expected_toolchain: str | None = None,
+    expected_emissary_commit: str | None = None,
+    expected_tengoku_commit: str | None = None,
+    expected_tengoku_tools_sha256: str | None = None,
+) -> list[str]:
     """Validate a `feature-parity-<bump_id>.json` document (fail-closed)."""
     if not isinstance(doc, dict):
         return ["parity proof must be a JSON object"]
@@ -284,6 +327,21 @@ def verify_proof_document(doc: Any, expected_toolchain: str | None = None) -> li
         errs.append("repo must be 'competemath/emissary-archangel'")
     if not isinstance(doc.get("run_id"), int) or isinstance(doc.get("run_id"), bool) or doc["run_id"] <= 0:
         errs.append("run_id must be a positive integer")
+    em_c = doc.get("emissary_commit")
+    if not isinstance(em_c, str) or not SHA_RE.fullmatch(em_c):
+        errs.append(f"invalid emissary_commit: {em_c!r}")
+    elif expected_emissary_commit and em_c != expected_emissary_commit:
+        errs.append(f"emissary_commit mismatch: {em_c!r} != {expected_emissary_commit!r}")
+    tg_c = doc.get("tengoku_commit")
+    if not isinstance(tg_c, str) or not SHA_RE.fullmatch(tg_c):
+        errs.append(f"invalid tengoku_commit: {tg_c!r}")
+    elif expected_tengoku_commit and tg_c != expected_tengoku_commit:
+        errs.append(f"tengoku_commit mismatch: {tg_c!r} != {expected_tengoku_commit!r}")
+    tg_tools = doc.get("tengoku_tools_sha256")
+    if not isinstance(tg_tools, str) or not SHA256_RE.fullmatch(tg_tools):
+        errs.append(f"invalid tengoku_tools_sha256: {tg_tools!r}")
+    elif expected_tengoku_tools_sha256 and tg_tools != expected_tengoku_tools_sha256:
+        errs.append("tengoku_tools_sha256 mismatch")
     tc = doc.get("toolchain")
     if not isinstance(tc, str) or not TOOLCHAIN_RE.fullmatch(tc):
         errs.append(f"invalid toolchain: {tc!r}")
@@ -309,12 +367,19 @@ def run_all_checks(
     toolchain: str,
     tengoku_dir: Path,
     run_id: int,
+    emissary_commit: str,
+    tengoku_commit: str,
     only_tools: set[str] | None = None,
 ) -> dict[str, Any]:
     if not BUMP_ID_RE.fullmatch(bump_id):
         raise ValueError(f"invalid bump_id: {bump_id!r}")
     if not TOOLCHAIN_RE.fullmatch(toolchain):
         raise ValueError(f"invalid toolchain: {toolchain!r}")
+    if not SHA_RE.fullmatch(emissary_commit):
+        raise ValueError(f"invalid emissary_commit: {emissary_commit!r}")
+    if not SHA_RE.fullmatch(tengoku_commit):
+        raise ValueError(f"invalid tengoku_commit: {tengoku_commit!r}")
+    tengoku_tools_sha = compute_tengoku_tools_sha256(tengoku_dir)
 
     work = Path(tempfile.mkdtemp(prefix=f"parity-{bump_id}-"))
     try:
@@ -352,6 +417,9 @@ def run_all_checks(
             "bump_id": bump_id,
             "repo": "competemath/emissary-archangel",
             "run_id": run_id,
+            "emissary_commit": emissary_commit,
+            "tengoku_commit": tengoku_commit,
+            "tengoku_tools_sha256": tengoku_tools_sha,
             "toolchain": toolchain,
             "tools_verified": verified,
             "all_passed": all_passed,
@@ -369,13 +437,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--toolchain", required=True, help="e.g. leanprover/lean4:v4.37.1")
     ap.add_argument("--tengoku-dir", required=True, help="path to competemath/tengoku checkout")
     ap.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID") or "1"))
+    ap.add_argument("--emissary-commit", default=os.environ.get("GITHUB_SHA", ""), help="40-hex emissary-archangel commit SHA")
+    ap.add_argument("--tengoku-commit", default="", help="40-hex competemath/tengoku commit SHA verified")
     ap.add_argument("--out", required=True, help="output path for feature-parity JSON")
     ap.add_argument("--verify-only", default="", help="verify an existing parity JSON file instead of running tools")
     args = ap.parse_args(argv)
 
     if args.verify_only:
         doc = json.loads(Path(args.verify_only).read_text(encoding="utf-8"))
-        errs = verify_proof_document(doc, expected_toolchain=args.toolchain)
+        errs = verify_proof_document(
+            doc,
+            expected_toolchain=args.toolchain,
+            expected_emissary_commit=args.emissary_commit or None,
+            expected_tengoku_commit=args.tengoku_commit or None,
+        )
         if errs:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)
@@ -388,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
         toolchain=args.toolchain,
         tengoku_dir=Path(args.tengoku_dir).resolve(),
         run_id=args.run_id,
+        emissary_commit=args.emissary_commit,
+        tengoku_commit=args.tengoku_commit,
     )
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)

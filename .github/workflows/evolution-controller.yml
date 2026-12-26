@@ -185,16 +185,29 @@ jobs:
                       idx += 1
               return rows
 
-          # 1. Verify evolution-preflight.yml run specifically matching (bump_id, target_tc) + run_id + SLSA attestation
+          # 1. Verify evolution-preflight.yml run bound to exact factory commit, target Tengoku commit, run_id, and SLSA attestation
+          factory_sha = os.environ.get("GITHUB_SHA", "").strip()
+          main_head_sha = subprocess.run(
+              ["git", "-C", "tengoku", "rev-parse", "origin/main"],
+              capture_output=True, text=True, check=False,
+          ).stdout.strip()
+          evo_head_sha = ""
+          if os.environ["HAS_EVO_BRANCH"] == "true":
+              evo_head_sha = subprocess.run(
+                  ["git", "-C", "tengoku", "rev-parse", f"origin/{evo_branch}"],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+          target_tengoku_commit = evo_head_sha if (seeded and evo_head_sha) else main_head_sha
           parity_valid = False
-          verified_parity_doc = None
-          expected_title_tag = f"{bump_id} ({target_tc})"
+          expected_title = f"evolution-preflight {bump_id} ({target_tc})"
           for row in gh_api_pages("repos/competemath/emissary-archangel/actions/workflows/evolution-preflight.yml/runs?branch=main&status=success&per_page=100"):
               if row.get("conclusion") != "success" or row.get("event") != "workflow_dispatch":
                   continue
               if str((row.get("head_repository") or {}).get("full_name") or "").lower() != "competemath/emissary-archangel":
                   continue
-              if expected_title_tag not in str(row.get("display_title") or ""):
+              if factory_sha and str(row.get("head_sha") or "") != factory_sha:
+                  continue
+              if str(row.get("display_title") or "") != expected_title:
                   continue
               run_id = str(row.get("id") or "")
               if not run_id.isdigit():
@@ -207,21 +220,31 @@ jobs:
                   )
                   proof_file = Path(td) / f"feature-parity-{bump_id}.json"
                   if dl.returncode == 0 and proof_file.is_file():
-                      att = subprocess.run(
-                          ["gh", "attestation", "verify", str(proof_file), "--repo", "competemath/emissary-archangel",
-                           "--signer-workflow", "competemath/emissary-archangel/.github/workflows/evolution-preflight.yml"],
-                          capture_output=True, text=True, check=False,
-                      )
+                      att_cmd = [
+                          "gh", "attestation", "verify", str(proof_file),
+                          "--repo", "competemath/emissary-archangel",
+                          "--signer-workflow", "competemath/emissary-archangel/.github/workflows/evolution-preflight.yml",
+                          "--source-ref", "refs/heads/main",
+                          "--deny-self-hosted-runners",
+                      ]
+                      if factory_sha:
+                          att_cmd.extend(["--source-digest", factory_sha, "--signer-digest", factory_sha])
+                      att = subprocess.run(att_cmd, capture_output=True, text=True, check=False)
                       if att.returncode != 0:
                           continue
-                      doc = json.loads(proof_file.read_text(encoding="utf-8"))
+                      raw_bytes = proof_file.read_bytes()
+                      doc = json.loads(raw_bytes.decode("utf-8"))
                       if not isinstance(doc, dict) or doc.get("run_id") != int(run_id) or doc.get("bump_id") != bump_id:
                           continue
-                      parity_errs = parity_proof.verify_proof_document(doc, expected_toolchain=target_tc)
+                      parity_errs = parity_proof.verify_proof_document(
+                          doc,
+                          expected_toolchain=target_tc,
+                          expected_emissary_commit=factory_sha or None,
+                          expected_tengoku_commit=target_tengoku_commit or None,
+                      )
                       if len(parity_errs) == 0:
                           parity_valid = True
-                          verified_parity_doc = doc
-                          Path("evo-out/verified-parity.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+                          Path("evo-out/verified-parity.json").write_bytes(raw_bytes)
                           break
 
           # 2. Check open seed / graduation PRs (same-repo head only; forks cannot spoof) and override.json
@@ -242,13 +265,8 @@ jobs:
                   promote_pr_open = True
 
           has_override = False
-          evo_head_sha = ""
           seed_since_iso = ""
           if os.environ["HAS_EVO_BRANCH"] == "true":
-              evo_head_sha = subprocess.run(
-                  ["git", "-C", "tengoku", "rev-parse", f"origin/{evo_branch}"],
-                  capture_output=True, text=True, check=False,
-              ).stdout.strip()
               seed_since_iso = subprocess.run(
                   ["git", "-C", "tengoku", "log", "-1", "--format=%cI", f"origin/{evo_branch}", "--", f"data/evolution/{bump_id}/seed.json"],
                   capture_output=True, text=True, check=False,
@@ -346,6 +364,7 @@ jobs:
               "target_toolchain": target_tc,
               "main_toolchain": main_tc,
               "evo_head_sha": evo_head_sha,
+              "target_tengoku_commit": target_tengoku_commit,
               "parity_proof_valid": parity_valid,
               "evolution_branch_seeded": seeded,
               "seed_pr_open": seed_pr_open,
@@ -374,8 +393,9 @@ jobs:
           action=$(python3 -c 'import json; print(json.load(open("evo-out/decision.json"))["action"])')
           echo "Evolution state machine action: $action"
           if [ "$action" = "DISPATCH_PREFLIGHT" ]; then
+            tg_commit=$(python3 -c 'import json; print(json.load(open("evo-out/state.json")).get("target_tengoku_commit") or "main")')
             gh workflow run evolution-preflight.yml -R competemath/emissary-archangel --ref main \
-              -f bump_id="$BUMP_ID" -f toolchain="$TARGET_TOOLCHAIN" -f tengoku_ref=main
+              -f bump_id="$BUMP_ID" -f toolchain="$TARGET_TOOLCHAIN" -f tengoku_ref="$tg_commit"
           elif [ "$action" = "OPEN_SEED_PR" ]; then
             python3 scripts/evolution/controller.py seed-manifest \
               --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \

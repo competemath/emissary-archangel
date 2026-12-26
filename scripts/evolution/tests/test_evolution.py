@@ -23,6 +23,8 @@ import plan_inputs  # noqa: E402
 import safe_patch  # noqa: E402
 
 BASE_SHA = "a" * 40
+EMISSARY_SHA = "e" * 40
+TOOLS_SHA = "f" * 64
 TREE_SHA_1 = "1" * 40
 TREE_SHA_2 = "2" * 40
 REPORT_SHA = "b" * 64
@@ -43,12 +45,21 @@ def _make_git_lib(tmp: Path, files: dict[str, str]) -> Path:
     return lib
 
 
-def _make_valid_parity_doc(bump_id: str = "v4.37.1", tc: str = "leanprover/lean4:v4.37.1") -> dict:
+def _make_valid_parity_doc(
+    bump_id: str = "v4.37.1",
+    tc: str = "leanprover/lean4:v4.37.1",
+    emissary_commit: str = EMISSARY_SHA,
+    tengoku_commit: str = BASE_SHA,
+    tengoku_tools_sha256: str = TOOLS_SHA,
+) -> dict:
     doc = {
         "schema": 1,
         "bump_id": bump_id,
         "repo": "competemath/emissary-archangel",
         "run_id": 987654,
+        "emissary_commit": emissary_commit,
+        "tengoku_commit": tengoku_commit,
+        "tengoku_tools_sha256": tengoku_tools_sha256,
         "toolchain": tc,
         "tools_verified": list(parity_proof.REQUIRED_PARITY_TOOLS),
         "all_passed": True,
@@ -213,13 +224,36 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
 
     def test_parity_proof_requires_all_10_tools_including_frugal(self) -> None:
         good = _make_valid_parity_doc()
-        self.assertEqual(parity_proof.verify_proof_document(good, "leanprover/lean4:v4.37.1"), [])
+        self.assertEqual(
+            parity_proof.verify_proof_document(
+                good,
+                expected_toolchain="leanprover/lean4:v4.37.1",
+                expected_emissary_commit=EMISSARY_SHA,
+                expected_tengoku_commit=BASE_SHA,
+                expected_tengoku_tools_sha256=TOOLS_SHA,
+            ),
+            [],
+        )
+        self.assertTrue(parity_proof.verify_proof_document(good, expected_emissary_commit="0" * 40))
+        self.assertTrue(parity_proof.verify_proof_document(good, expected_tengoku_commit="0" * 40))
+        self.assertTrue(parity_proof.verify_proof_document(good, expected_tengoku_tools_sha256="0" * 64))
 
         bad = dict(good)
         bad["tools_verified"] = [t for t in parity_proof.REQUIRED_PARITY_TOOLS if t != "frugal"]
         bad["sha256"] = parity_proof.compute_proof_digest(bad)
         errs = parity_proof.verify_proof_document(bad, "leanprover/lean4:v4.37.1")
         self.assertTrue(any("frugal" in e for e in errs))
+
+        with tempfile.TemporaryDirectory() as td:
+            tg = Path(td)
+            for rel in (*parity_proof.TENGOKU_PARITY_REQUIRED_FILES, parity_proof.TENGOKU_PARITY_SPLITCHECK_REQUIRED):
+                p = tg / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"-- {rel}\n", encoding="utf-8")
+            d1 = parity_proof.compute_tengoku_tools_sha256(tg)
+            self.assertEqual(len(d1), 64)
+            (tg / "TengokuAxioms.lean").write_text("-- changed\n", encoding="utf-8")
+            self.assertNotEqual(d1, parity_proof.compute_tengoku_tools_sha256(tg))
 
     def test_state_machine_progression_and_colab_rescue_retrigger(self) -> None:
         s0 = {"bump_id": "v4.37.1", "target_toolchain": "leanprover/lean4:v4.37.1", "main_toolchain": "leanprover/lean4:v4.34.0-rc2", "parity_proof_valid": False}
