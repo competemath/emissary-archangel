@@ -169,19 +169,12 @@ def _check_olean_export(toolchain: str, work: Path, env: dict[str, str]) -> tupl
 
 
 def _resolve_lean4export_commit(toolchain: str) -> str:
-    """Select an audited pinned lean4export commit for `toolchain` (never mutable upstream HEAD)."""
+    """Select an audited pinned lean4export commit for `toolchain` (fail closed for unpinned minors)."""
     m = re.search(r"v(\d+)\.(\d+)\.", toolchain)
     if not m:
         return ""
     major, minor = int(m.group(1)), int(m.group(2))
-    pin = LEAN4EXPORT_PINS.get(f"v{major}.{minor}")
-    if pin:
-        return pin
-    if major == 4 and minor >= 36:
-        return LEAN4EXPORT_PINS["v4.37"]
-    if major == 4 and 33 <= minor <= 35:
-        return LEAN4EXPORT_PINS["v4.34"]
-    return ""
+    return LEAN4EXPORT_PINS.get(f"v{major}.{minor}", "")
 
 
 def _check_splitcheck(toolchain: str, tengoku_dir: Path, work: Path, env: dict[str, str]) -> tuple[bool, str]:

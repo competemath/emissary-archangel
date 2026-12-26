@@ -44,8 +44,8 @@ except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import plan_inputs as _plan_inputs  # type: ignore[no-redef]
 
-KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _PLAIN_MOD_COMPONENT_RE = re.compile(r"[^\W\d][\w'!?]*")
 _FORBIDDEN_ONLY_MOD_CHARS = re.compile(r'[\x00-\x1f\s;&|<>()`$"\\*,/]')
 BLOB_COMMIT_RE = re.compile(r"/blob/([0-9a-f]{40})/")
@@ -344,13 +344,28 @@ def ch1_tengoku_main(key: str, entry: dict[str, Any], world: dict[str, Any], def
         return ChannelVote("ch1_tengoku_main", False, f"fail-closed exception: {type(exc).__name__}")
 
 
-def ch2_open_prs(key: str, entry: dict[str, Any], world: dict[str, Any]) -> ChannelVote:
-    """Channel 2: Veto if an open PR already exists for `<key>` on tengoku or emissary."""
+def ch2_open_prs(
+    key: str,
+    entry: dict[str, Any],
+    world: dict[str, Any],
+    default_target: Any = "sandbox",
+) -> ChannelVote:
+    """Channel 2: Veto if an open PR already exists for `<key>` on the target tengoku repo or emissary."""
     try:
-        _ = entry
         open_prs = world.get("open_prs")
         if not isinstance(open_prs, list):
             return ChannelVote("ch2_open_prs", False, "fail-closed: open PR list unavailable")
+        eff_target = _effective_target(entry, default_target)
+        is_self_bump = entry.get("kind") == "self-bump"
+        if is_self_bump:
+            if eff_target == "sandbox":
+                expected_tengoku_repo = "competemath/tengoku-sandbox"
+            elif eff_target == "prod":
+                expected_tengoku_repo = "competemath/tengoku"
+            else:
+                return ChannelVote("ch2_open_prs", False, f"fail-closed: invalid self-bump target {eff_target!r}")
+        else:
+            expected_tengoku_repo = "competemath/tengoku-sandbox" if eff_target == "sandbox" else "competemath/tengoku"
         for pr in open_prs:
             if not isinstance(pr, dict):
                 return ChannelVote("ch2_open_prs", False, "fail-closed: malformed PR entry")
@@ -358,13 +373,30 @@ def ch2_open_prs(key: str, entry: dict[str, Any], world: dict[str, Any]) -> Chan
             branch = str(pr.get("headRefName") or "")
             repo = str(pr.get("repo") or "")
             num = pr.get("number")
-            if entry.get("kind") == "self-bump":
+            if is_self_bump:
+                if repo and repo != expected_tengoku_repo:
+                    continue
                 evo_br = str(entry.get("evolution_branch") or "")
                 bump_id = str(entry.get("target_mathlib") or "")
-                if evo_br and (branch == evo_br or (bump_id and f"evolution-promote: {bump_id}" in title.lower())):
+                seed_br = f"evolution/seed-{bump_id}" if bump_id else ""
+                title_l = title.lower()
+                if (
+                    (evo_br and branch == evo_br)
+                    or (seed_br and branch == seed_br)
+                    or (
+                        bump_id
+                        and (
+                            f"evolution-promote: {bump_id.lower()}" in title_l
+                            or f"evolution-seed: {bump_id.lower()}" in title_l
+                        )
+                    )
+                ):
                     return ChannelVote("ch2_open_prs", False, f"evolution PR already open ({repo}#{num}: {title[:80]})")
-            elif _source_matches_title_or_branch(key, title, branch):
-                return ChannelVote("ch2_open_prs", False, f"open PR already active ({repo}#{num}: {title[:80]})")
+            else:
+                if repo and repo not in (expected_tengoku_repo, "competemath/emissary-archangel"):
+                    continue
+                if _source_matches_title_or_branch(key, title, branch):
+                    return ChannelVote("ch2_open_prs", False, f"open PR already active ({repo}#{num}: {title[:80]})")
         return ChannelVote("ch2_open_prs", True, "no open PR for source")
     except Exception as exc:
         return ChannelVote("ch2_open_prs", False, f"fail-closed exception: {type(exc).__name__}")
@@ -420,13 +452,13 @@ def ch3_runner_and_budget(
                 return ChannelVote("ch3_runner_and_budget", False, f"workflow already running for {key} ({wf}: {title[:70]})")
             if wf == "evolution-controller":
                 parts = title.split()
-                ev_key = parts[1] if len(parts) >= 2 and KEY_RE.match(parts[1]) else "__evolution-controller__"
+                ev_key = parts[1] if len(parts) >= 2 and KEY_RE.fullmatch(parts[1]) else "__evolution-controller__"
                 if ev_key == key or (ev_key == "__evolution-controller__" and key == "tengoku-self"):
                     return ChannelVote("ch3_runner_and_budget", False, f"evolution-controller already running for {key} ({title[:70]})")
                 active_cannon_sources.add(ev_key)
             elif wf in ("setup-auto", "setup-sharded", "setup-libraries", "bump-sharded", "bump-library"):
                 parts = title.split()
-                if len(parts) >= 2 and KEY_RE.match(parts[1]):
+                if len(parts) >= 2 and KEY_RE.fullmatch(parts[1]):
                     active_cannon_sources.add(parts[1])
 
         if len(active_cannon_sources) + dispatched_this_tick >= eff_max_conc:
@@ -532,7 +564,7 @@ def ch5_registration_and_caps(
 ) -> ChannelVote:
     """Channel 5: Veto unless enabled, `kind == 'library'`, within hard caps, supported by target workflow, and dual-registered."""
     try:
-        if not KEY_RE.match(key) or not isinstance(entry, dict):
+        if not KEY_RE.fullmatch(key) or not isinstance(entry, dict):
             return ChannelVote("ch5_registration_and_caps", False, "invalid source key or entry object")
         kind = entry.get("kind")
         if kind == "self-bump":
@@ -574,7 +606,7 @@ def ch5_registration_and_caps(
             if (
                 not isinstance(up_libs, list)
                 or len(up_libs) > 200
-                or any(not isinstance(u, str) or not KEY_RE.match(u) for u in up_libs)
+                or any(not isinstance(u, str) or not KEY_RE.fullmatch(u) for u in up_libs)
             ):
                 return ChannelVote("ch5_registration_and_caps", False, "self-bump upstream_updated_libs must be a list of valid source keys")
             nonce = entry.get("retry_nonce", 0)
@@ -595,7 +627,7 @@ def ch5_registration_and_caps(
         if not isinstance(target, str) or target not in ("sandbox", "prod"):
             return ChannelVote("ch5_registration_and_caps", False, f"invalid target: {target!r}")
         commit = entry.get("commit")
-        if not isinstance(commit, str) or not SHA_RE.match(commit):
+        if not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
             return ChannelVote("ch5_registration_and_caps", False, "commit must be a 40-char lowercase hex SHA")
         nonce = entry.get("retry_nonce", 0)
         if not isinstance(nonce, int) or isinstance(nonce, bool) or not (0 <= nonce <= HARD_MAX_RETRY_NONCE):
@@ -714,7 +746,7 @@ def evaluate_poll(intake_cfg: Any, world: dict[str, Any]) -> list[SourceDecision
 
         votes = [
             ch1_tengoku_main(key, entry_dict, world, default_target=default_target),
-            ch2_open_prs(key, entry_dict, world),
+            ch2_open_prs(key, entry_dict, world, default_target=default_target),
             ch3_runner_and_budget(key, global_cfg, world, dispatched_this_tick=dispatched),
             ch4_ledger(key, entry_dict, cfg_hash or "", world),
             ch5_registration_and_caps(key, entry, world, default_target=default_target),
@@ -847,7 +879,7 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
     intake_cfg = _gh_repo_file_json(dead_drop_repo, "intake.json")
     configured_keys: set[str] = set()
     if isinstance(intake_cfg, dict) and isinstance(intake_cfg.get("sources"), dict):
-        configured_keys = {k for k in intake_cfg["sources"] if isinstance(k, str) and KEY_RE.match(k)}
+        configured_keys = {k for k in intake_cfg["sources"] if isinstance(k, str) and KEY_RE.fullmatch(k)}
 
     # Channel 4: `dead-drop/ledger` MUST return a JSON directory listing (contains `.gitkeep` + `*.json`).
     ledgers: dict[str, Any] = {}
@@ -876,7 +908,7 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
             raise RuntimeError("fail-closed: malformed entry in tengoku contents/data/intake")
         nm = str(item.get("name") or "")
         item_type = str(item.get("type") or "")
-        if item_type == "dir" and KEY_RE.match(nm):
+        if item_type == "dir" and KEY_RE.fullmatch(nm):
             if nm in configured_keys:
                 tengoku_ingested[nm] = _load_tengoku_manifest_summary(nm)
             else:
@@ -884,9 +916,9 @@ def load_live_world(emissary_root: Path, dead_drop_repo: str = "competemath/dead
         elif nm.endswith(".json"):
             tengoku_ingested[nm[: -len(".json")]] = True
 
-    # Channel 2: fully paginated open PRs across tengoku and emissary-archangel (no 200-row ceiling).
+    # Channel 2: fully paginated open PRs across tengoku, tengoku-sandbox, and emissary-archangel (no 200-row ceiling).
     open_prs: list[dict[str, Any]] = []
-    for repo in ("competemath/tengoku", "competemath/emissary-archangel"):
+    for repo in ("competemath/tengoku", "competemath/tengoku-sandbox", "competemath/emissary-archangel"):
         prs = _gh_paginated_list(f"repos/{repo}/pulls?state=open&per_page=100")
         for pr in prs:
             head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
@@ -992,7 +1024,7 @@ def build_dispatch_command(
 ) -> list[str]:
     """Build the exact `gh workflow run` argv for `decision.action` forwarding every validated option."""
     key = decision.source
-    if not KEY_RE.match(key):
+    if not KEY_RE.fullmatch(key):
         raise ValueError(f"refusing invalid source key: {key!r}")
     action = decision.action
     if action not in ("setup-auto.yml", "bump-sharded.yml", "evolution-controller.yml"):
@@ -1016,7 +1048,7 @@ def build_dispatch_command(
         if not isinstance(floor_bps, int) or isinstance(floor_bps, bool) or floor_bps != 9999:
             raise ValueError(f"refusing dispatch for {key}: preservation_floor_bps must be 9999, got {floor_bps!r}")
         up_libs = entry.get("upstream_updated_libs", [])
-        if not isinstance(up_libs, list) or any(not isinstance(u, str) or not KEY_RE.match(u) for u in up_libs):
+        if not isinstance(up_libs, list) or any(not isinstance(u, str) or not KEY_RE.fullmatch(u) for u in up_libs):
             raise ValueError(f"refusing dispatch for {key}: invalid upstream_updated_libs")
         cmd = [
             "gh",
@@ -1114,7 +1146,7 @@ def record_running_ledger_entry(
 ) -> None:
     """Persist `status: 'running'` to `dead-drop/ledger/<key>.json` before dispatching so Channel 4 locks immediately."""
     key = decision.source
-    if not KEY_RE.match(key):
+    if not KEY_RE.fullmatch(key):
         raise ValueError(f"invalid source key: {key!r}")
     if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", dead_drop_repo):
         raise ValueError(f"invalid dead_drop_repo: {dead_drop_repo!r}")

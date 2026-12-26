@@ -87,7 +87,11 @@ def read_intake_manifests_from_git(repo_dir: Path, rev: str) -> dict[str, dict[s
         name_to_path: dict[str, str] = {}
         commits: set[str] = set()
         toolchains: set[str] = set()
-        for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"{raw_path.strip()} at {rev}: invalid UTF-8 ({exc})") from exc
+        for lineno, line in enumerate(text.splitlines(), start=1):
             s = line.strip()
             if not s:
                 continue
@@ -439,6 +443,156 @@ def verify_override_authorization(
     return errs
 
 
+def extract_independent_check_summary(rep: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Extract strict fail-closed verdict, axiom counts, and full-coverage proof from an independent-check report.
+
+    Supports both:
+      1. `tengoku/scripts/ci/independent_check.py merge` reports (`axiom_scan.trusted_records` + `shards` with shard 0).
+      2. Compact summary reports with explicit `all_theorems: true`, integer `axiom_scan.sorry_axioms == 0`,
+         and list `axiom_scan.unexpected_axioms == []`.
+    Fails closed whenever any required field is missing, has an unexpected type, or indicates partial coverage.
+    """
+    errs: list[str] = []
+    if not isinstance(rep, dict):
+        return (
+            {"mode": "splitcheck", "verdict": "FAIL", "sorry_axioms": 1, "non_standard_axioms": 1, "all_theorems": False},
+            ["independent_check report root must be a JSON object"],
+        )
+
+    nanoda = rep.get("nanoda")
+    nanoda_ok = isinstance(nanoda, dict) and _is_int(nanoda.get("errors")) and nanoda["errors"] == 0
+    if not nanoda_ok:
+        errs.append("independent_check report nanoda.errors must be integer 0")
+
+    ax = rep.get("axiom_scan")
+    if not isinstance(ax, dict) or ax.get("passed") is not True:
+        errs.append("independent_check report axiom_scan.passed must be true")
+        return (
+            {
+                "mode": str(rep.get("mode") or "splitcheck"),
+                "verdict": "FAIL",
+                "sorry_axioms": 1,
+                "non_standard_axioms": 1,
+                "all_theorems": False,
+            },
+            errs,
+        )
+
+    if "trusted_records" in ax:
+        # Real `tengoku/scripts/ci/independent_check.py merge` schema
+        if not isinstance(nanoda, dict) or not _is_int(nanoda.get("declarations_checked")) or nanoda["declarations_checked"] <= 0:
+            errs.append("independent_check report nanoda.declarations_checked must be a positive integer")
+        failures = ax.get("failures")
+        if not isinstance(failures, list) or len(failures) != 0:
+            errs.append("independent_check report axiom_scan.failures must be an empty list")
+        resting = ax.get("resting_on_other_axioms")
+        if not isinstance(resting, dict):
+            errs.append("independent_check report axiom_scan.resting_on_other_axioms must be an object")
+            sorry_count = 1
+            other_count = 1
+        else:
+            if len(resting) != 0:
+                errs.append(f"independent_check report axiom_scan.resting_on_other_axioms must be empty (got {sorted(resting)})")
+            sorry_users = resting.get("sorryAx")
+            sorry_count = len(sorry_users) if isinstance(sorry_users, list) else (1 if "sorryAx" in resting else 0)
+            other_count = len(resting)
+
+        tr = ax.get("trusted_records")
+        tr_full = False
+        if not isinstance(tr, dict):
+            errs.append("independent_check report axiom_scan.trusted_records must be an object")
+        else:
+            total = tr.get("total")
+            in_export = tr.get("in_export")
+            std_only = tr.get("resting_only_on_standard_axioms")
+            resting_more = tr.get("resting_on_more")
+            missing_comp = tr.get("missing_from_compiled_libraries")
+            not_under_name = tr.get("intake_not_under_manifest_name")
+            not_compiled = tr.get("not_in_export_libraries_not_compiled")
+            if not _is_int(total) or total <= 0:
+                errs.append("independent_check report trusted_records.total must be a positive integer")
+            if not _is_int(in_export) or in_export != total:
+                errs.append(f"independent_check report trusted_records.in_export ({in_export!r}) != total ({total!r})")
+            if not _is_int(std_only) or std_only != total:
+                errs.append(f"independent_check report trusted_records.resting_only_on_standard_axioms ({std_only!r}) != total ({total!r})")
+            if not isinstance(resting_more, list) or len(resting_more) != 0:
+                errs.append("independent_check report trusted_records.resting_on_more must be an empty list")
+                other_count += len(resting_more) if isinstance(resting_more, list) else 1
+            if not isinstance(missing_comp, list) or len(missing_comp) != 0:
+                errs.append("independent_check report trusted_records.missing_from_compiled_libraries must be an empty list")
+            if not isinstance(not_under_name, list) or len(not_under_name) != 0:
+                errs.append("independent_check report trusted_records.intake_not_under_manifest_name must be an empty list")
+            if not isinstance(not_compiled, dict) or len(not_compiled) != 0:
+                errs.append("independent_check report trusted_records.not_in_export_libraries_not_compiled must be empty")
+            tr_full = (
+                _is_int(total)
+                and total > 0
+                and in_export == total
+                and std_only == total
+                and isinstance(resting_more, list)
+                and len(resting_more) == 0
+                and isinstance(missing_comp, list)
+                and len(missing_comp) == 0
+                and isinstance(not_under_name, list)
+                and len(not_under_name) == 0
+                and isinstance(not_compiled, dict)
+                and len(not_compiled) == 0
+            )
+
+        shards = rep.get("shards")
+        shards_full = False
+        if not isinstance(shards, list) or len(shards) == 0:
+            errs.append("independent_check report shards must be a non-empty list covering shard 0")
+        else:
+            has_seed_shard = any(isinstance(s, dict) and s.get("shard") == 0 for s in shards)
+            all_shards_checked = all(
+                isinstance(s, dict) and _is_int(s.get("declarations_checked")) and s["declarations_checked"] > 0
+                for s in shards
+            )
+            if not has_seed_shard:
+                errs.append("independent_check report shards missing shard 0 (seed coverage)")
+            if not all_shards_checked:
+                errs.append("independent_check report shards must each have positive integer declarations_checked")
+            shards_full = has_seed_shard and all_shards_checked
+
+        all_theorems = tr_full and shards_full
+    else:
+        # Compact report schema: require explicit typed axiom fields AND explicit all_theorems=True
+        if "sorry_axioms" not in ax or not _is_int(ax["sorry_axioms"]):
+            errs.append("independent_check report axiom_scan.sorry_axioms must be an explicit integer")
+            sorry_count = 1
+        else:
+            sorry_count = int(ax["sorry_axioms"])
+            if sorry_count != 0:
+                errs.append("independent_check report axiom_scan.sorry_axioms must be 0")
+
+        if "unexpected_axioms" not in ax or not isinstance(ax["unexpected_axioms"], list):
+            errs.append("independent_check report axiom_scan.unexpected_axioms must be an explicit list")
+            other_count = 1
+        else:
+            other_count = len(ax["unexpected_axioms"])
+            if other_count != 0:
+                errs.append("independent_check report axiom_scan.unexpected_axioms must be empty")
+
+        if rep.get("all_theorems") is not True:
+            errs.append("independent_check report must explicitly assert full theorem coverage (all_theorems: true)")
+            all_theorems = False
+        else:
+            all_theorems = True
+
+    verdict = "PASS" if (not errs and nanoda_ok and sorry_count == 0 and other_count == 0 and all_theorems) else "FAIL"
+    return (
+        {
+            "mode": str(rep.get("mode") or "splitcheck"),
+            "verdict": verdict,
+            "sorry_axioms": sorry_count,
+            "non_standard_axioms": other_count,
+            "all_theorems": all_theorems,
+        },
+        errs,
+    )
+
+
 def verify_independent_check_report(
     independent_check: dict[str, Any],
     report_bytes: bytes,
@@ -448,7 +602,7 @@ def verify_independent_check_report(
     expected_tengoku_tree_sha: str,
     expected_data_intake_tree_sha: str,
 ) -> list[str]:
-    """Verify independent-check report digest, contents, commit, toolchain, and tree bindings."""
+    """Verify independent-check report digest, contents, commit, toolchain, full coverage, and tree bindings."""
     errs: list[str] = []
     if not isinstance(report_bytes, (bytes, bytearray)) or not report_bytes:
         return ["missing independent_check_report_bytes"]
@@ -467,20 +621,11 @@ def verify_independent_check_report(
     if rep.get("toolchain") != expected_toolchain:
         errs.append(f"independent_check report toolchain {rep.get('toolchain')!r} != {expected_toolchain!r}")
     if "tengoku_tree_sha" in rep and rep.get("tengoku_tree_sha") != expected_tengoku_tree_sha:
-        errs.append(f"independent_check report tengoku_tree_sha mismatch")
+        errs.append("independent_check report tengoku_tree_sha mismatch")
     if "data_intake_tree_sha" in rep and rep.get("data_intake_tree_sha") != expected_data_intake_tree_sha:
-        errs.append(f"independent_check report data_intake_tree_sha mismatch")
-    nanoda = rep.get("nanoda")
-    if not isinstance(nanoda, dict) or nanoda.get("errors") != 0:
-        errs.append("independent_check report nanoda.errors must be 0")
-    ax = rep.get("axiom_scan")
-    if not isinstance(ax, dict) or ax.get("passed") is not True:
-        errs.append("independent_check report axiom_scan.passed must be true")
-    else:
-        if ax.get("sorry_axioms", 0) != 0:
-            errs.append("independent_check report axiom_scan.sorry_axioms must be 0")
-        if ax.get("unexpected_axioms"):
-            errs.append("independent_check report axiom_scan.unexpected_axioms must be empty")
+        errs.append("independent_check report data_intake_tree_sha mismatch")
+    _, summary_errs = extract_independent_check_summary(rep)
+    errs.extend(summary_errs)
     return errs
 
 

@@ -661,6 +661,33 @@ class TestCannonPoll(unittest.TestCase):
         self.assertFalse(dec_sb_done.fire)
         self.assertFalse(next(v for v in dec_sb_done.votes if v.channel == "ch1_tengoku_main").go)
 
+        # Channel 2 vetoes sandbox self-bump when a seed OR graduation PR is open in competemath/tengoku-sandbox
+        world["tengoku_sandbox_toolchain"] = "leanprover/lean4:v4.34.0-rc2"
+        for pr_obj in (
+            {"repo": "competemath/tengoku-sandbox", "number": 7, "title": "evolution-seed: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution/seed-v4.37.1"},
+            {"repo": "competemath/tengoku-sandbox", "number": 8, "title": "evolution-promote: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution/v4.37.1"},
+        ):
+            world["open_prs"] = [pr_obj]
+            dec_sb_pr = self._decision_for(cp.evaluate_poll(intake_sb, world), "tengoku-self")
+            self.assertFalse(dec_sb_pr.fire)
+            self.assertFalse(next(v for v in dec_sb_pr.votes if v.channel == "ch2_open_prs").go)
+            # Sandbox PR must NOT falsely block prod self-bump!
+            dec_prod_ok = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")
+            self.assertTrue(dec_prod_ok.fire, dec_prod_ok.votes)
+        world["open_prs"] = []
+
+        # Trailing newline in key or upstream_updated_libs MUST be rejected by KEY_RE.fullmatch in Ch5 & build_dispatch_command
+        intake_nl = json.loads(json.dumps(intake))
+        intake_nl["sources"]["tengoku-self"]["upstream_updated_libs"] = ["pfr\n"]
+        dec_nl = self._decision_for(cp.evaluate_poll(intake_nl, world), "tengoku-self")
+        self.assertFalse(dec_nl.fire)
+        self.assertFalse(next(v for v in dec_nl.votes if v.channel == "ch5_registration_and_caps").go)
+        with self.assertRaises(ValueError):
+            cp.build_dispatch_command(dec, intake_nl, workflow_inputs=world["workflow_inputs"])
+        bad_key_dec = cp.SourceDecision("tengoku-self\n", True, "evolution-controller.yml", "competemath/emissary-archangel", "sha256:x", [])
+        with self.assertRaises(ValueError):
+            cp.build_dispatch_command(bad_key_dec, intake, workflow_inputs=world["workflow_inputs"])
+
         # Channel 1 vetoes once tengoku main is already on v4.37.1
         world["tengoku_main_toolchain"] = "leanprover/lean4:v4.37.1"
         dec_done = self._decision_for(cp.evaluate_poll(intake, world), "tengoku-self")

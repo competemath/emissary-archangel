@@ -553,8 +553,10 @@ jobs:
             mkdir -p evo-out/ic-art
             GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh run download "$ic_run_id" -R "$TENGOKU_REPO" -D evo-out/ic-art
             python3 - <<'PY'
-          import hashlib, json
+          import hashlib, json, sys
           from pathlib import Path
+          sys.path.insert(0, "scripts/evolution")
+          import controller
           ic_meta_in = json.loads(Path("evo-out/verified-independent-check-run.json").read_text(encoding="utf-8"))
           rep_files = sorted(Path("evo-out/ic-art").rglob("*.json"))
           report_path = next((p for p in rep_files if "report" in p.name.lower()), rep_files[0] if rep_files else None)
@@ -563,14 +565,15 @@ jobs:
           raw = report_path.read_bytes()
           Path("evo-out/independent-check-report.json").write_bytes(raw)
           rep = json.loads(raw.decode("utf-8"))
-          ax = rep.get("axiom_scan") or {}
-          nanoda = rep.get("nanoda") or {}
+          summary, errs = controller.extract_independent_check_summary(rep)
+          if errs:
+              raise SystemExit("invalid or partial independent-check report: " + "; ".join(errs))
           ic_doc = {
-              "mode": rep.get("mode", "splitcheck"),
-              "verdict": "PASS" if (nanoda.get("errors") == 0 and ax.get("passed") is True) else "FAIL",
-              "sorry_axioms": int(ax.get("sorry_axioms", 0)),
-              "non_standard_axioms": len(ax.get("unexpected_axioms") or []),
-              "all_theorems": True,
+              "mode": summary["mode"],
+              "verdict": summary["verdict"],
+              "sorry_axioms": summary["sorry_axioms"],
+              "non_standard_axioms": summary["non_standard_axioms"],
+              "all_theorems": summary["all_theorems"],
               "run_id": int(ic_meta_in["run_id"]),
               "commit": str(ic_meta_in["commit"]),
               "report_sha256": hashlib.sha256(raw).hexdigest(),

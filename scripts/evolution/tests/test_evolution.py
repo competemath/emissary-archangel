@@ -67,12 +67,14 @@ def _make_ic_report_and_meta(
     data_intake_tree_sha: str = TREE_SHA_2,
     nanoda_errors: int = 0,
     axiom_passed: bool = True,
+    all_theorems: bool = True,
 ) -> tuple[dict, bytes]:
     rep = {
         "commit": commit,
         "toolchain": toolchain,
         "tengoku_tree_sha": tengoku_tree_sha,
         "data_intake_tree_sha": data_intake_tree_sha,
+        "all_theorems": all_theorems,
         "nanoda": {"errors": nanoda_errors},
         "axiom_scan": {"passed": axiom_passed, "sorry_axioms": 0, "unexpected_axioms": []},
     }
@@ -82,7 +84,7 @@ def _make_ic_report_and_meta(
         "verdict": "PASS",
         "sorry_axioms": 0,
         "non_standard_axioms": 0,
-        "all_theorems": True,
+        "all_theorems": all_theorems,
         "run_id": 12345,
         "commit": commit,
         "report_sha256": hashlib.sha256(raw).hexdigest(),
@@ -235,6 +237,11 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             (lib / "Escape.lean").symlink_to(outside)
             self.assertIsNone(safe_patch._resolve_regular_file_inside(lib, "Escape.lean"))
 
+            # Final file symlink inside lib aliasing another file MUST also be rejected
+            (lib / "Src/Demo/Alias.lean").symlink_to("FailMod.lean")
+            self.assertIsNone(safe_patch._resolve_regular_file_inside(lib, "Demo/Alias.lean"))
+            self.assertIsNone(safe_patch._resolve_regular_file_inside(lib, "Src/Demo/Alias.lean"))
+
     def test_attack_payloads_rejected_before_lean_runs(self) -> None:
         attacks = [
             ("RCE #eval", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+#eval IO.println \"pwn\"\n"),
@@ -256,6 +263,14 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             ("Path traversal", "diff --git a/../lakefile.lean b/../lakefile.lean\n--- a/../lakefile.lean\n+++ b/../lakefile.lean\n@@ -1 +1 @@\n-x\n+y\n"),
             ("Outside root", "diff --git a/Other/A.lean b/Other/A.lean\n--- a/Other/A.lean\n+++ b/Other/A.lean\n@@ -1 +1 @@\n-x\n+y\n"),
             ("Binary patch", "diff --git a/Demo/A.lean b/Demo/A.lean\nGIT binary patch\nliteral 4\n"),
+            ("String interpolation sorry P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def s := s!\"val={sorry}\"\n"),
+            ("String interpolation unsafeCast P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def s := m!\"val={unsafeCast 0}\"\n"),
+            ("String interpolation run_tac P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def s := s!\"val={run_tac pure ()}\"\n"),
+            ("Nested quote comment in interpolation P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def s := s!\"{\"--\"} {sorry}\"\n"),
+            ("Dash-dash inside string literal P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def s := \"a--b\" ++ sorry\n"),
+            ("Raw string with quote and dash-dash P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def s := r#\"a \" -- \"# ++ sorry\n"),
+            ("Char quote literal before dash-dash string P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def s := '\"' ++ \"--\" ++ sorry\n"),
+            ("Guillemet quote before dash-dash string P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+def «\"» := \"--\" ++ sorry\n"),
         ]
         for label, payload in attacks:
             _, errs = safe_patch.validate_patch_bytes(payload.encode("utf-8"), allowed_roots=["Demo"], ctx=label)
@@ -373,11 +388,18 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertFalse(rep_empty["meets_floor"])
         self.assertEqual(rep_empty["actual_bps_floor"], 0)
 
-        # Unresolvable git rev fails closed with RuntimeError
+        # Unresolvable git rev AND invalid UTF-8 manifest fail closed with RuntimeError
         with tempfile.TemporaryDirectory() as td:
             repo = _make_git_lib(Path(td), {"README.md": "hi\n"})
             with self.assertRaises(RuntimeError):
                 controller.read_intake_manifests_from_git(repo, "refs/heads/does-not-exist")
+            bad_m = repo / "data" / "intake" / "badutf8" / "manifest.jsonl"
+            bad_m.parent.mkdir(parents=True, exist_ok=True)
+            bad_m.write_bytes(b'{"name": "Bad\xffName"}\n')
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "bad-utf8"], cwd=repo, check=True)
+            with self.assertRaises(RuntimeError):
+                controller.read_intake_manifests_from_git(repo, "HEAD")
 
     def test_parity_proof_requires_all_10_tools_including_frugal(self) -> None:
         # Independently assert exact 10-tool membership and length
@@ -386,6 +408,9 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertEqual(len(parity_proof.REQUIRED_PARITY_TOOLS), 10)
         self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.34.0-rc2"), parity_proof.LEAN4EXPORT_PINS["v4.34"])
         self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.37.1"), parity_proof.LEAN4EXPORT_PINS["v4.37"])
+        # Unpinned future/unlisted minors MUST fail closed (never silently reuse v4.37 pin)
+        self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.38.0"), "")
+        self.assertEqual(parity_proof._resolve_lean4export_commit("leanprover/lean4:v4.36.0"), "")
 
         good = _make_valid_parity_doc()
         self.assertEqual(
@@ -522,6 +547,21 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertTrue(sharded_keys <= declared["bump-sharded.yml"], sharded_keys - declared["bump-sharded.yml"])
         self.assertTrue(lib_keys <= declared["bump-library.yml"], lib_keys - declared["bump-library.yml"])
 
+        # evolution-controller.yml must use extract_independent_check_summary (never hardcoding all_theorems=True)
+        self.assertIn("controller.extract_independent_check_summary(rep)", ctrl)
+        self.assertNotIn('"all_theorems": True', ctrl)
+
+        # bump-library.yml attest & bump-sharded.yml finish must propagate TENGOKU_REPO/TARGET_BRANCH to FROM_TREE lookups
+        for wf_name in ("bump-library.yml", "bump-sharded.yml"):
+            wf_txt = (wf_dir / wf_name).read_text(encoding="utf-8")
+            self.assertIn("raw.githubusercontent.com/${TENGOKU_REPO:-competemath/tengoku}/${TARGET_BRANCH:-main}/Tengoku/$ns.lean", wf_txt)
+            self.assertIn("api.github.com/repos/${TENGOKU_REPO:-competemath/tengoku}/contents/data/intake/$KEY/parts?ref=${TARGET_BRANCH:-main}", wf_txt)
+
+        # colab/evolution_worker.ipynb must parse as JSON and validate BUMP_ID before deleting run_drop_dir
+        nb = json.loads((EVO_DIR.parents[1] / "colab" / "evolution_worker.ipynb").read_text(encoding="utf-8"))
+        cell3 = "".join(nb["cells"][3]["source"])
+        self.assertLess(cell3.index("Invalid BUMP_ID"), cell3.index("shutil.rmtree(run_drop_dir)"))
+
     def test_graduation_manifest_enforces_authenticated_override_and_verified_ic_report(self) -> None:
         parity = _make_valid_parity_doc()
         ic, ic_raw = _make_ic_report_and_meta()
@@ -591,6 +631,70 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
             evo_head_sha=BASE_SHA, independent_check_report_bytes=ic_raw,
         )
         self.assertEqual(grad["evolution_branch"], "evolution/v4.37.1")
+
+        # Omitted or mistyped sorry_axioms / unexpected_axioms / all_theorems MUST be rejected (fail closed)
+        for bad_rep in (
+            {"commit": BASE_SHA, "toolchain": "leanprover/lean4:v4.37.1", "all_theorems": True, "nanoda": {"errors": 0}, "axiom_scan": {"passed": True}},
+            {"commit": BASE_SHA, "toolchain": "leanprover/lean4:v4.37.1", "all_theorems": True, "nanoda": {"errors": 0}, "axiom_scan": {"passed": True, "sorry_axioms": "0", "unexpected_axioms": []}},
+            {"commit": BASE_SHA, "toolchain": "leanprover/lean4:v4.37.1", "all_theorems": True, "nanoda": {"errors": 0}, "axiom_scan": {"passed": True, "sorry_axioms": False, "unexpected_axioms": []}},
+            {"commit": BASE_SHA, "toolchain": "leanprover/lean4:v4.37.1", "all_theorems": True, "nanoda": {"errors": 0}, "axiom_scan": {"passed": True, "sorry_axioms": 0, "unexpected_axioms": None}},
+            {"commit": BASE_SHA, "toolchain": "leanprover/lean4:v4.37.1", "nanoda": {"errors": 0}, "axiom_scan": {"passed": True, "sorry_axioms": 0, "unexpected_axioms": []}},
+            {"commit": BASE_SHA, "toolchain": "leanprover/lean4:v4.37.1", "all_theorems": False, "nanoda": {"errors": 0}, "axiom_scan": {"passed": True, "sorry_axioms": 0, "unexpected_axioms": []}},
+        ):
+            raw_b = (json.dumps(bad_rep, sort_keys=True) + "\n").encode("utf-8")
+            meta_b = {**ic, "report_sha256": hashlib.sha256(raw_b).hexdigest()}
+            with self.assertRaises(ValueError):
+                controller.make_graduation_manifest(
+                    "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, meta_b, pres_ok,
+                    evo_head_sha=BASE_SHA, independent_check_report_bytes=raw_b,
+                )
+
+        # Real `tengoku/scripts/ci/independent_check.py merge` schema with full trusted_records + shard 0 succeeds
+        merged_rep = {
+            "commit": BASE_SHA,
+            "toolchain": "leanprover/lean4:v4.37.1",
+            "nanoda": {"declarations_checked": 50000, "errors": 0},
+            "axiom_scan": {
+                "passed": True,
+                "failures": [],
+                "resting_on_other_axioms": {},
+                "trusted_records": {
+                    "total": 10000,
+                    "in_export": 10000,
+                    "resting_only_on_standard_axioms": 10000,
+                    "intake_theorems": 10000,
+                    "resting_on_more": [],
+                    "missing_from_compiled_libraries": [],
+                    "intake_not_under_manifest_name": [],
+                    "not_in_export_libraries_not_compiled": {},
+                },
+            },
+            "shards": [{"shard": 0, "declarations_checked": 40000}, {"shard": 1, "declarations_checked": 10000}],
+        }
+        summary, s_errs = controller.extract_independent_check_summary(merged_rep)
+        self.assertEqual(s_errs, [])
+        self.assertEqual(summary["verdict"], "PASS")
+        self.assertTrue(summary["all_theorems"])
+        merged_raw = (json.dumps(merged_rep, sort_keys=True) + "\n").encode("utf-8")
+        merged_meta = {**summary, "run_id": 55555, "commit": BASE_SHA, "report_sha256": hashlib.sha256(merged_raw).hexdigest()}
+        grad_merged = controller.make_graduation_manifest(
+            "v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, merged_meta, pres_ok,
+            evo_head_sha=BASE_SHA, independent_check_report_bytes=merged_raw,
+        )
+        self.assertEqual(grad_merged["evolution_branch"], "evolution/v4.37.1")
+
+        # Partial merged report (uncompiled library, missing shard 0, or non-standard axiom) MUST fail closed
+        for mutator in (
+            lambda r: r["axiom_scan"]["trusted_records"].update({"not_in_export_libraries_not_compiled": {"foo": 3}}),
+            lambda r: r["axiom_scan"]["trusted_records"].update({"in_export": 9999}),
+            lambda r: r.update({"shards": [{"shard": 1, "declarations_checked": 10000}]}),
+            lambda r: r["axiom_scan"].update({"resting_on_other_axioms": {"sorryAx": ["T.1"]}}),
+        ):
+            bad_m = json.loads(json.dumps(merged_rep))
+            mutator(bad_m)
+            bad_s, bad_errs = controller.extract_independent_check_summary(bad_m)
+            self.assertTrue(bad_errs)
+            self.assertEqual(bad_s["verdict"], "FAIL")
 
     def test_plan_inputs_heavy_supports_evolution_knobs(self) -> None:
         long_key = "a" * 80

@@ -115,30 +115,101 @@ FORBIDDEN_DIFF_HEADERS = (
 )
 
 
-def _strip_inline_lean_comment_and_strings(line: str) -> str:
-    """Strip inline `--` comments and mask double-quoted string literal contents (`"..."` -> `""`)."""
-    out: list[str] = []
+def _strip_inline_lean_comment(line: str) -> str:
+    """Strip ONLY top-level inline `--` comments while preserving all string & interpolation contents.
+
+    Tracking string literals (`"..."`), raw strings (`r#+"..."#+`), and interpolated strings (`s!"...{...}..."`)
+    ensures `--` inside strings or `{...}` interpolations never hides trailing code, while keeping every
+    character inside string literals and `{...}` interpolation expressions visible to `BANNED_ADDED_PATTERNS`.
+    """
+    n = len(line)
+    i = 0
     in_str = False
-    esc = False
-    for idx, ch in enumerate(line):
-        if esc:
-            esc = False
-            continue
+    str_interp = False
+    raw_hashes: int | None = None
+    # Stack of `(outer_was_interp, brace_depth)` when inside `{...}` of an interpolated string
+    interp_stack: list[int] = []
+
+    while i < n:
+        ch = line[i]
         if in_str:
+            if raw_hashes is not None:
+                if ch == '"' and line[i + 1 : i + 1 + raw_hashes] == "#" * raw_hashes:
+                    i += 1 + raw_hashes
+                    in_str = False
+                    raw_hashes = None
+                    continue
+                i += 1
+                continue
             if ch == "\\":
-                esc = True
-            elif ch == '"':
+                i += 2
+                continue
+            if str_interp and ch == "{":
                 in_str = False
-                out.append('"')
+                str_interp = False
+                interp_stack.append(1)
+                i += 1
+                continue
+            if ch == '"':
+                in_str = False
+                str_interp = False
+            i += 1
             continue
+
+        # Not currently inside a string literal
+        if ch == "-" and i + 1 < n and line[i + 1] == "-" and not interp_stack:
+            return line[:i]
+
+        # Check for Lean raw string literal: `r#+"`
+        if ch == "r" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            j = i + 1
+            while j < n and line[j] == "#":
+                j += 1
+            if j > i + 1 and j < n and line[j] == '"':
+                in_str = True
+                str_interp = False
+                raw_hashes = j - (i + 1)
+                i = j + 1
+                continue
+
+        # Skip guillemet-quoted Lean identifiers (`«...»`, e.g. `«"»`) so quotes inside don't toggle string state
+        if ch == "«":
+            end_g = line.find("»", i + 1)
+            if end_g != -1:
+                i = end_g + 1
+                continue
+
+        # Skip Lean char literals (`'"'`, `'\\''`, `'\\x22'`, `'\\u0022'`) when not an identifier suffix
+        if ch == "'" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] in "_'»")):
+            if i + 2 < n and line[i + 1] != "\\" and line[i + 1] != "'" and line[i + 2] == "'":
+                i += 3
+                continue
+            if i + 3 < n and line[i + 1] == "\\":
+                end_c = line.find("'", i + 3)
+                if end_c != -1 and end_c - i <= 8:
+                    i = end_c + 1
+                    continue
+
         if ch == '"':
             in_str = True
-            out.append('"')
-        elif ch == "-" and idx + 1 < len(line) and line[idx + 1] == "-":
-            break
-        else:
-            out.append(ch)
-    return "".join(out)
+            str_interp = i > 0 and line[i - 1] == "!"
+            raw_hashes = None
+            i += 1
+            continue
+
+        if interp_stack:
+            if ch == "{":
+                interp_stack[-1] += 1
+            elif ch == "}":
+                interp_stack[-1] -= 1
+                if interp_stack[-1] == 0:
+                    interp_stack.pop()
+                    in_str = True
+                    str_interp = True
+                    raw_hashes = None
+        i += 1
+
+    return line
 
 
 def _is_under_roots(rel: str, allowed_roots: list[str] | None) -> bool:
@@ -268,7 +339,7 @@ def validate_patch_bytes(
             continue
         if in_hunk and line.startswith("+"):
             body = line[1:]
-            stripped = _strip_inline_lean_comment_and_strings(body)
+            stripped = _strip_inline_lean_comment(body)
             if pending_set_option_line is not None and stripped.strip():
                 lead_m = SET_OPTION_LEADING_NAME_RE.match(stripped)
                 if not lead_m or lead_m.group(1) not in ALLOWED_SET_OPTIONS:
@@ -410,16 +481,19 @@ def _resolve_regular_file_inside(lib_dir: Path, rel: str) -> tuple[Path, str] | 
     """Resolve `lib_dir / rel` strictly inside `lib_dir`, returning `(real_path, real_rel)`.
 
     Allows internal `link_srcdir.py` directory symlinks whose resolved target stays strictly inside
-    `lib_dir.resolve()`, while rejecting any symlink/path escaping `lib_dir` or non-regular files.
+    `lib_dir.resolve()`, while rejecting final file symlinks, any symlink/path escaping `lib_dir`,
+    or non-regular files.
     """
     root_real = lib_dir.resolve()
     cand = root_real.joinpath(*Path(rel).parts)
+    if cand.is_symlink():
+        return None
     try:
         real = cand.resolve(strict=True)
         real_rel = real.relative_to(root_real).as_posix()
     except (OSError, ValueError):
         return None
-    if not real.is_file() or real.is_symlink():
+    if not real.is_file():
         return None
     parts = Path(real_rel).parts
     if not real_rel.endswith(".lean") or any(p == ".git" for p in parts) or parts[-1] == "lakefile.lean":
