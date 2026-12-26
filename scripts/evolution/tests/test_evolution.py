@@ -125,7 +125,7 @@ class TestSafePatchZeroTrust(unittest.TestCase):
             ("#exit command", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+#exit\n"),
             ("Block comment smuggling", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+/- comment -/\n"),
             ("Uncommenting block comment P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-/- axiom evil : False\n+theorem a : True := trivial\n"),
-            ("Uncommenting line comment P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n--- sorry\n+theorem a : True := trivial\n"),
+            ("Uncommenting line comment P0", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-  -- sorry\n+theorem a : True := trivial\n"),
             ("Disallowed set_option", "diff --git a/Demo/A.lean b/Demo/A.lean\n--- a/Demo/A.lean\n+++ b/Demo/A.lean\n@@ -1 +1 @@\n-theorem a : True := trivial\n+set_option debug.skipKernelTC true\n"),
             ("Path traversal", "diff --git a/../lakefile.lean b/../lakefile.lean\n--- a/../lakefile.lean\n+++ b/../lakefile.lean\n@@ -1 +1 @@\n-x\n+y\n"),
             ("Outside root", "diff --git a/Other/A.lean b/Other/A.lean\n--- a/Other/A.lean\n+++ b/Other/A.lean\n@@ -1 +1 @@\n-x\n+y\n"),
@@ -296,20 +296,25 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
             controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_fail)
 
         pres_ok = {**pres_fail, "preserved_theorems": 9999, "missing_theorems": 1, "actual_bps_floor": 9999, "meets_floor": True}
-        # Mismatched bump_id vs target_toolchain MUST fail!
+        # Mismatched bump_id vs target_toolchain MUST fail even when parity doc matches target_toolchain!
+        parity_436 = dict(parity, bump_id="v4.36.0", toolchain="leanprover/lean4:v4.36.0")
+        parity_436["sha256"] = parity_proof.compute_proof_digest(parity_436)
         with self.assertRaises(ValueError):
-            controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.36.0", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_ok)
+            controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.36.0", TREE_SHA_1, TREE_SHA_2, parity_436, ic, pres_ok)
         grad = controller.make_graduation_manifest("v4.37.1", "leanprover/lean4:v4.37.1", TREE_SHA_1, TREE_SHA_2, parity, ic, pres_ok)
         self.assertEqual(grad["evolution_branch"], "evolution/v4.37.1")
 
     def test_plan_inputs_heavy_supports_evolution_knobs(self) -> None:
-        parsed = plan_inputs.parse_heavy("swap_gb=32;frugal_fallback=auto;target_branch=evolution/v4.37.1;colab_patch=v4.37.1/demo")
+        pin = f"v4.37.1/demo@{'a' * 64}"
+        parsed = plan_inputs.parse_heavy(f"swap_gb=32;frugal_fallback=auto;target_branch=evolution/v4.37.1;colab_patch={pin}")
         self.assertEqual(parsed["swap_gb"], "32")
         self.assertEqual(parsed["frugal_fallback"], "auto")
         self.assertEqual(parsed["target_branch"], "evolution/v4.37.1")
-        self.assertEqual(parsed["colab_patch"], "v4.37.1/demo")
+        self.assertEqual(parsed["colab_patch"], pin)
         with self.assertRaises(ValueError):
             plan_inputs.parse_heavy("target_branch=feature/evil")
+        with self.assertRaises(ValueError):
+            plan_inputs.parse_heavy("colab_patch=v4.37.1/demo")
         with self.assertRaises(ValueError):
             plan_inputs.parse_heavy("colab_patch=../etc/passwd")
 

@@ -49,7 +49,7 @@ HEAVY_DEFAULTS = {
     "colab_patch": "",
 }
 EVO_BRANCH_RE = re.compile(r"^(?:main|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
-COLAB_PATCH_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}(?:@[0-9a-f]{64})?$")
+COLAB_PATCH_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,63}@[0-9a-f]{64}$")
 MAX_BUILD_TIMEOUT_MIN = 170  # the shard job has 345 minutes; its setup and Gate 2 come out of them
 
 

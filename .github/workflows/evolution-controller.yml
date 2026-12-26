@@ -185,12 +185,14 @@ jobs:
                       idx += 1
               return rows
 
-          # 1. Verify evolution-preflight.yml run specifically matching (bump_id, target_tc) + artifact
+          # 1. Verify evolution-preflight.yml run specifically matching (bump_id, target_tc) + run_id + SLSA attestation
           parity_valid = False
           verified_parity_doc = None
           expected_title_tag = f"{bump_id} ({target_tc})"
           for row in gh_api_pages("repos/competemath/emissary-archangel/actions/workflows/evolution-preflight.yml/runs?branch=main&status=success&per_page=100"):
-              if row.get("conclusion") != "success":
+              if row.get("conclusion") != "success" or row.get("event") != "workflow_dispatch":
+                  continue
+              if str((row.get("head_repository") or {}).get("full_name") or "").lower() != "competemath/emissary-archangel":
                   continue
               if expected_title_tag not in str(row.get("display_title") or ""):
                   continue
@@ -205,7 +207,16 @@ jobs:
                   )
                   proof_file = Path(td) / f"feature-parity-{bump_id}.json"
                   if dl.returncode == 0 and proof_file.is_file():
+                      att = subprocess.run(
+                          ["gh", "attestation", "verify", str(proof_file), "--repo", "competemath/emissary-archangel",
+                           "--signer-workflow", "competemath/emissary-archangel/.github/workflows/evolution-preflight.yml"],
+                          capture_output=True, text=True, check=False,
+                      )
+                      if att.returncode != 0:
+                          continue
                       doc = json.loads(proof_file.read_text(encoding="utf-8"))
+                      if not isinstance(doc, dict) or doc.get("run_id") != int(run_id) or doc.get("bump_id") != bump_id:
+                          continue
                       parity_errs = parity_proof.verify_proof_document(doc, expected_toolchain=target_tc)
                       if len(parity_errs) == 0:
                           parity_valid = True
@@ -213,13 +224,17 @@ jobs:
                           Path("evo-out/verified-parity.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
                           break
 
-          # 2. Check open seed / graduation PRs and override.json on target Tengoku repo
+          # 2. Check open seed / graduation PRs (same-repo head only; forks cannot spoof) and override.json
           seed_pr_open = False
           promote_pr_open = False
           open_prs = gh_api_pages(f"repos/{tg_repo}/pulls?state=open&per_page=100")
           for pr in open_prs:
               base_r = str((pr.get("base") or {}).get("ref") or "")
-              head_r = str((pr.get("head") or {}).get("ref") or "")
+              head_obj = pr.get("head") or {}
+              head_r = str(head_obj.get("ref") or "")
+              head_repo = str(((head_obj.get("repo") or {}).get("full_name")) or "").lower()
+              if head_repo != tg_repo.lower():
+                  continue
               labels = {str(lb.get("name") or "") for lb in (pr.get("labels") or [])}
               if base_r == evo_branch and ("evolution-seed" in labels or f"seed-{bump_id}" in head_r):
                   seed_pr_open = True
@@ -228,9 +243,14 @@ jobs:
 
           has_override = False
           evo_head_sha = ""
+          seed_since_iso = ""
           if os.environ["HAS_EVO_BRANCH"] == "true":
               evo_head_sha = subprocess.run(
                   ["git", "-C", "tengoku", "rev-parse", f"origin/{evo_branch}"],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              seed_since_iso = subprocess.run(
+                  ["git", "-C", "tengoku", "log", "-1", "--format=%cI", f"origin/{evo_branch}", "--", f"data/evolution/{bump_id}/seed.json"],
                   capture_output=True, text=True, check=False,
               ).stdout.strip()
               has_override = subprocess.run(
@@ -264,6 +284,8 @@ jobs:
                   if r_m.returncode == 0:
                       try:
                           md = json.loads(r_m.stdout)
+                          if not isinstance(md, dict):
+                              continue
                           src_k = md.get("source")
                           psha = md.get("patch_sha256")
                           if (
@@ -277,23 +299,33 @@ jobs:
                       except ValueError:
                           pass
 
-          # 5. Paginated active-run & job-headroom inspection scoped to bump_id
+          # 5. Paginated active-run & job-headroom inspection scoped strictly to exact run titles since evolution seed
           in_flight_libs = set()
           attempted_libs = set()
           ready_to_open = set()
           active_runner_jobs = 0
-          evo_open_pr_heads = {str((pr.get("head") or {}).get("ref") or "") for pr in open_prs if (pr.get("base") or {}).get("ref") == evo_branch}
+          evo_open_pr_heads = {
+              str((pr.get("head") or {}).get("ref") or "")
+              for pr in open_prs
+              if (pr.get("base") or {}).get("ref") == evo_branch
+              and str((((pr.get("head") or {}).get("repo") or {}).get("full_name")) or "").lower() == tg_repo.lower()
+          }
+          plan_sources = {lib_spec["source"] for lib_spec in plan["libraries"]}
+          title_to_src = {}
+          for src in plan_sources:
+              title_to_src[f"bump {src}"] = src
+              title_to_src[f"bump {src} (from tree)"] = src
+              title_to_src[f"bump-sharded {src}"] = src
+              title_to_src[f"bump-sharded {src} (from tree)"] = src
           for wf_name in ("bump-library.yml", "bump-sharded.yml"):
               for row in gh_api_pages(f"repos/competemath/emissary-archangel/actions/workflows/{wf_name}/runs?branch=main&per_page=100"):
                   st = row.get("status")
                   title = str(row.get("display_title") or "")
-                  matched_src = None
-                  for lib_spec in plan["libraries"]:
-                      src = lib_spec["source"]
-                      if f" {src}" in title or title.endswith(f" {src}"):
-                          matched_src = src
-                          break
+                  matched_src = title_to_src.get(title)
                   if not matched_src:
+                      continue
+                  created_at = str(row.get("created_at") or "")
+                  if seed_since_iso and created_at and created_at < seed_since_iso:
                       continue
                   if st in ("queued", "in_progress", "waiting", "pending"):
                       in_flight_libs.add(matched_src)
@@ -306,7 +338,7 @@ jobs:
                   elif st == "completed":
                       attempted_libs.add(matched_src)
                       if row.get("conclusion") == "success" and matched_src in {r["source"] for r in pres.get("residuals", [])}:
-                          if not any(matched_src in h for h in evo_open_pr_heads):
+                          if not any(h.endswith(f"/{matched_src}") or f"-{matched_src}" in h for h in evo_open_pr_heads):
                               ready_to_open.add(matched_src)
 
           state = {

@@ -210,9 +210,9 @@ def main() -> None:
     if a.colab_patch:
         import hashlib as _hashlib
         import re as _re
-        m_cp = _re.fullmatch(r"(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)/([a-z0-9][a-z0-9-]{0,63})(?:@([0-9a-f]{64}))?", a.colab_patch)
+        m_cp = _re.fullmatch(r"(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)/([a-z0-9][a-z0-9-]{0,63})@([0-9a-f]{64})", a.colab_patch)
         if not m_cp:
-            raise SystemExit(f"invalid --colab-patch: {a.colab_patch!r}")
+            raise SystemExit(f"invalid --colab-patch (must include @<64-hex-sha256>): {a.colab_patch!r}")
         bump_id, pkey, pinned_sha = m_cp.group(1), m_cp.group(2), m_cp.group(3)
         if a.key and pkey != a.key:
             raise SystemExit(f"--colab-patch key {pkey!r} != --key {a.key!r}")
@@ -227,10 +227,9 @@ def main() -> None:
                  "-o", str(drop_dir / f"{pkey}{ext}")],
                 check=True,
             )
-        if pinned_sha:
-            actual_sha = _hashlib.sha256((drop_dir / f"{pkey}.patch").read_bytes()).hexdigest()
-            if actual_sha != pinned_sha:
-                raise SystemExit(f"colab patch digest mismatch (pinned {pinned_sha[:12]} != downloaded {actual_sha[:12]})")
+        actual_sha = _hashlib.sha256((drop_dir / f"{pkey}.patch").read_bytes()).hexdigest()
+        if actual_sha != pinned_sha:
+            raise SystemExit(f"colab patch digest mismatch (pinned {pinned_sha[:12]} != downloaded {actual_sha[:12]})")
         rep = json.loads(Path(f"tb-{res['last']}.json").read_text(encoding="utf-8"))
         owned_mods = set(names)
         failed_files, passed_files = [], []
