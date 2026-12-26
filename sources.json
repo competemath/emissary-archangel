@@ -3830,6 +3830,191 @@
         "SpectralStoneSolution"
       ],
       "licence": "Apache-2.0"
+    },
+    "integ-rare": {
+      "label": "integ-rare (rndmx/Integ-rare; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/rndmx/Integ-rare",
+      "commit": "2482899b61d26ba1d17df9d081cb06ab95d8f7c9",
+      "toolchain": "leanprover/lean4:v4.34.0-rc2",
+      "roots": [
+        "IIT",
+        "IIT2",
+        "IITCompare"
+      ],
+      "licence": "MIT"
+    },
+    "wy-wo-por": {
+      "label": "wy-wo-por (koteitan/wy-wo-por; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/koteitan/wy-wo-por",
+      "commit": "a832dfe2e0d81d8bd4c089a6fe8ef24c82642f2f",
+      "toolchain": "leanprover/lean4:v4.33.1",
+      "roots": [
+        "OmegaY",
+        "Por",
+        "ZeroY"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "leandring": {
+      "label": "leandring (tilemachosvassias/LeanDring; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/tilemachosvassias/LeanDring",
+      "commit": "55922701a09e8770ad419fee1baf38bdb74d5a6f",
+      "toolchain": "leanprover/lean4:v4.32.0",
+      "roots": [
+        "LeanDring"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "six-unit-squares-formalization": {
+      "label": "six-unit-squares-formalization (Ruicheng-Hu/six-unit-squares-formalization; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/Ruicheng-Hu/six-unit-squares-formalization",
+      "commit": "4302fc3a87944554c29e7657e1cd2ccd211c0cbc",
+      "toolchain": "leanprover/lean4:v4.31.0",
+      "roots": [
+        "SixUnitSquares"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "stochastic-process-lean-lib": {
+      "label": "stochastic-process-lean-lib (FredericaBernkastel1/Stochastic-Process-lean-lib; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/FredericaBernkastel1/Stochastic-Process-lean-lib",
+      "commit": "e6741e1836ce4baf40250809611d560f0e62d07e",
+      "toolchain": "leanprover/lean4:v4.33.0",
+      "roots": [
+        "StochLean"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "spivak-lean": {
+      "label": "spivak-lean (stormj-UH/spivak-lean; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/stormj-UH/spivak-lean",
+      "commit": "c24e9fcb7e96873ea9d4769c453be1b3ca48d211",
+      "toolchain": "leanprover/lean4:v4.34.0-rc2",
+      "roots": [
+        "SpivakCalculus"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "lean-qit": {
+      "label": "lean-qit (QuAIR/Lean-QIT; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/QuAIR/Lean-QIT",
+      "commit": "8a931d4bda61ba503cfc0728704cfef5dedf2cff",
+      "toolchain": "leanprover/lean4:v4.34.0",
+      "roots": [
+        "QIT"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "sparse-quantum-lean": {
+      "label": "sparse-quantum-lean (DominicWB/sparse-quantum-lean; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/DominicWB/sparse-quantum-lean",
+      "commit": "6156305fd307c0ec2498e8b495e7780170b46631",
+      "toolchain": "leanprover/lean4:v4.32.1",
+      "roots": [
+        "AdaptiveHamiltonianLowerBound",
+        "AdaptiveODELowerBound",
+        "AdaptiveUnitaryLowerBound",
+        "ChebyshevFilter",
+        "ChebyshevLinearSystem",
+        "ChebyshevLinearSystemFinite",
+        "CleanWorkODE",
+        "ConstantODELowerBound",
+        "DeferredMeasurementLowerBounds",
+        "DysonFullClass",
+        "DysonGeneralAccess",
+        "DysonSingleProgram",
+        "GateEfficientBinary",
+        "GateEfficientBinaryNodes",
+        "GateEfficientBinaryODE",
+        "GateEfficientBinaryODETime",
+        "GateEfficientBinarySelect",
+        "GateEfficientBinaryTime",
+        "GateEfficientBitBudget",
+        "GateEfficientHamiltonian",
+        "GateEfficientMesh",
+        "GateEfficientNative",
+        "GateEfficientODE",
+        "GateEfficientODEBudget",
+        "GateEfficientQuadrature",
+        "GateEfficientRemarks",
+        "GateEfficientSchedule",
+        "GateEfficientSelect",
+        "GateEfficientSelective",
+        "GateEfficientSigned",
+        "GateEfficientSynthesis",
+        "GateEfficientSynthesisTrials",
+        "GateEfficientTimeDependent",
+        "GateOptimalBinary",
+        "GateOptimalPrecision",
+        "GeneralDecoder",
+        "GeneralDecoderODE",
+        "GeneralODE",
+        "GeneralODEZeroTime",
+        "GeneralSourceExtensions",
+        "GeneralSourceODE",
+        "GeneralSparseAccess",
+        "GeneralSparseODE",
+        "IntegrablePathSimulation",
+        "LargeSparsityCore",
+        "LinearSystemLowerBound",
+        "LowerBoundRemarks",
+        "ManuscriptConformance",
+        "MeasuredUnitaryLowerBound",
+        "MeshCertificateODE",
+        "MixedOutputODE",
+        "NativeSignedFactor",
+        "ODELowerBoundExtensions",
+        "ODELowerBounds",
+        "OptimalLowerBounds",
+        "OptimalPrecision",
+        "OptimalSparseSimulation",
+        "PhysicalODELowerBound",
+        "PrivateSpaceAbstract",
+        "QLSHoeffding",
+        "ReleasedODESolverLowerBounds",
+        "RepresentedSampleODE",
+        "SignedFactorSimulation",
+        "SourceAccuracyODE",
+        "SparseGateAccounting",
+        "SparseHamiltonian",
+        "SparseLinearSystems",
+        "SparseLowerBounds",
+        "SparseODE",
+        "TimeDependentExtensions",
+        "TimeDependentHamiltonian",
+        "TimeDependentHamiltonianLowerBound",
+        "TimeDependentLowerBoundExtensions",
+        "TimeDependentODE",
+        "TwoNormSimulation",
+        "UnitaryImplementationExtensions",
+        "UnitaryImplementationPrecision",
+        "ZeroTimeGateODE",
+        "ZeroTimeRemarks"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "multiway-mundlak-lean": {
+      "label": "multiway-mundlak-lean (djachoc/multiway-mundlak-lean; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/djachoc/multiway-mundlak-lean",
+      "commit": "6af277173e8aac15a98a9dfc1863df97f7314fa8",
+      "toolchain": "leanprover/lean4:v4.34.0",
+      "roots": [
+        "Multiway"
+      ],
+      "licence": "Apache-2.0"
+    },
+    "openai-ym-20261028": {
+      "label": "openai-ym-20261028 (yang-mills-group/OpenAI-YM-20261028; registered from the tengoku-osint scan)",
+      "repo": "https://github.com/yang-mills-group/OpenAI-YM-20261028",
+      "commit": "3456e5e75cf8d4cd558955a5c7638fba2d68f464",
+      "toolchain": "leanprover/lean4:v4.32.0",
+      "roots": [
+        "WilsonConstruction",
+        "WilsonPublic",
+        "WilsonReference",
+        "YM"
+      ],
+      "licence": "Apache-2.0"
     }
   }
 }
