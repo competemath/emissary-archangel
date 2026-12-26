@@ -342,7 +342,7 @@ def _check_tengoku_tool(name: str, script_path: Path, work: Path, env: dict[str,
             timeout=180,
         )
         decls_p = out_dir / "decls.jsonl"
-        ex_txt = decls_p.read_text(encoding="utf-8") if decls_p.is_file() else r_run.stdout
+        ex_txt = decls_p.read_text(encoding="utf-8") if decls_p.is_file() else ""
         if r_run.returncode != 0 or "parity_smoke_thm" not in ex_txt:
             return False, f"TengokuExtract runtime check failed (rc={r_run.returncode}): {(r_run.stdout + r_run.stderr)[-250:]}"
         return True, "compiled cleanly (0 warnings) and extracted Tengoku.SmokeMod.parity_smoke_thm"

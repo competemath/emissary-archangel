@@ -487,7 +487,10 @@ jobs:
             fi
             seed_branch="evolution/seed-${BUMP_ID}"
             basic_auth=$(printf 'x-access-token:%s' "$TENGOKU_DISPATCH_TOKEN" | base64 | tr -d '\n')
-            git clone -q --filter=blob:none "https://github.com/$TENGOKU_REPO" tengoku-seed
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-seed
+            git -C tengoku-seed sparse-checkout set --no-cone \
+              "/scripts/" "/lean-toolchain" "/lakefile.toml" "/lake-manifest.json" \
+              "/Tengoku.lean" "/Tengoku/" "/SEED.md" "/widget/" "/data/evolution/" "/data/intake/"
             if ! git -C tengoku-seed ls-remote --exit-code --heads origin "$EVO_BRANCH" >/dev/null 2>&1; then
               git -C tengoku-seed fetch -q origin main
               GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \

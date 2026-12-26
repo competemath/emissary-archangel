@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Equivalence and Lake-integration tests for the frugal bounded-memory Lean front end.
-# Runs on Linux CI against Lean v4.33.0 (flt-anthropic), v4.34.0-rc2 (tengoku), and v4.37.1 (evolution):
+# Runs on Linux CI against Lean v4.33.0 (flt-anthropic), v4.34.0-rc2 (tengoku), v4.37.1, and v4.38.0-rc2 (evolution):
 #   1. Tactic-script cut cases (scripts/frugal/tests/cases/*.lean): exit/diagnostic parity, Inspect.lean, axiom parity, leanchecker, per-case EXPECT assertions.
 #   2. Term-scope & lazy-bracket cases (scripts/frugal/tests/term_cases/*.lean): scopes + lazy modes, diagnostic/#eval parity, Inspect.lean, axiom parity, leanchecker, per-case EXPECT assertions.
 #   3. Rolling-parts + driver.py pruned-window cases: RollDump.lean declaration/type/value/extension parity + planner/fallback/clash assertions.
@@ -61,12 +61,13 @@ run_leanchecker() {
 
 check_leanchecker() {
   local ol=$1 mod=$2
-  local td
+  local td rc=0
   td=$(mktemp -d "$WORK/lc.XXXXXX")
   mkdir -p "$td/lib"
   cp "$ol" "$td/lib/${mod}.olean"
-  (cd "$td" && LEAN_PATH="$td/lib" run_leanchecker "$mod" > /dev/null 2>&1)
+  (cd "$td" && LEAN_PATH="$td/lib" run_leanchecker "$mod" > /dev/null 2>&1) || rc=$?
   rm -rf "$td"
+  return "$rc"
 }
 
 run_until_done() {
@@ -581,6 +582,38 @@ else
     fail_case "[snap-abi]: leanchecker rejected Downstream.olean"
   else
     echo "  ok snap-abi (multi-link CompactedRegion save/load + dropTheoremSnapshots + downstream def realization)"
+  fi
+fi
+
+if [ "$LEANCHECKER_EXPORT_ONLY" -eq 1 ]; then
+  NEG="$WORK/replay-neg"
+  mkdir -p "$NEG"
+  "$LEAN_BIN/lean" --run /dev/stdin "$NEG/Bad.olean" <<'NEGEOF'
+import Lean
+open Lean
+def main (args : List String) : IO Unit := do
+  let [out] := args | throw <| IO.userError "need out path"
+  let badConst := ConstantInfo.thmInfo {
+    name := `bad_false
+    levelParams := []
+    type := mkConst ``False
+    value := mkConst ``True.intro
+    all := [`bad_false]
+  }
+  let md : ModuleData := {
+    isModule := false
+    imports := #[{ module := `Init }]
+    constNames := #[`bad_false]
+    constants := #[badConst]
+    extraConstNames := #[]
+    entries := #[]
+  }
+  saveModuleDataParts `Bad #[(System.FilePath.mk out, md)]
+NEGEOF
+  if check_leanchecker "$NEG/Bad.olean" Bad; then
+    fail_case "[replay-neg]: check_leanchecker accepted unsound Bad.olean"
+  else
+    echo "  ok replay-neg (check_leanchecker + ReplayCheck.lean rejected unsound Bad.olean)"
   fi
 fi
 

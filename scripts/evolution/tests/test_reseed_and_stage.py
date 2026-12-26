@@ -96,12 +96,19 @@ class TestReseedTengoku(unittest.TestCase):
             pkgs = root / "stage" / ".lake" / "packages"
             (pkgs / "mathlib").mkdir(parents=True)
             seed_manifest = root / "seed.json"
+            (tg / "data" / "intake" / "equational-theories").mkdir(parents=True)
+            (tg / "data" / "intake" / "equational-theories" / "manifest.jsonl").write_text(
+                '{"name":"eq"}\n', encoding="utf-8"
+            )
             seed_manifest.write_text(
                 json.dumps(
                     {
                         "schema": 1,
                         "bump_id": "v4.38.0-rc2",
-                        "baseline_intake_counts": {"alpha-lib": 1},
+                        "baseline_intake_counts": {
+                            "alpha-lib": 1,
+                            "equational-theories": 1,
+                        },
                     }
                 ),
                 encoding="utf-8",
@@ -116,7 +123,7 @@ class TestReseedTengoku(unittest.TestCase):
             )
             self.assertTrue(summary["preserved_lean_exe"])
             self.assertTrue(summary["removed_widget"])
-            self.assertEqual(summary["cleared_intake_libraries"], 1)
+            self.assertEqual(summary["cleared_intake_libraries"], 2)
             self.assertIn(
                 "tengoku-isnad", (tg / "lakefile.toml").read_text(encoding="utf-8")
             )
@@ -126,7 +133,9 @@ class TestReseedTengoku(unittest.TestCase):
             self.assertFalse((tg / "widget").exists())
             self.assertFalse((tg / "Tengoku" / "AlphaLib").exists())
             self.assertFalse((tg / "data" / "intake" / "alpha-lib").exists())
+            self.assertFalse((tg / "data" / "intake" / "equational-theories").exists())
             self.assertTrue((tg / "Tengoku" / "EquationalTheories.lean").is_file())
+            self.assertTrue((tg / "Tengoku" / "EquationalTheories").is_dir())
             self.assertEqual(
                 (tg / "Tengoku" / "All.lean").read_text(encoding="utf-8"),
                 "-- Everything\nimport Tengoku\nimport Tengoku.EquationalTheories\n",
@@ -188,6 +197,9 @@ class TestStageFromTengoku(unittest.TestCase):
             (mod_dir / "Sub.lean").write_text(
                 "import Tengoku\ntheorem s : True := trivial\n", encoding="utf-8"
             )
+            (mod_dir / "2-special part.lean").write_text(
+                "import Tengoku\ntheorem sp : True := trivial\n", encoding="utf-8"
+            )
             subprocess.run(["git", "add", "-A"], cwd=tg, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tg, check=True)
 
@@ -199,7 +211,7 @@ class TestStageFromTengoku(unittest.TestCase):
                 tengoku_ref="main",
                 out_dir=out,
             )
-            self.assertEqual(info["modules_staged"], 2)
+            self.assertEqual(info["modules_staged"], 3)
             self.assertFalse((out / "Deps.lean").exists())
             self.assertIn(
                 "import Mathlib.Algebra.Ring.Basic",
@@ -211,6 +223,10 @@ class TestStageFromTengoku(unittest.TestCase):
             )
             self.assertIn(
                 "import Hellinger.Basic",
+                (out / "Hellinger.lean").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "import Hellinger.«2-special part»",
                 (out / "Hellinger.lean").read_text(encoding="utf-8"),
             )
             self.assertIn(

@@ -40,6 +40,9 @@ HTTPS_GIT_URL_RE = re.compile(
 )
 PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 LIB_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+RESERVED_NAMESPACES = frozenset(
+    {"Seed", "Native", "EquationalTheories", "CompeteMath", "MerelyTrue"}
+)
 
 MATHLIB_URL = "https://github.com/leanprover-community/mathlib4.git"
 SEED_PACKAGES = (
@@ -249,7 +252,7 @@ def reseed_tengoku(
         else "-- Everything in the tree\nimport Tengoku\n"
     )
     removed_libs = sorted(baseline_counts.keys())
-    removed_ns = {pascal(lib) for lib in removed_libs}
+    removed_ns = {pascal(lib) for lib in removed_libs} - RESERVED_NAMESPACES
 
     with tempfile.TemporaryDirectory() as td:
         if packages_dir is None:
@@ -300,17 +303,18 @@ def reseed_tengoku(
         shutil.rmtree(widget_dir)
         removed_widget = True
 
-    # 7. Clear prior-toolchain intake bundles recorded in baseline_intake_counts (seed.py already cleared Tengoku/<Ns>).
+    # 7. Clear prior-toolchain intake bundles recorded in baseline_intake_counts (never deleting reserved namespaces).
     cleared_intake = 0
     for lib in removed_libs:
         ns = pascal(lib)
-        ns_file = tg / "Tengoku" / f"{ns}.lean"
-        ns_dir = tg / "Tengoku" / ns
+        if ns not in RESERVED_NAMESPACES:
+            ns_file = tg / "Tengoku" / f"{ns}.lean"
+            ns_dir = tg / "Tengoku" / ns
+            if ns_file.exists():
+                ns_file.unlink()
+            if ns_dir.exists():
+                shutil.rmtree(ns_dir)
         in_dir = tg / "data" / "intake" / lib
-        if ns_file.exists():
-            ns_file.unlink()
-        if ns_dir.exists():
-            shutil.rmtree(ns_dir)
         if in_dir.exists():
             shutil.rmtree(in_dir)
             cleared_intake += 1

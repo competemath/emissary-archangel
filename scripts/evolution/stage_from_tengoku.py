@@ -175,13 +175,24 @@ def stage_from_local_tengoku(
             f"no Lean modules found under {tree_prefix} at {tengoku_ref}"
         )
 
+    def _fmt_part(part: str) -> str:
+        if (part.startswith("«") and part.endswith("»")) or re.fullmatch(
+            r"[^\W\d][\w']*", part
+        ):
+            return part
+        return f"«{part}»"
+
     # Synthesize root aggregator files if missing so `lake build <Root>` works when needed.
     for root in roots:
         root_file = out / f"{root}.lean"
         root_dir = out / root
         if not root_file.exists() and root_dir.is_dir():
             mods = sorted(
-                f"{root}." + ".".join(p.relative_to(root_dir).with_suffix("").parts)
+                f"{_fmt_part(root)}."
+                + ".".join(
+                    _fmt_part(part)
+                    for part in p.relative_to(root_dir).with_suffix("").parts
+                )
                 for p in root_dir.rglob("*.lean")
             )
             root_file.write_text(

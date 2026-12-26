@@ -42,5 +42,14 @@ def main (args : List String) : IO UInt32 := do
       mkEmptyEnvironment
     else
       importModules stdImports {} (loadExts := false)
-  discard <| baseEnv.toKernelEnv.replay localConsts
+  let replayed ←
+    try
+      baseEnv.toKernelEnv.replay localConsts
+    catch ex =>
+      IO.eprintln s!"ReplayCheck: kernel replay rejected {mod}: {ex}"
+      return 1
+  for (cname, _) in localConsts do
+    if !replayed.constants.contains cname then
+      IO.eprintln s!"ReplayCheck: constant {cname} missing after kernel replay of {mod}"
+      return 1
   return 0
