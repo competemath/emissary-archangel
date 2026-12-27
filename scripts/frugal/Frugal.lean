@@ -816,7 +816,7 @@ def mkStmtDef (p : Expr) : TermElabM (Option Expr) := do
   let value ← instantiateMVars (← mkLambdaFVars fvars p (usedLetOnly := false))
   if type.hasMVar || type.hasFVar || value.hasMVar || value.hasFVar then return none
   -- the piece is kept only here (the statement holds its name), so store it with equal sub-terms once
-  let value := if (← stmtShare.get) then ShareCommon.shareCommon' value else value
+  let value := if (← stmtShare.get) then ShareCommon.shareCommon value else value
   let us := (collectLevelParams (collectLevelParams {} type) value).params.toList
   let some declName ← getDeclName? | return none
   let env ← getEnv
@@ -966,8 +966,24 @@ unsafe def termScope : TermElab := fun stx expectedType? => do
               throwInterruptException
     return e
 
+local syntax (name := frugalIfConst) "frugal_if_const " ident " then " command " else " command : command
+@[command_elab frugalIfConst] private def elabFrugalIfConst : Command.CommandElab
+  | `(frugal_if_const $c:ident then $t:command else $e:command) => do
+    if (← getEnv).contains c.getId then Command.elabCommand t else Command.elabCommand e
+  | _ => throwUnsupportedSyntax
+
 open Lean.Elab.Term in
-/-- Puts `termScope` in front of every built-in term elaborator. -/
+frugal_if_const Lean.KeyedDeclsAttribute.builtinsRef then
+/-- Puts `termScope` in front of every built-in term elaborator (Lean >= v4.38). -/
+unsafe def installTermScope : IO Unit := do
+  let entries ← termElabAttribute.builtinsRef.get
+  let mut seen : NameSet := {}
+  for e in entries do
+    if !seen.contains e.key then
+      seen := seen.insert e.key
+      KeyedDeclsAttribute.addBuiltin termElabAttribute e.key `Frugal.termScope termScope
+else
+/-- Puts `termScope` in front of every built-in term elaborator (Lean <= v4.37). -/
 unsafe def installTermScope : IO Unit := do
   let table ← termElabAttribute.tableRef.get
   let kinds := table.fold (init := #[]) fun acc k _ => acc.push k
@@ -1560,6 +1576,58 @@ unsafe def moveRangesImpl (b : Nat × Nat) (e : EnvExtensionEntry) : EnvExtensio
 
 @[implemented_by moveRangesImpl]
 opaque moveRanges (b : Nat × Nat) (e : EnvExtensionEntry) : EnvExtensionEntry
+
+local syntax (name := frugalIfIrFapMod) "frugal_if_ir_fap_mod " "then " command " else " command : command
+@[command_elab frugalIfIrFapMod] private def elabFrugalIfIrFapMod : Command.CommandElab
+  | `(frugal_if_ir_fap_mod then $t:command else $e:command) => do
+    match (← getEnv).find? ``Lean.IR.Expr.fap with
+    | some (.ctorInfo ci) =>
+      if ci.numFields == 3 then Command.elabCommand t
+      else if ci.numFields == 2 then Command.elabCommand e
+      else throwError "frugal IR guard: unexpected Lean.IR.Expr.fap arity {ci.numFields}"
+    | _ => throwError "frugal IR guard: Lean.IR.Expr.fap is not a constructor"
+  | _ => throwUnsupportedSyntax
+
+frugal_if_ir_fap_mod then
+/-- In Lean >= v4.38, IR call sites (`fap`/`pap`) record the callee's declaring module name so the
+interpreter can look up auxiliary declarations (e.g. `_closed_*` in notations/macros) via
+`lean_ir_find_env_decl_in`. Rolling parts compile with `mainModule` so private/hygienic names match
+stock Lean, then switch `env.setMainModule pname` when writing `M._frugal.pNNNNNN.olean`; retargeting
+intra-module `oldMod` call targets to `newMod` keeps interpreter lookups valid in later parts and
+downstream importers. -/
+partial def retargetIRModule (env : Environment) (oldMod newMod : Name) : Environment :=
+  if oldMod == newMod then env
+  else
+    PersistentEnvExtension.modifyState IR.declMapExt env fun (entries, s) =>
+      if entries.isEmpty then (entries, s)
+      else
+        let entries' := entries.map fun
+          | .fdecl f xs ty body info => .fdecl f xs ty (retargetBody body) info
+          | d => d
+        let s' := entries'.foldl (fun m d => m.insert d.name d) s
+        (entries', s')
+where
+  retargetExpr : IR.Expr → IR.Expr
+    | .fap c ys m => .fap c ys (if m == oldMod then newMod else m)
+    | .pap c ys m => .pap c ys (if m == oldMod then newMod else m)
+    | e => e
+  retargetBody : IR.FnBody → IR.FnBody
+    | .vdecl x ty e b => .vdecl x ty (retargetExpr e) (retargetBody b)
+    | .jdecl j xs v b => .jdecl j xs (retargetBody v) (retargetBody b)
+    | .set x i y b => .set x i y (retargetBody b)
+    | .setTag x cidx b => .setTag x cidx (retargetBody b)
+    | .uset x i y b => .uset x i y (retargetBody b)
+    | .sset x i off y ty b => .sset x i off y ty (retargetBody b)
+    | .inc x n c p b => .inc x n c p (retargetBody b)
+    | .dec x n c p b => .dec x n c p (retargetBody b)
+    | .del x b => .del x (retargetBody b)
+    | .case tid x xty cs => .case tid x xty (cs.map fun
+        | .ctor info b => .ctor info (retargetBody b)
+        | .default b => .default (retargetBody b))
+    | b@(.ret _) | b@(.jmp ..) | b@(.unreachable) => b
+else
+/-- On Lean <= v4.37, `IR.Expr.fap`/`pap` carry no module name, so nothing needs retargeting. -/
+def retargetIRModule (env : Environment) (_oldMod _newMod : Name) : Environment := env
 
 /-- Writes the compiled module with every `._cut_<k>` placeholder turned into a theorem with the same name,
 universe parameters and statement, and the piece's proof as its value. No such axiom is written.
@@ -2435,7 +2503,7 @@ unsafe def main (argv : List String) : IO UInt32 := do
     let pname := partName mainModule k
     let ppath := modToFilePath root pname "olean"
     if let some dir := ppath.parent then IO.FS.createDirAll dir
-    let penv := env.setMainModule pname
+    let penv := retargetIRModule (env.setMainModule pname) env.mainModule pname
     let pimports := if prune then some (partImports penv mainModule partBase?) else none
     let entries ← measuredWrite stateFile (← baseMB.get) ppath (writeModuleWith penv ppath d.values pimports) (← splitSeen.get)
     let mut kind := ""
@@ -2521,7 +2589,7 @@ unsafe def main (argv : List String) : IO UInt32 := do
       let pname := partName mainModule k
       let ppath := modToFilePath root pname "olean"
       if let some dir := ppath.parent then IO.FS.createDirAll dir
-      let penv := env.setMainModule pname
+      let penv := retargetIRModule (env.setMainModule pname) env.mainModule pname
       let pimp := partImports penv mainModule partBase?
       let entries ← measuredWrite stateFile (← baseMB.get) ppath (writeModuleWith penv ppath d.values (some pimp)) (← splitSeen.get)
       let every := (Array.range k).map fun i => ({ module := partName mainModule (i + 1) } : Import)

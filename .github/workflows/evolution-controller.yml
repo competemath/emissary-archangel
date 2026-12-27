@@ -456,10 +456,19 @@ jobs:
           PY
           python3 scripts/evolution/controller.py advance --state evo-out/state.json --out evo-out/decision.json
           cat evo-out/decision.json
+      - id: app
+        if: env.DRY_RUN == 'false'
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.SUPERVISOR_APP_ID }}
+          private-key: ${{ secrets.SUPERVISOR_APP_KEY }}
+          owner: competemath
+          repositories: ${{ inputs.target == 'sandbox' && 'tengoku-sandbox' || 'tengoku' }}
       - name: Execute next evolution step (when dry_run=false)
         if: env.DRY_RUN == 'false'
         env:
-          TENGOKU_DISPATCH_TOKEN: ${{ secrets.TENGOKU_DISPATCH_TOKEN }}
+          TENGOKU_DISPATCH_TOKEN: ${{ steps.app.outputs.token || secrets.TENGOKU_DISPATCH_TOKEN }}
         run: |
           action=$(python3 -c 'import json; print(json.load(open("evo-out/decision.json"))["action"])')
           echo "Evolution state machine action: $action"
@@ -479,7 +488,9 @@ jobs:
             seed_branch="evolution/seed-${BUMP_ID}"
             basic_auth=$(printf 'x-access-token:%s' "$TENGOKU_DISPATCH_TOKEN" | base64 | tr -d '\n')
             git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-seed
-            git -C tengoku-seed sparse-checkout set --no-cone "/data/evolution/"
+            git -C tengoku-seed sparse-checkout set --no-cone \
+              "/scripts/" "/lean-toolchain" "/lakefile.toml" "/lake-manifest.json" \
+              "/Tengoku.lean" "/Tengoku/" "/SEED.md" "/widget/" "/data/evolution/" "/data/intake/"
             if ! git -C tengoku-seed ls-remote --exit-code --heads origin "$EVO_BRANCH" >/dev/null 2>&1; then
               git -C tengoku-seed fetch -q origin main
               GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
@@ -487,15 +498,18 @@ jobs:
             fi
             git -C tengoku-seed fetch -q origin "$EVO_BRANCH"
             git -C tengoku-seed checkout -q -B "$seed_branch" "origin/$EVO_BRANCH"
-            mkdir -p "tengoku-seed/data/evolution/$BUMP_ID"
-            cp evo-out/seed.json "tengoku-seed/data/evolution/$BUMP_ID/seed.json"
-            git -C tengoku-seed -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" add --sparse "data/evolution/$BUMP_ID/seed.json"
+            python3 scripts/evolution/reseed_tengoku.py \
+              --bump-id "$BUMP_ID" \
+              --target-toolchain "$TARGET_TOOLCHAIN" \
+              --tengoku-dir tengoku-seed \
+              --seed-manifest evo-out/seed.json
+            git -C tengoku-seed -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" add -A
             git -C tengoku-seed -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" commit -q -s -m "evolution-seed: $BUMP_ID ($TARGET_TOOLCHAIN)"
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
               git -C tengoku-seed push -q --force-with-lease origin "$seed_branch"
             GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base "$EVO_BRANCH" --head "$seed_branch" \
               --title "evolution-seed: $BUMP_ID ($TARGET_TOOLCHAIN)" \
-              --body "Automated evolution-seed PR for $BUMP_ID ($TARGET_TOOLCHAIN) backed by SLSA-verified 10-tool feature parity proof."
+              --body "Automated evolution-seed PR for $BUMP_ID ($TARGET_TOOLCHAIN): reseeds Tengoku/Seed from Mathlib $BUMP_ID, clears prior-toolchain intake bundles recorded in baseline_intake_counts, preserves [[lean_exe]] targets, and attaches the SLSA-verified 10-tool feature parity proof."
           elif [ "$action" = "DISPATCH_BUMPS" ]; then
             python3 - <<'PY'
           import json, os, subprocess
@@ -603,7 +617,7 @@ jobs:
               git -C tengoku-grad push -q origin "$EVO_BRANCH"
             GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base main --head "$EVO_BRANCH" \
               --title "evolution-promote: $BUMP_ID ($TARGET_TOOLCHAIN)" \
-              --body "Automated evolution-promote PR graduating $EVO_BRANCH ($TARGET_TOOLCHAIN) to main after passing 99.99% theorem preservation, 10-tool parity proof, and independent Rust nanoda verification."
+              --body "Automated evolution-promote PR graduating $EVO_BRANCH ($TARGET_TOOLCHAIN) to main after passing 99.99% theorem preservation, 10-tool parity proof, and independent kernel verification."
           else
             echo "::notice::No automatic dispatch required for action=$action (see evo-out/decision.json)"
           fi

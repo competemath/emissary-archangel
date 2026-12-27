@@ -92,6 +92,7 @@ REQUIRED_PARITY_TOOLS: tuple[str, ...] = (
 LEAN4EXPORT_PINS: dict[str, str] = {
     "v4.34": "483e011449cce37c3f8ad5e2aae434cbb1d2e53c",
     "v4.37": "df81913eee5519d5a88ae5b0fd701b5298cc29ab",
+    "v4.38": "cd26dd8cde59abdaac66874e05bbfd4131d8452b",
 }
 
 
@@ -323,17 +324,28 @@ def _check_tengoku_tool(name: str, script_path: Path, work: Path, env: dict[str,
             return False, f"TengokuAxioms runtime check failed (rc={r_run.returncode}): {(r_run.stdout + r_run.stderr)[-250:]}"
         return True, "compiled cleanly (0 warnings) and audited SmokeMod axioms"
     if name == "tengoku-extract":
+        # TengokuExtract only indexes modules under Tengoku.*, Init.*, or Std.*, and writes decls.jsonl inside --out DIR
+        tg_sub = tdir / "Tengoku"
+        tg_sub.mkdir(parents=True, exist_ok=True)
+        (tg_sub / "SmokeMod.lean").write_text(
+            "theorem parity_smoke_thm (p : Prop) (h : p) : p := h\n",
+            encoding="utf-8",
+        )
+        rc_tg = _run(["lean", "Tengoku/SmokeMod.lean", "-o", "Tengoku/SmokeMod.olean"], cwd=tdir, env=env, timeout=180)
+        if rc_tg.returncode != 0:
+            return False, f"Tengoku/SmokeMod.lean compile failed: {(rc_tg.stdout + rc_tg.stderr)[-200:]}"
+        out_dir = tdir / "extract_out"
         r_run = _run(
-            ["lean", "--run", script_path.name, "--module", "SmokeMod", "--out", "extract.jsonl"],
+            ["lean", "--run", script_path.name, "--module", "Tengoku.SmokeMod", "--out", str(out_dir)],
             cwd=tdir,
             env=run_env,
             timeout=180,
         )
-        ex_p = tdir / "extract.jsonl"
-        ex_txt = ex_p.read_text(encoding="utf-8") if ex_p.is_file() else r_run.stdout
+        decls_p = out_dir / "decls.jsonl"
+        ex_txt = decls_p.read_text(encoding="utf-8") if decls_p.is_file() else ""
         if r_run.returncode != 0 or "parity_smoke_thm" not in ex_txt:
             return False, f"TengokuExtract runtime check failed (rc={r_run.returncode}): {(r_run.stdout + r_run.stderr)[-250:]}"
-        return True, "compiled cleanly (0 warnings) and extracted parity_smoke_thm"
+        return True, "compiled cleanly (0 warnings) and extracted Tengoku.SmokeMod.parity_smoke_thm"
     if name == "tengoku-isnad":
         r_run = _run(["lean", "--run", script_path.name, "--module", "SmokeMod"], cwd=tdir, env=run_env, timeout=180)
         if r_run.returncode != 0 or "parity_smoke_thm" not in r_run.stdout:

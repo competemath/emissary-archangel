@@ -1,5 +1,5 @@
 # Equivalence and Lake-integration checks for the frugal OOM compile fallback (scripts/frugal/, scripts/build-frugal.sh)
-# across verified Lean toolchains: v4.33.0 (flt-anthropic), v4.34.0-rc2 (tengoku v2.0.0), and v4.37.1 (evolution target).
+# across verified Lean toolchains: v4.33.0 (flt-anthropic), v4.34.0-rc2 (tengoku v2.0.0), v4.37.1, and v4.38.0-rc2 (evolution target).
 name: frugal-tests
 on:
   push:
@@ -22,6 +22,7 @@ jobs:
           - leanprover/lean4:v4.33.0
           - leanprover/lean4:v4.34.0-rc2
           - leanprover/lean4:v4.37.1
+          - leanprover/lean4:v4.38.0-rc2
     env:
       TOOLCHAIN: ${{ matrix.toolchain }}
     steps:

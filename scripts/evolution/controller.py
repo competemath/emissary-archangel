@@ -459,10 +459,11 @@ def extract_independent_check_summary(rep: dict[str, Any]) -> tuple[dict[str, An
             ["independent_check report root must be a JSON object"],
         )
 
-    nanoda = rep.get("nanoda")
-    nanoda_ok = isinstance(nanoda, dict) and _is_int(nanoda.get("errors")) and nanoda["errors"] == 0
+    checker_key = str(rep.get("checker") or ("warrant" if isinstance(rep.get("warrant"), dict) and "nanoda" not in rep else "nanoda"))
+    checker_block = rep.get(checker_key) if checker_key in ("nanoda", "warrant") else None
+    nanoda_ok = isinstance(checker_block, dict) and _is_int(checker_block.get("errors")) and checker_block["errors"] == 0
     if not nanoda_ok:
-        errs.append("independent_check report nanoda.errors must be integer 0")
+        errs.append(f"independent_check report {checker_key}.errors must be integer 0")
 
     ax = rep.get("axiom_scan")
     if not isinstance(ax, dict) or ax.get("passed") is not True:
@@ -480,8 +481,8 @@ def extract_independent_check_summary(rep: dict[str, Any]) -> tuple[dict[str, An
 
     if "trusted_records" in ax:
         # Real `tengoku/scripts/ci/independent_check.py merge` schema
-        if not isinstance(nanoda, dict) or not _is_int(nanoda.get("declarations_checked")) or nanoda["declarations_checked"] <= 0:
-            errs.append("independent_check report nanoda.declarations_checked must be a positive integer")
+        if not isinstance(checker_block, dict) or not _is_int(checker_block.get("declarations_checked")) or checker_block["declarations_checked"] <= 0:
+            errs.append(f"independent_check report {checker_key}.declarations_checked must be a positive integer")
         failures = ax.get("failures")
         if not isinstance(failures, list) or len(failures) != 0:
             errs.append("independent_check report axiom_scan.failures must be an empty list")
