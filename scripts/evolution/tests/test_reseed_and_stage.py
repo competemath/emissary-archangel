@@ -120,6 +120,7 @@ class TestReseedTengoku(unittest.TestCase):
                 tengoku_dir=tg,
                 seed_manifest_path=seed_manifest,
                 packages_dir=pkgs,
+                compat_dir=root / "no-compat",
             )
             self.assertTrue(summary["preserved_lean_exe"])
             self.assertTrue(summary["removed_widget"])
@@ -147,6 +148,117 @@ class TestReseedTengoku(unittest.TestCase):
             self.assertTrue(
                 (tg / "data" / "evolution" / "v4.38.0-rc2" / "seed.json").is_file()
             )
+
+    def test_long_key_merely_true_cleanup_root_restore_and_import_remap(self) -> None:
+        long_key = "the-iwasawa-tower-law-for-ramanujan-s-third-order-mock-theta-function"
+        self.assertEqual(len(long_key), 69)
+        self.assertIsNotNone(reseed_tengoku.LIB_KEY_RE.fullmatch(long_key))
+        self.assertIsNotNone(stage_from_tengoku.KEY_RE.fullmatch(long_key))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tg = root / "tengoku"
+            (tg / "scripts").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Basic" / "Logic").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Analysis" / "Real").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Data" / "Rat").mkdir(parents=True)
+            (tg / "Tengoku" / "EquationalTheories").mkdir(parents=True)
+            (tg / "Tengoku" / "MerelyTrue").mkdir(parents=True)
+            (tg / "data" / "intake" / "merely-true").mkdir(parents=True)
+            (tg / "data" / "intake" / long_key).mkdir(parents=True)
+            (tg / "Tengoku" / "MerelyTrue.lean").write_text("import Tengoku\n", encoding="utf-8")
+            (tg / "Tengoku" / "EquationalTheories.lean").write_text("import Tengoku.EquationalTheories.Sub\n", encoding="utf-8")
+            (tg / "Tengoku" / "EquationalTheories" / "Sub.lean").write_text(
+                "import Tengoku.Seed.Logic.Denumerable\n"
+                "import Tengoku.Seed.Logic.Basic\n"
+                "import Tengoku.Seed.Data.Real.Sqrt\n",
+                encoding="utf-8",
+            )
+            (tg / "Tengoku" / "All.lean").write_text(
+                "-- header\nimport Tengoku.MerelyTrue\nimport Tengoku\nimport Tengoku.EquationalTheories\n",
+                encoding="utf-8",
+            )
+            (tg / "lakefile.toml").write_text('name = "tengoku"\n', encoding="utf-8")
+            # Stub seed.py that intentionally unlinks Tengoku/EquationalTheories.lean (simulating older seed.py)
+            (tg / "scripts" / "seed.py").write_text(
+                "import argparse\nfrom pathlib import Path\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--from', dest='src', required=True)\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--manifest', default=None)\n"
+                "a = ap.parse_args()\n"
+                "out = Path(a.out)\n"
+                "(out / 'Tengoku' / 'EquationalTheories.lean').unlink(missing_ok=True)\n"
+                "(out / 'Tengoku' / 'Seed' / 'Basic' / 'Denumerable.lean').write_text('')\n"
+                "(out / 'Tengoku' / 'Seed' / 'Basic' / 'Logic' / 'Basic.lean').write_text('')\n"
+                "(out / 'Tengoku' / 'Seed' / 'Analysis' / 'Real' / 'Sqrt.lean').write_text('')\n"
+                "(out / 'Tengoku' / 'Seed' / 'Data' / 'Rat' / 'Denumerable.lean').write_text('')\n"
+                "(out / 'Tengoku.lean').write_text('module\\n')\n",
+                encoding="utf-8",
+            )
+            pkgs = root / "stage" / ".lake" / "packages"
+            (pkgs / "mathlib").mkdir(parents=True)
+            seed_manifest = root / "seed.json"
+            seed_manifest.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "bump_id": "v4.38.0-rc2",
+                        "baseline_intake_counts": {"merely-true": 5, long_key: 12},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            summary = reseed_tengoku.reseed_tengoku(
+                bump_id="v4.38.0-rc2",
+                target_toolchain="leanprover/lean4:v4.38.0-rc2",
+                tengoku_dir=tg,
+                seed_manifest_path=seed_manifest,
+                packages_dir=pkgs,
+                compat_dir=root / "no-compat",
+            )
+            self.assertEqual(summary["cleared_intake_libraries"], 2)
+            self.assertEqual(summary["remapped_seed_imports"], 3)
+            self.assertTrue((tg / "Tengoku" / "EquationalTheories.lean").is_file())
+            self.assertFalse((tg / "Tengoku" / "MerelyTrue").exists())
+            self.assertNotIn("MerelyTrue", (tg / "Tengoku" / "All.lean").read_text(encoding="utf-8"))
+            sub_txt = (tg / "Tengoku" / "EquationalTheories" / "Sub.lean").read_text(encoding="utf-8")
+            self.assertIn("import Tengoku.Seed.Basic.Denumerable\n", sub_txt)
+            self.assertIn("import Tengoku.Seed.Basic.Logic.Basic\n", sub_txt)
+            self.assertIn("import Tengoku.Seed.Analysis.Real.Sqrt\n", sub_txt)
+
+    def test_tier_compat_patch_validation_and_v438_patch(self) -> None:
+        v438_patch = HERE / "tier_compat" / "v4.38.0-rc2" / "equational-theories.patch"
+        touched = reseed_tengoku.validate_tier_compat_patch(v438_patch.read_text(encoding="utf-8"))
+        self.assertEqual(
+            touched,
+            [
+                "Tengoku/EquationalTheories/Asterix.lean",
+                "Tengoku/EquationalTheories/CentralGroupoids.lean",
+                "Tengoku/EquationalTheories/ForMathlib/Definability.lean",
+                "Tengoku/EquationalTheories/Mathlib/Order/Greedy.lean",
+            ],
+        )
+        for bad_name, bad_patch in (
+            (
+                "outside-namespace",
+                "diff --git a/Tengoku/Native/Foo.lean b/Tengoku/Native/Foo.lean\n"
+                "--- a/Tengoku/Native/Foo.lean\n+++ b/Tengoku/Native/Foo.lean\n@@ -1 +1 @@\n-a\n+b\n",
+            ),
+            (
+                "new-file",
+                "diff --git a/Tengoku/EquationalTheories/New.lean b/Tengoku/EquationalTheories/New.lean\n"
+                "new file mode 100644\n--- /dev/null\n+++ b/Tengoku/EquationalTheories/New.lean\n@@ -0,0 +1 @@\n+x\n",
+            ),
+            (
+                "sorry-token",
+                "diff --git a/Tengoku/EquationalTheories/A.lean b/Tengoku/EquationalTheories/A.lean\n"
+                "--- a/Tengoku/EquationalTheories/A.lean\n+++ b/Tengoku/EquationalTheories/A.lean\n"
+                "@@ -1 +1 @@\n-theorem t : True := trivial\n+theorem t : True := sorry\n",
+            ),
+        ):
+            with self.subTest(bad_name):
+                with self.assertRaises(ValueError):
+                    reseed_tengoku.validate_tier_compat_patch(bad_patch)
 
 
 class TestStageFromTengoku(unittest.TestCase):
