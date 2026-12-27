@@ -47,10 +47,12 @@ TIER_COMPAT_REL_RE = re.compile(
     r"^Tengoku/EquationalTheories/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.lean$"
 )
 TIER_COMPAT_FORBIDDEN_RE = re.compile(
-    r"\b(?:sorry|admit|axiom|unsafe|implemented_by|extern|native_decide)\b"
+    r"\b(?:sorry|sorryAx|admit|axiom|unsafe|implemented_by|extern|native_decide|"
+    r"ofReduceBool|ofReduceNat|trustCompiler|opaque|macro|macro_rules|elab|elab_rules|"
+    r"initialize|builtin_initialize|IO|System)\b|debug\.skipKernelTC"
 )
 SEED_IMPORT_LINE_RE = re.compile(
-    r"^(\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?)(Tengoku\.Seed\.[A-Za-z0-9_.]+)(.*)$",
+    r"^(\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?)(Tengoku\.Seed\.(?:«[^»\n]+»|[A-Za-z0-9_']+)(?:\.(?:«[^»\n]+»|[A-Za-z0-9_']+))*)(.*)$",
     re.MULTILINE,
 )
 
@@ -128,6 +130,7 @@ def validate_tier_compat_patch(patch_text: str) -> list[str]:
     """Fail-closed validation of a versioned `equational-theories.patch` compatibility diff."""
     touched: list[str] = []
     seen_diff = False
+    current_path: str | None = None
     for raw in patch_text.splitlines():
         if raw.startswith(
             ("new file mode ", "deleted file mode ", "rename from ", "copy from ", "GIT binary patch")
@@ -141,19 +144,28 @@ def validate_tier_compat_patch(patch_text: str) -> list[str]:
             a_rel, b_rel = parts[2][2:], parts[3][2:]
             if a_rel != b_rel or ".." in Path(a_rel).parts or not TIER_COMPAT_REL_RE.fullmatch(a_rel):
                 raise ValueError(f"disallowed path in tier compat patch: {a_rel!r} -> {b_rel!r}")
+            current_path = a_rel
             touched.append(a_rel)
         elif raw.startswith(("--- ", "+++ ")):
             target = raw[4:].split("\t", 1)[0]
             if target == "/dev/null":
                 raise ValueError("tier compat patch may not add or delete files")
-            if not target.startswith(("a/", "b/")):
+            expected_prefix = "a/" if raw.startswith("--- ") else "b/"
+            if not target.startswith(expected_prefix):
                 raise ValueError(f"malformed path header in tier compat patch: {raw!r}")
             rel = target[2:]
             if ".." in Path(rel).parts or not TIER_COMPAT_REL_RE.fullmatch(rel):
                 raise ValueError(f"disallowed target in tier compat patch: {rel!r}")
+            if current_path is None or rel != current_path:
+                raise ValueError(
+                    f"tier compat patch header mismatch: {rel!r} != {current_path!r}"
+                )
         elif raw.startswith("+") and not raw.startswith("+++"):
-            code = raw[1:].split("--", 1)[0]
-            if m := TIER_COMPAT_FORBIDDEN_RE.search(code):
+            added = raw[1:]
+            # Only skip pure single-line comments; never split on `--` mid-line where a string literal could hide code.
+            if added.lstrip().startswith("--"):
+                continue
+            if m := TIER_COMPAT_FORBIDDEN_RE.search(added):
                 raise ValueError(f"forbidden token {m.group(0)!r} in tier compat patch")
     if not seen_diff or not touched:
         raise ValueError("tier compat patch is empty")
@@ -184,6 +196,14 @@ def apply_tier_compat_patch(
     return touched
 
 
+def _format_lean_mod_part(part: str) -> str:
+    if (part.startswith("«") and part.endswith("»")) or re.fullmatch(
+        r"[^\W\d][\w']*", part
+    ):
+        return part
+    return f"«{part}»"
+
+
 def remap_preserved_seed_imports(tg: Path) -> int:
     """Remap moved `Tengoku.Seed.*` imports in preserved non-intake subtrees against the new seed."""
     seed_root = tg / "Tengoku" / "Seed"
@@ -192,7 +212,9 @@ def remap_preserved_seed_imports(tg: Path) -> int:
     existing: set[str] = set()
     by_suffix: dict[tuple[str, ...], list[str]] = {}
     for f in seed_root.rglob("*.lean"):
-        parts = f.relative_to(seed_root).with_suffix("").parts
+        parts = tuple(
+            _format_lean_mod_part(p) for p in f.relative_to(seed_root).with_suffix("").parts
+        )
         mod = "Tengoku.Seed." + ".".join(parts)
         existing.add(mod)
         for k in range(1, min(len(parts), 3) + 1):
@@ -409,10 +431,9 @@ def reseed_tengoku(
             cmd.extend(["--manifest", str(mpath)])
         _run(cmd, cwd=tg)
 
-    # Restore preserved root aggregator files if older seed.py unlinked them.
+    # Unconditionally restore preserved root aggregator files if seed.py unlinked or overwrote them.
     for rf, raw_bytes in preserved_root_files.items():
-        if not rf.exists():
-            rf.write_bytes(raw_bytes)
+        rf.write_bytes(raw_bytes)
 
     # 3. Restore [[lean_exe]] targets in lakefile.toml.
     if exe_tail:

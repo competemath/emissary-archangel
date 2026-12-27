@@ -220,6 +220,7 @@ class TestReseedTengoku(unittest.TestCase):
             self.assertEqual(summary["remapped_seed_imports"], 3)
             self.assertTrue((tg / "Tengoku" / "EquationalTheories.lean").is_file())
             self.assertFalse((tg / "Tengoku" / "MerelyTrue").exists())
+            self.assertFalse((tg / "Tengoku" / "MerelyTrue.lean").exists())
             self.assertNotIn("MerelyTrue", (tg / "Tengoku" / "All.lean").read_text(encoding="utf-8"))
             sub_txt = (tg / "Tengoku" / "EquationalTheories" / "Sub.lean").read_text(encoding="utf-8")
             self.assertIn("import Tengoku.Seed.Basic.Denumerable\n", sub_txt)
@@ -255,10 +256,52 @@ class TestReseedTengoku(unittest.TestCase):
                 "--- a/Tengoku/EquationalTheories/A.lean\n+++ b/Tengoku/EquationalTheories/A.lean\n"
                 "@@ -1 +1 @@\n-theorem t : True := trivial\n+theorem t : True := sorry\n",
             ),
+            (
+                "midline-comment-mask",
+                "diff --git a/Tengoku/EquationalTheories/A.lean b/Tengoku/EquationalTheories/A.lean\n"
+                "--- a/Tengoku/EquationalTheories/A.lean\n+++ b/Tengoku/EquationalTheories/A.lean\n"
+                '@@ -1 +1 @@\n-theorem t : True := trivial\n+def s := "--"; theorem t : True := sorry\n',
+            ),
+            (
+                "header-mismatch",
+                "diff --git a/Tengoku/EquationalTheories/A.lean b/Tengoku/EquationalTheories/A.lean\n"
+                "--- a/Tengoku/EquationalTheories/A.lean\n+++ b/Tengoku/EquationalTheories/B.lean\n"
+                "@@ -1 +1 @@\n-a\n+b\n",
+            ),
         ):
             with self.subTest(bad_name):
                 with self.assertRaises(ValueError):
                     reseed_tengoku.validate_tier_compat_patch(bad_patch)
+
+        # Actually apply a synthetic compat patch via apply_tier_compat_patch() and verify content & quoted import remap
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tg = root / "tg"
+            compat_root = root / "compat"
+            (tg / "Tengoku" / "EquationalTheories").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Basic").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Basic" / "1-Quoted.lean").write_text("", encoding="utf-8")
+            target = tg / "Tengoku" / "EquationalTheories" / "Demo.lean"
+            target.write_text("import Tengoku.Seed.Old.«1-Quoted»\ntheorem t : True := by simp; trivial\n", encoding="utf-8")
+            pdir = compat_root / "v4.38.0-rc2"
+            pdir.mkdir(parents=True)
+            (pdir / "equational-theories.patch").write_text(
+                "diff --git a/Tengoku/EquationalTheories/Demo.lean b/Tengoku/EquationalTheories/Demo.lean\n"
+                "--- a/Tengoku/EquationalTheories/Demo.lean\n"
+                "+++ b/Tengoku/EquationalTheories/Demo.lean\n"
+                "@@ -1,2 +1,2 @@\n"
+                " import Tengoku.Seed.Old.«1-Quoted»\n"
+                "-theorem t : True := by simp; trivial\n"
+                "+theorem t : True := trivial\n",
+                encoding="utf-8",
+            )
+            applied = reseed_tengoku.apply_tier_compat_patch(tg, "v4.38.0-rc2", compat_dir=compat_root)
+            self.assertEqual(applied, ["Tengoku/EquationalTheories/Demo.lean"])
+            self.assertEqual(reseed_tengoku.remap_preserved_seed_imports(tg), 1)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"),
+                "import Tengoku.Seed.Basic.«1-Quoted»\ntheorem t : True := trivial\n",
+            )
 
 
 class TestStageFromTengoku(unittest.TestCase):
