@@ -143,14 +143,24 @@ def main() -> int:
 
     evo_tag: str | None = None
     if a.base_branch == "evolution":
-        out = subprocess.run(
-            ["gh", "api", f"repos/{a.target}/contents/lean-toolchain?ref=evolution"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        raw_tc = base64.b64decode(json.loads(out.stdout).get("content", "")).decode("utf-8").strip()
+        raw_tc: str | None = None
+        for attempt in range(TRIES):
+            try:
+                out = subprocess.run(
+                    ["gh", "api", f"repos/{a.target}/contents/lean-toolchain?ref=evolution"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                raw_tc = base64.b64decode(json.loads(out.stdout).get("content", "")).decode("utf-8").strip()
+                break
+            except Exception:  # noqa: BLE001 - transient API failures retry then degrade to blind so the schedule takes over
+                if attempt + 1 < TRIES:
+                    time.sleep(POLL)
+        if raw_tc is None:
+            print("::warning::the target's evolution lean-toolchain could not be read: the opener's schedule takes over")
+            return 0
         m_tc = TOOLCHAIN_TAG_RE.fullmatch(raw_tc)
         if not m_tc:
             sys.exit(f"{a.target} (evolution) lean-toolchain {raw_tc!r} is not a supported v4.33+ tag")

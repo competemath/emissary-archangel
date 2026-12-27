@@ -346,6 +346,19 @@ class OpenPrCommand(unittest.TestCase):
         self.assertEqual(ext[ext.index("--depends-on") + 1], "#7")
         self.assertNotIn("--auto-merge", self.cmd({"part": 2, "run": 5, "depends_on": "#7"}, False))
 
+    def test_evolution_base_branch_pins_evo_tag(self):
+        act = {"part": 1, "run": 5, "depends_on": None}
+        with mock.patch.object(io.subprocess, "run") as run:
+            io.open_pr("o/t", "lib", act, False, base_branch="evolution", evo_tag="v4.38.0-rc2")
+            cmd = run.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("--base-branch") + 1], "evolution")
+        self.assertEqual(cmd[cmd.index("--evo-tag") + 1], "v4.38.0-rc2")
+        with mock.patch.object(io.subprocess, "run") as run:
+            io.open_pr("o/t", "lib", act, False, base_branch="main", evo_tag="v4.38.0-rc2")
+            cmd_main = run.call_args[0][0]
+        self.assertNotIn("--evo-tag", cmd_main)
+        self.assertNotIn("--base-branch", cmd_main)
+
 
 if __name__ == "__main__":
     unittest.main()

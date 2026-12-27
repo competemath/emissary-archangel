@@ -537,6 +537,7 @@ jobs:
                 git -C tengoku-seed push -q origin "origin/main:refs/heads/$EVO_BRANCH"
             fi
             git -C tengoku-seed fetch -q origin "$EVO_BRANCH"
+            git -C tengoku fetch -q origin "$EVO_BRANCH"
             seed_base_ref="origin/$EVO_BRANCH"
             python3 scripts/evolution/controller.py seed-manifest \
               --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \

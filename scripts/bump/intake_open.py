@@ -209,10 +209,20 @@ class Gh:
         return m.group(1)
 
 
-def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool = False, base_branch: str = MAIN) -> subprocess.CompletedProcess:
+def open_pr(
+    target: str,
+    key: str,
+    act: dict,
+    auto_merge: bool,
+    auto_first: bool = False,
+    base_branch: str = MAIN,
+    evo_tag: str | None = None,
+) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(Path(__file__).with_name("open_intake_pr.py")), "--key", key, "--run", str(act["run"]), "--repo", target, "--mode", "proposed", "--part", str(act["part"])]
     if base_branch != MAIN:
         cmd += ["--base-branch", base_branch]
+    if base_branch == "evolution" and evo_tag:
+        cmd += ["--evo-tag", evo_tag]
     if act["depends_on"]:
         cmd += ["--depends-on", act["depends_on"]]
     env = None
@@ -252,7 +262,12 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
             opened.append(key)
             continue
         base_br = getattr(a, "base_branch", MAIN) or MAIN
-        r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first) if base_br == MAIN else opener(a.target, key, what, a.auto_merge, a.auto_merge_first, base_branch=base_br)
+        if base_br == MAIN:
+            r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first)
+        elif base_br == "evolution":
+            r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first, base_branch=base_br, evo_tag=evo_tag)
+        else:
+            r = opener(a.target, key, what, a.auto_merge, a.auto_merge_first, base_branch=base_br)
         tail = (r.stdout.strip().splitlines() or [""])[-1]
         if r.returncode == 0:
             print("opened", line, "->", tail)

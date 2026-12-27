@@ -708,6 +708,7 @@ class TestCannonPoll(unittest.TestCase):
         dec_perm = self._decision_for(cp.evaluate_poll(intake_perm, world), "tengoku-self")
         self.assertTrue(dec_perm.fire, dec_perm.votes)
         for pr_obj in (
+            {"repo": "competemath/tengoku", "number": 10, "title": "evolution-seed: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution-seed/v4.37.1"},
             {"repo": "competemath/tengoku", "number": 11, "title": "evolution-sync: v4.37.1 (sync evolution to main)", "headRefName": "evolution-sync/v4.37.1"},
             {"repo": "competemath/tengoku", "number": 12, "title": "evolution-promote: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution-promote/v4.37.1"},
         ):

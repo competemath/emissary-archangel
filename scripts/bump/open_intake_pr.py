@@ -141,9 +141,12 @@ def main() -> None:
     ap.add_argument("--depends-on", help="extend PRs: the PR of the part before (`#N` or its URL), named in the description as `Depends-On: #N`")
     ap.add_argument("--auto-merge", action="store_true", help="arm auto-merge (the merge queue) on the PR once it is open; the caller passes it for extend parts when the lane is on")
     ap.add_argument("--base-branch", default="main", help="target branch in --repo (main, evolution, or evolution/v4.XX.Y)")
+    ap.add_argument("--evo-tag", default="", help="expected active bump id when --base-branch=evolution (fails closed if lean-toolchain moved)")
     a = ap.parse_args()
     if a.base_branch not in ("main", "evolution") and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
         sys.exit(f"--base-branch must be main, evolution, or evolution/v4.XX.Y, got {a.base_branch!r}")
+    if a.evo_tag and not re.fullmatch(r"v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.evo_tag):
+        sys.exit(f"--evo-tag must be a valid v4.33+ bump id, got {a.evo_tag!r}")
     if a.part is not None and a.part < 1:
         sys.exit("--part counts from 1")
     if a.auto_merge and not (a.part and a.part > 1) and os.environ.get("LANE_AUTOMERGE_FIRST") != "true":
@@ -192,6 +195,8 @@ def main() -> None:
         m_tc = re.fullmatch(r"leanprover/lean4:(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)", tc_text)
         if not m_tc:
             sys.exit(f"{a.repo} (evolution) lean-toolchain {tc_text!r} is not a supported v4.33+ tag")
+        if a.evo_tag and m_tc.group(1) != a.evo_tag:
+            sys.exit(f"{a.repo} (evolution) lean-toolchain moved to {m_tc.group(1)!r}, expected {a.evo_tag!r}; refusing to open stale-bump PR")
         evo_tag = f"{m_tc.group(1)}/"
     else:
         evo_tag = f"{a.base_branch.split('/', 1)[1]}/"
