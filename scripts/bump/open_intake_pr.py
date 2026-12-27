@@ -140,10 +140,13 @@ def main() -> None:
     ap.add_argument("--part", type=int, help="send this part of a library cut into parts (1 = the intake PR, later ones extend PRs)")
     ap.add_argument("--depends-on", help="extend PRs: the PR of the part before (`#N` or its URL), named in the description as `Depends-On: #N`")
     ap.add_argument("--auto-merge", action="store_true", help="arm auto-merge (the merge queue) on the PR once it is open; the caller passes it for extend parts when the lane is on")
-    ap.add_argument("--base-branch", default="main", help="target branch in --repo (main or evolution/v4.XX.Y)")
+    ap.add_argument("--base-branch", default="main", help="target branch in --repo (main, evolution, or evolution/v4.XX.Y)")
+    ap.add_argument("--evo-tag", default="", help="expected active bump id when --base-branch=evolution (fails closed if lean-toolchain moved)")
     a = ap.parse_args()
-    if a.base_branch != "main" and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
-        sys.exit(f"--base-branch must be main or evolution/v4.XX.Y, got {a.base_branch!r}")
+    if a.base_branch not in ("main", "evolution") and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
+        sys.exit(f"--base-branch must be main, evolution, or evolution/v4.XX.Y, got {a.base_branch!r}")
+    if a.evo_tag and not re.fullmatch(r"v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.evo_tag):
+        sys.exit(f"--evo-tag must be a valid v4.33+ bump id, got {a.evo_tag!r}")
     if a.part is not None and a.part < 1:
         sys.exit("--part counts from 1")
     if a.auto_merge and not (a.part and a.part > 1) and os.environ.get("LANE_AUTOMERGE_FIRST") != "true":
@@ -178,14 +181,25 @@ def main() -> None:
     repo = work / "repo"
     tenv = target_env(dict(os.environ))
     sh("git", "clone", "-q", "--filter=blob:none", "--no-checkout", f"https://github.com/{a.repo}", str(repo), env=tenv)
-    sh("git", "sparse-checkout", "set", "--no-cone", "/Tengoku/All.lean", f"/Tengoku/{ns}.lean", f"/Tengoku/{ns}/", f"/data/intake/{a.key}/", cwd=str(repo))
+    sh("git", "sparse-checkout", "set", "--no-cone", "/lean-toolchain", "/Tengoku/All.lean", f"/Tengoku/{ns}.lean", f"/Tengoku/{ns}/", f"/data/intake/{a.key}/", cwd=str(repo))
     sh("git", "checkout", "-q", a.base_branch, cwd=str(repo), env=tenv)
     in_tree = (repo / "Tengoku" / ns).exists() or (repo / "Tengoku" / f"{ns}.lean").exists()
     if extend and not (in_tree and (repo / "data" / "intake" / a.key / "manifest.jsonl").exists()):
         sys.exit(f"{a.repo} ({a.base_branch}) does not have {a.key} yet: part 1 (the intake PR) must be in before part {a.part}")
     if not extend and in_tree:
         sys.exit(f"{a.repo} ({a.base_branch}) already has Tengoku/{ns}: a library is intaken once")
-    evo_tag = "" if a.base_branch == "main" else f"{a.base_branch.split('/', 1)[1]}/"
+    if a.base_branch == "main":
+        evo_tag = ""
+    elif a.base_branch == "evolution":
+        tc_text = (repo / "lean-toolchain").read_text(encoding="utf-8").strip()
+        m_tc = re.fullmatch(r"leanprover/lean4:(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)", tc_text)
+        if not m_tc:
+            sys.exit(f"{a.repo} (evolution) lean-toolchain {tc_text!r} is not a supported v4.33+ tag")
+        if a.evo_tag and m_tc.group(1) != a.evo_tag:
+            sys.exit(f"{a.repo} (evolution) lean-toolchain moved to {m_tc.group(1)!r}, expected {a.evo_tag!r}; refusing to open stale-bump PR")
+        evo_tag = f"{m_tc.group(1)}/"
+    else:
+        evo_tag = f"{a.base_branch.split('/', 1)[1]}/"
     branch = f"intake/{evo_tag}{a.key}-{a.run}{suffix}"
     sh("git", "checkout", "-q", "-b", branch, cwd=str(repo))
     place(stage, repo, a.key, ns, a.part)

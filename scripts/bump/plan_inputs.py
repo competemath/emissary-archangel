@@ -50,7 +50,7 @@ HEAVY_DEFAULTS = {
     "colab_patch": "",
 }
 ALLOWED_TARGET_REPOS = frozenset({"competemath/tengoku", "competemath/tengoku-sandbox"})
-EVO_BRANCH_RE = re.compile(r"^(?:main|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
+EVO_BRANCH_RE = re.compile(r"^(?:main|evolution|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
 COLAB_PATCH_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?/[a-z0-9][a-z0-9-]{0,127}@[0-9a-f]{64}$")
 MAX_BUILD_TIMEOUT_MIN = 170  # the shard job has 345 minutes; its setup and Gate 2 come out of them
 
@@ -86,7 +86,7 @@ def parse_heavy(raw: str) -> dict:
                 raise ValueError(f"heavy: frugal_fallback must be off, auto, or on, not {v[:20]!r}")
         elif k == "target_branch":
             if not EVO_BRANCH_RE.fullmatch(v):
-                raise ValueError(f"heavy: target_branch must be main or evolution/v4.XX.Y, not {v[:40]!r}")
+                raise ValueError(f"heavy: target_branch must be main, evolution, or evolution/v4.XX.Y, not {v[:40]!r}")
         elif k == "target_repo":
             if v not in ALLOWED_TARGET_REPOS:
                 raise ValueError(f"heavy: target_repo must be competemath/tengoku or competemath/tengoku-sandbox, not {v[:60]!r}")

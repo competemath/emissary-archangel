@@ -702,6 +702,22 @@ class TestCannonPoll(unittest.TestCase):
         self.assertFalse(next(v for v in dec_dup.votes if v.channel == "ch3_runner_and_budget").go)
         world["active_runs"] = []
 
+        # Permanent `evolution` branch passes all 5 channels and detects open sync/seed/promote PRs
+        intake_perm = json.loads(json.dumps(intake))
+        intake_perm["sources"]["tengoku-self"]["evolution_branch"] = "evolution"
+        dec_perm = self._decision_for(cp.evaluate_poll(intake_perm, world), "tengoku-self")
+        self.assertTrue(dec_perm.fire, dec_perm.votes)
+        for pr_obj in (
+            {"repo": "competemath/tengoku", "number": 10, "title": "evolution-seed: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution-seed/v4.37.1"},
+            {"repo": "competemath/tengoku", "number": 11, "title": "evolution-sync: v4.37.1 (sync evolution to main)", "headRefName": "evolution-sync/v4.37.1"},
+            {"repo": "competemath/tengoku", "number": 12, "title": "evolution-promote: v4.37.1 (leanprover/lean4:v4.37.1)", "headRefName": "evolution-promote/v4.37.1"},
+        ):
+            world["open_prs"] = [pr_obj]
+            dec_blocked = self._decision_for(cp.evaluate_poll(intake_perm, world), "tengoku-self")
+            self.assertFalse(dec_blocked.fire)
+            self.assertFalse(next(v for v in dec_blocked.votes if v.channel == "ch2_open_prs").go)
+        world["open_prs"] = []
+
         # Channel 5 vetoes mismatched target_toolchain vs target_mathlib
         intake_mm = json.loads(json.dumps(intake))
         intake_mm["sources"]["tengoku-self"]["target_toolchain"] = "leanprover/lean4:v4.36.0"

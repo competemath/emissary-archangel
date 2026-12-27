@@ -56,9 +56,18 @@ class ParsePrs(unittest.TestCase):
 
     def test_evolution_runs_are_isolated_from_main_bundles(self):
         evo_run = {"databaseId": 100, "displayTitle": "bump demo [evolution/v4.37.1]", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        evo_run2 = {"databaseId": 102, "displayTitle": "bump demo [evolution/v4.38.0-rc2]", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")}
         main_run = {"databaseId": 101, "displayTitle": "bump demo", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")}
-        self.assertEqual(list(io.newest_bundles([evo_run, main_run], NOW, base_branch="main").values())[0][0], 101)
-        self.assertEqual(list(io.newest_bundles([evo_run, main_run], NOW, base_branch="evolution/v4.37.1").values())[0][0], 100)
+        self.assertEqual(list(io.newest_bundles([evo_run, evo_run2, main_run], NOW, base_branch="main").values())[0][0], 101)
+        self.assertEqual(list(io.newest_bundles([evo_run, evo_run2, main_run], NOW, base_branch="evolution/v4.37.1").values())[0][0], 100)
+        # Permanent `evolution` branch isolates Bump 1 (v4.37.1) from Bump 2 (v4.38.0-rc2) via active toolchain tag!
+        self.assertEqual(list(io.newest_bundles([evo_run, evo_run2, main_run], NOW, base_branch="evolution", evo_tag="v4.38.0-rc2").values())[0][0], 102)
+        pr_rows = rows(
+            (10, "MERGED", "intake/v4.37.1/demo-100000000-part-001", "intake: demo part 1 of 1"),
+            (12, "OPEN", "intake/v4.38.0-rc2/demo-100000002-part-001", "intake: demo part 1 of 1"),
+        )
+        got_bump2 = io.parse_prs(pr_rows, base_branch="evolution", evo_tag="v4.38.0-rc2")
+        self.assertEqual([p.number for p in got_bump2["demo"]], [12])
 
 
 class NewestBundles(unittest.TestCase):
@@ -336,6 +345,19 @@ class OpenPrCommand(unittest.TestCase):
         self.assertIn("--auto-merge", ext)
         self.assertEqual(ext[ext.index("--depends-on") + 1], "#7")
         self.assertNotIn("--auto-merge", self.cmd({"part": 2, "run": 5, "depends_on": "#7"}, False))
+
+    def test_evolution_base_branch_pins_evo_tag(self):
+        act = {"part": 1, "run": 5, "depends_on": None}
+        with mock.patch.object(io.subprocess, "run") as run:
+            io.open_pr("o/t", "lib", act, False, base_branch="evolution", evo_tag="v4.38.0-rc2")
+            cmd = run.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("--base-branch") + 1], "evolution")
+        self.assertEqual(cmd[cmd.index("--evo-tag") + 1], "v4.38.0-rc2")
+        with mock.patch.object(io.subprocess, "run") as run:
+            io.open_pr("o/t", "lib", act, False, base_branch="main", evo_tag="v4.38.0-rc2")
+            cmd_main = run.call_args[0][0]
+        self.assertNotIn("--evo-tag", cmd_main)
+        self.assertNotIn("--base-branch", cmd_main)
 
 
 if __name__ == "__main__":

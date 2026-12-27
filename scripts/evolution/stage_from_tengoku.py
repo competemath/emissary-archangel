@@ -38,7 +38,7 @@ from typing import Any
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 REPO_RE = re.compile(r"^competemath/(?:tengoku|tengoku-sandbox)$")
 REF_RE = re.compile(
-    r"^(?:main|[0-9a-f]{40}|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$"
+    r"^(?:main|evolution|[0-9a-f]{40}|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$"
 )
 ROOT_MOD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 IMPORT_RE = re.compile(

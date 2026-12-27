@@ -104,7 +104,7 @@ MONITORED_REPOS = (
 
 BUMP_ID_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
 TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
-EVO_BRANCH_RE = re.compile(r"^evolution/(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
+EVO_BRANCH_RE = re.compile(r"^(?:evolution|evolution/(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?))$")
 
 DEFAULT_WORKFLOW_INPUTS: dict[str, set[str]] = {
     "setup-auto.yml": {"key", "mode", "shards", "tengoku_ref", "force", "dry_run"},
@@ -378,16 +378,28 @@ def ch2_open_prs(
                     continue
                 evo_br = str(entry.get("evolution_branch") or "")
                 bump_id = str(entry.get("target_mathlib") or "")
-                seed_br = f"evolution/seed-{bump_id}" if bump_id else ""
+                evo_pr_branches = (
+                    {
+                        f"evolution-seed/{bump_id}",
+                        f"evolution-sync/{bump_id}",
+                        f"evolution-promote/{bump_id}",
+                        f"evolution/seed-{bump_id}",
+                        f"evolution/sync-{bump_id}",
+                        f"evolution/promote-{bump_id}",
+                    }
+                    if bump_id
+                    else set()
+                )
                 title_l = title.lower()
                 if (
-                    (evo_br and branch == evo_br)
-                    or (seed_br and branch == seed_br)
+                    (evo_br and evo_br != "evolution" and branch == evo_br)
+                    or branch in evo_pr_branches
                     or (
                         bump_id
                         and (
                             f"evolution-promote: {bump_id.lower()}" in title_l
                             or f"evolution-seed: {bump_id.lower()}" in title_l
+                            or f"evolution-sync: {bump_id.lower()}" in title_l
                         )
                     )
                 ):
@@ -582,7 +594,7 @@ def ch5_registration_and_caps(
                 or not isinstance(t_ml, str)
                 or not BUMP_ID_RE.fullmatch(t_ml)
                 or t_tc != f"leanprover/lean4:{t_ml}"
-                or evo_br != f"evolution/{t_ml}"
+                or evo_br not in ("evolution", f"evolution/{t_ml}")
             ):
                 return ChannelVote(
                     "ch5_registration_and_caps",

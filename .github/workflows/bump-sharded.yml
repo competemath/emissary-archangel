@@ -3,7 +3,7 @@
 # dependency-closed shards (a module goes to the shard that already builds most of what it imports); the merge unions what every shard
 # found passed and prunes the library once.
 name: bump-sharded
-run-name: bump-sharded ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}${{ startsWith(inputs.tengoku_ref, 'evolution/') && format(' [{0}]', inputs.tengoku_ref) || '' }}
+run-name: bump-sharded ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}${{ inputs.tengoku_ref == 'evolution' && format(' [evolution/{0}]', inputs.mathlib) || (startsWith(inputs.tengoku_ref, 'evolution/') && format(' [{0}]', inputs.tengoku_ref) || '') }}
 on:
   workflow_dispatch:
     inputs:
@@ -75,7 +75,7 @@ jobs:
         env: { FROM_TREE: "${{ inputs.from_tree }}", PARTS: "${{ inputs.parts }}" }
         run: |
           ref=main
-          case "${TENGOKU_REF:-}" in evolution/*) ref="origin/$TENGOKU_REF" ;; esac
+          case "${TENGOKU_REF:-}" in evolution|evolution/*) ref="origin/$TENGOKU_REF" ;; esac
           git -C ../tengoku ls-tree -r --name-only "$ref" -- "data/intake/$KEY" | python3 scripts/bump/in_tree.py --key "$KEY" --from-tree "$FROM_TREE" --parts "$PARTS"
       - name: The heavy settings (swap, build timeout, only these modules), checked
         id: heavy
@@ -379,7 +379,7 @@ jobs:
           git clone -q --filter=blob:none -b "$TARGET_BRANCH" "https://github.com/$TENGOKU_REPO" tree
           mkdir -p out
           echo "tree: $(git -C tree rev-parse HEAD)" | tee out/tree-sha.txt
-          cd tree && scripts/cache.sh get 2>&1 | tail -3
+          cd tree && TENGOKU_BRANCH_REF="$TARGET_BRANCH" TENGOKU_CACHE_SOURCE="$TENGOKU_REPO" scripts/cache.sh get 2>&1 | tail -3
           { echo "== after seeding"; df -h / | tail -1; du -sh .lake/build 2>/dev/null; } | tee -a ../out/disk.log
       # after the tree's cache is unpacked, so that add-swap.sh sizes the swap from what is really free; before the first `lake build`
       - name: Swap, as the shards were built with (sized from the free space, 40 GB kept for the build)
@@ -761,7 +761,7 @@ jobs:
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
           esac
-          if [ "${TARGET_BRANCH:-main}" != "main" ]; then
+          if [ "${TARGET_BRANCH:-main}" != "main" ] && [ "${TARGET_BRANCH:-main}" != "evolution" ]; then
             [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid TARGET_BRANCH: $TARGET_BRANCH"; exit 1; }
           fi
           for mode in strict proposed wide; do
@@ -854,7 +854,7 @@ jobs:
   # a rehearsal of this workflow elsewhere (the sandbox campaign) must never open pull requests in the tree.
   open:
     needs: [finish]
-    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && !contains(inputs.heavy, 'target_branch=evolution/') && !contains(inputs.heavy, 'target_repo=competemath/tengoku-sandbox') && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && !contains(inputs.heavy, 'target_branch=evolution') && !contains(inputs.heavy, 'target_repo=competemath/tengoku-sandbox') && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: { actions: write }  # workflow_dispatch of intake-open.yml, nothing else
@@ -881,7 +881,7 @@ jobs:
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid target_repo: $TARGET_REPO"; exit 1 ;;
           esac
-          if [ "$TARGET_BRANCH" != "main" ]; then
+          if [ "$TARGET_BRANCH" != "main" ] && [ "$TARGET_BRANCH" != "evolution" ]; then
             [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_branch: $TARGET_BRANCH"; exit 1; }
           fi
           gh workflow run intake-open.yml -R "$GITHUB_REPOSITORY" --ref main -f target="$TARGET_REPO" -f base_branch="$TARGET_BRANCH" -f dry_run=false

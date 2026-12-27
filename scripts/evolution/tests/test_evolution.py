@@ -717,6 +717,142 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_inputs.parse_heavy("colab_patch=../etc/passwd")
 
+        # Permanent `evolution` branch is accepted by parse_heavy too
+        parsed_perm = plan_inputs.parse_heavy("frugal_fallback=auto;target_branch=evolution")
+        self.assertEqual(parsed_perm["target_branch"], "evolution")
+
+    def test_permanent_evolution_branch_state_machine_sync_and_conflict_free_promote_overlay(self) -> None:
+        # 1. State machine: missing permanent `evolution` -> NEED_EVOLUTION_BRANCH_SETUP; needs sync -> OPEN_SYNC_PR -> WAIT_SYNC_APPROVAL
+        s_missing = {
+            "bump_id": "v4.38.0-rc2",
+            "evolution_branch": "evolution",
+            "evolution_branch_exists": False,
+            "target_toolchain": "leanprover/lean4:v4.38.0-rc2",
+            "main_toolchain": "leanprover/lean4:v4.34.0-rc2",
+        }
+        self.assertEqual(controller.decide_next_action(s_missing)["action"], "NEED_EVOLUTION_BRANCH_SETUP")
+
+        s_sync = {
+            **s_missing,
+            "evolution_branch_exists": True,
+            "evolution_branch_seeded": False,
+            "evolution_needs_sync": True,
+            "sync_pr_open": False,
+            "parity_proof_valid": False,
+        }
+        self.assertEqual(controller.decide_next_action(s_sync)["action"], "OPEN_SYNC_PR")
+        self.assertEqual(controller.decide_next_action({**s_sync, "sync_pr_open": True})["action"], "WAIT_SYNC_APPROVAL")
+
+        # Once synced, proceeds to DISPATCH_PREFLIGHT -> OPEN_SEED_PR -> OPEN_EVOLUTION_PRS (base_branch='evolution') -> DISPATCH_INDEPENDENT_CHECK (branch='evolution')
+        s_synced = {**s_sync, "evolution_needs_sync": False}
+        self.assertEqual(controller.decide_next_action(s_synced)["action"], "DISPATCH_PREFLIGHT")
+        self.assertEqual(controller.decide_next_action({**s_synced, "parity_proof_valid": True})["action"], "OPEN_SEED_PR")
+        d_open = controller.decide_next_action(
+            {
+                **s_synced,
+                "parity_proof_valid": True,
+                "evolution_branch_seeded": True,
+                "attempted_libraries": ["alpha-lib"],
+                "ready_to_open_libraries": ["alpha-lib"],
+                "plan_libraries": [{"source": "alpha-lib", "workflow": "bump-library.yml"}],
+            }
+        )
+        self.assertEqual(d_open["action"], "OPEN_EVOLUTION_PRS")
+        self.assertEqual(d_open["dispatch"][0]["base_branch"], "evolution")
+        d_ic = controller.decide_next_action(
+            {
+                **s_synced,
+                "parity_proof_valid": True,
+                "evolution_branch_seeded": True,
+                "attempted_libraries": ["alpha-lib"],
+                "completed_libraries": ["alpha-lib"],
+                "plan_libraries": [{"source": "alpha-lib", "workflow": "bump-library.yml"}],
+                "preservation": {"meets_floor": True, "eligible_theorems": 10, "preserved_theorems": 10, "floor_bps": 9999, "actual_bps_floor": 10000, "residuals": []},
+                "independent_check_passed": False,
+            }
+        )
+        self.assertEqual(d_ic["action"], "DISPATCH_INDEPENDENT_CHECK")
+        self.assertEqual(d_ic["dispatch"][0]["branch"], "evolution")
+
+        # 2. Pure git plumbing: `build_sync_commit` + `build_promote_commit` produce conflict-free overlay commits!
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "tg"
+            repo.mkdir()
+            def git(*a: str) -> str:
+                return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "t")
+            git("config", "user.email", "t@t")
+            def w(rel: str, txt: str) -> None:
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(txt, encoding="utf-8")
+            w("lean-toolchain", "leanprover/lean4:v4.34.0-rc2\n")
+            w("lakefile.toml", 'name = "tengoku"\n')
+            w("lake-manifest.json", '{"version": 7}\n')
+            w("Tengoku.lean", "import Tengoku.Seed.Basic\n")
+            w("Tengoku/Seed/Basic.lean", "-- old seed\n")
+            w("Tengoku/All.lean", "import Tengoku.Seed.Basic\nimport Tengoku.Alpha\n")
+            w("Tengoku/Alpha.lean", "import Tengoku.Alpha.M\n")
+            w("Tengoku/Alpha/M.lean", "theorem a : True := trivial\n")
+            w("data/intake/alpha/manifest.jsonl", '{"name":"a"}\n')
+            w("data/trusted/t.jsonl", '{"name":"t"}\n')
+            w("scripts/ci/gate.py", "# v1\n")
+            w("widget/old.js", "// drop me\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            # Evolution branch upgrades toolchain, drops widget/, adds seed.json, upgrades Alpha
+            git("checkout", "-q", "-b", "evolution")
+            w("lean-toolchain", "leanprover/lean4:v4.38.0-rc2\n")
+            w("Tengoku/Seed/Basic.lean", "-- new v4.38 seed\n")
+            w("Tengoku/Alpha/M.lean", "theorem a : True := by trivial\n")
+            w("data/intake/alpha/manifest.jsonl", '{"name":"a","toolchain":"leanprover/lean4:v4.38.0-rc2"}\n')
+            w("data/evolution/v4.38.0-rc2/seed.json", '{"schema":1}\n')
+            git("rm", "-rfq", "widget")
+            git("add", "-A")
+            git("commit", "-q", "-m", "evo bumped")
+            evo_sha = git("rev-parse", "HEAD")
+
+            # Main advances concurrently with CI script + docs changes (never touched by evolution!)
+            git("checkout", "-q", "main")
+            w("scripts/ci/gate.py", "# v2 concurrent security fix on main!\n")
+            w("docs/new.md", "new doc on main\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "main concurrent CI update")
+            main_sha = git("rev-parse", "HEAD")
+
+            # build_promote_commit overlays ONLY evolution-allowed paths on top of main_sha!
+            grad_bytes = b'{"schema":1,"bump_id":"v4.38.0-rc2","evolution_branch":"evolution"}\n'
+            prom_br, prom_sha = controller.build_promote_commit(
+                repo,
+                bump_id="v4.38.0-rc2",
+                target_toolchain="leanprover/lean4:v4.38.0-rc2",
+                graduation_json_bytes=grad_bytes,
+                main_ref="main",
+                evo_ref="evolution",
+            )
+            self.assertEqual(prom_br, "evolution-promote/v4.38.0-rc2")
+            self.assertEqual(git("rev-parse", f"{prom_sha}^"), main_sha)
+            self.assertEqual(git("rev-parse", f"{prom_sha}:Tengoku"), git("rev-parse", f"{evo_sha}:Tengoku"))
+            self.assertEqual(git("rev-parse", f"{prom_sha}:data/intake"), git("rev-parse", f"{evo_sha}:data/intake"))
+            # Concurrent main CI + docs MUST survive untouched (never reverted by graduation)!
+            self.assertIn("v2 concurrent security fix", git("show", f"{prom_sha}:scripts/ci/gate.py"))
+            self.assertIn("new doc on main", git("show", f"{prom_sha}:docs/new.md"))
+            self.assertEqual(git("show", f"{prom_sha}:data/evolution/v4.38.0-rc2/graduation.json").strip(), grad_bytes.decode().strip())
+            # Dropped widget/ must be gone in promote commit
+            self.assertEqual(git("ls-tree", prom_sha, "--", "widget"), "")
+            # Diff from main_sha -> prom_sha touches ZERO files under scripts/ or docs/!
+            diff_paths = git("diff", "--name-only", main_sha, prom_sha).splitlines()
+            self.assertFalse(any(p.startswith(("scripts/", "docs/")) for p in diff_paths), diff_paths)
+
+            # build_sync_commit aligns evolution to main_sha^{tree} before Bump N+1
+            sync_br, sync_sha = controller.build_sync_commit(repo, bump_id="v4.39.0", evo_ref="evolution", main_ref="main")
+            self.assertEqual(sync_br, "evolution-sync/v4.39.0")
+            self.assertEqual(git("rev-parse", f"{sync_sha}^"), evo_sha)
+            self.assertEqual(git("rev-parse", f"{sync_sha}^{{tree}}"), git("rev-parse", f"{main_sha}^{{tree}}"))
+
 
 if __name__ == "__main__":
     unittest.main()

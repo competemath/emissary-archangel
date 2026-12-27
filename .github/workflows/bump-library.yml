@@ -8,7 +8,7 @@
 #    per module), plus N control pairs of unrelated statements that must all fail.
 # The result is compared, entry by entry, with what the per-theorem pipeline decided (the ledger).
 name: bump-library
-run-name: bump ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}${{ (inputs.target_branch && inputs.target_branch != 'main') && format(' [{0}]', inputs.target_branch) || '' }}
+run-name: bump ${{ inputs.key }}${{ inputs.from_tree == 'true' && ' (from tree)' || '' }}${{ inputs.target_branch == 'evolution' && format(' [evolution/{0}]', inputs.mathlib) || ((inputs.target_branch && inputs.target_branch != 'main') && format(' [{0}]', inputs.target_branch) || '') }}
 on:
   workflow_dispatch:
     inputs:
@@ -28,7 +28,7 @@ on:
       parts: { description: "PARTS: cut each bundle into parts of at most this many modules (scripts/bump/bundle_layers.py), each attested as bundle-<key>-<mode>-part-NNN.tar, for a library too big for one intake PR (the queue builds ~3 s a module in 40 minutes: 300). 0 = no parts, and then the opener cannot open the run (it opens part archives only: formal-conjectures run 42392708632, 7 Nov, 'has no archive …-part-001.tar'), so the default cuts parts", default: "300" }
       from_tree: { description: "PARTS, on a recut after some parts merged: cut only the modules the tree does not have yet (the library's Tengoku/<Ns>.lean on tengoku main), numbered from the next part, so the new parts extend what merged (scripts/bump/bundle_layers.py --tree-umbrella)", default: "" }
       frugal_fallback: { description: "OOM-only bounded-memory rescue via frugal (off | auto | on)", default: "off" }
-      target_branch: { description: "Target branch on competemath/tengoku for intake-open (main or evolution/v4.XX.Y)", default: "main" }
+      target_branch: { description: "Target branch on competemath/tengoku for intake-open (main, evolution, or evolution/v4.XX.Y)", default: "main" }
       tengoku_repo: { description: "Target Tengoku repository (competemath/tengoku or competemath/tengoku-sandbox)", default: "competemath/tengoku" }
       colab_patch: { description: "Optional zero-trust Colab rescue patch drop in competemath/dead-drop/patches (<bump_id>/<key>@<sha256>)", default: "" }
 permissions: {}
@@ -460,7 +460,7 @@ jobs:
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
           esac
-          if [ "${TARGET_BRANCH:-main}" != "main" ]; then
+          if [ "${TARGET_BRANCH:-main}" != "main" ] && [ "${TARGET_BRANCH:-main}" != "evolution" ]; then
             [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid TARGET_BRANCH: $TARGET_BRANCH"; exit 1; }
           fi
           mkdir -p out
@@ -561,7 +561,7 @@ jobs:
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid tengoku_repo: $TENGOKU_REPO"; exit 1 ;;
           esac
-          if [ "$TARGET_BRANCH" != "main" ]; then
+          if [ "$TARGET_BRANCH" != "main" ] && [ "$TARGET_BRANCH" != "evolution" ]; then
             [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_branch: $TARGET_BRANCH"; exit 1; }
           fi
           gh workflow run intake-open.yml -R "$GITHUB_REPOSITORY" --ref main -f target="$TENGOKU_REPO" -f base_branch="$TARGET_BRANCH" -f dry_run=false
