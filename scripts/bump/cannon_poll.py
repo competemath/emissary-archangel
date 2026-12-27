@@ -44,7 +44,7 @@ except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import plan_inputs as _plan_inputs  # type: ignore[no-redef]
 
-KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}\Z")
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _PLAIN_MOD_COMPONENT_RE = re.compile(r"[^\W\d][\w'!?]*")
 _FORBIDDEN_ONLY_MOD_CHARS = re.compile(r'[\x00-\x1f\s;&|<>()`$"\\*,/]')

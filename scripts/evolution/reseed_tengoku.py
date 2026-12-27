@@ -39,9 +39,21 @@ HTTPS_GIT_URL_RE = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?$"
 )
 PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-LIB_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+LIB_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
 RESERVED_NAMESPACES = frozenset(
-    {"Seed", "Native", "EquationalTheories", "CompeteMath", "MerelyTrue"}
+    {"Seed", "Native", "EquationalTheories", "CompeteMath"}
+)
+TIER_COMPAT_REL_RE = re.compile(
+    r"^Tengoku/EquationalTheories/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.lean$"
+)
+TIER_COMPAT_FORBIDDEN_RE = re.compile(
+    r"\b(?:sorry|sorryAx|admit|axiom|unsafe|implemented_by|extern|native_decide|"
+    r"ofReduceBool|ofReduceNat|trustCompiler|opaque|macro|macro_rules|elab|elab_rules|"
+    r"initialize|builtin_initialize|IO|System)\b|debug\.skipKernelTC"
+)
+SEED_IMPORT_LINE_RE = re.compile(
+    r"^(\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?)(Tengoku\.Seed\.(?:«[^»\n]+»|[A-Za-z0-9_']+)(?:\.(?:«[^»\n]+»|[A-Za-z0-9_']+))*)(.*)$",
+    re.MULTILINE,
 )
 
 MATHLIB_URL = "https://github.com/leanprover-community/mathlib4.git"
@@ -112,6 +124,140 @@ def filter_all_lean(all_lean_text: str, removed_ns: set[str]) -> str:
                 continue
         kept.append(ln)
     return "\n".join(kept).rstrip() + "\n"
+
+
+def validate_tier_compat_patch(patch_text: str) -> list[str]:
+    """Fail-closed validation of a versioned `equational-theories.patch` compatibility diff."""
+    touched: list[str] = []
+    seen_diff = False
+    current_path: str | None = None
+    for raw in patch_text.splitlines():
+        if raw.startswith(
+            ("new file mode ", "deleted file mode ", "rename from ", "copy from ", "GIT binary patch")
+        ):
+            raise ValueError(f"tier compat patch may only modify existing files: {raw!r}")
+        if raw.startswith("diff --git "):
+            seen_diff = True
+            parts = raw.split()
+            if len(parts) != 4 or not parts[2].startswith("a/") or not parts[3].startswith("b/"):
+                raise ValueError(f"malformed diff header in tier compat patch: {raw!r}")
+            a_rel, b_rel = parts[2][2:], parts[3][2:]
+            if a_rel != b_rel or ".." in Path(a_rel).parts or not TIER_COMPAT_REL_RE.fullmatch(a_rel):
+                raise ValueError(f"disallowed path in tier compat patch: {a_rel!r} -> {b_rel!r}")
+            current_path = a_rel
+            touched.append(a_rel)
+        elif raw.startswith(("--- ", "+++ ")):
+            target = raw[4:].split("\t", 1)[0]
+            if target == "/dev/null":
+                raise ValueError("tier compat patch may not add or delete files")
+            expected_prefix = "a/" if raw.startswith("--- ") else "b/"
+            if not target.startswith(expected_prefix):
+                raise ValueError(f"malformed path header in tier compat patch: {raw!r}")
+            rel = target[2:]
+            if ".." in Path(rel).parts or not TIER_COMPAT_REL_RE.fullmatch(rel):
+                raise ValueError(f"disallowed target in tier compat patch: {rel!r}")
+            if current_path is None or rel != current_path:
+                raise ValueError(
+                    f"tier compat patch header mismatch: {rel!r} != {current_path!r}"
+                )
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            added = raw[1:]
+            # Only skip pure single-line comments; never split on `--` mid-line where a string literal could hide code.
+            if added.lstrip().startswith("--"):
+                continue
+            if m := TIER_COMPAT_FORBIDDEN_RE.search(added):
+                raise ValueError(f"forbidden token {m.group(0)!r} in tier compat patch")
+    if not seen_diff or not touched:
+        raise ValueError("tier compat patch is empty")
+    return sorted(set(touched))
+
+
+def apply_tier_compat_patch(
+    tg: Path, bump_id: str, compat_dir: Path | None = None
+) -> list[str]:
+    """Apply an optional reviewed `tier_compat/<bump_id>/equational-theories.patch` (fail-closed)."""
+    if not BUMP_ID_RE.fullmatch(bump_id):
+        raise ValueError(f"invalid bump_id: {bump_id!r}")
+    base_dir = (
+        compat_dir.resolve()
+        if compat_dir is not None
+        else (Path(__file__).resolve().parent / "tier_compat").resolve()
+    )
+    patch_path = (base_dir / bump_id / "equational-theories.patch").resolve()
+    if not patch_path.is_relative_to(base_dir) or not patch_path.is_file():
+        return []
+    patch_text = patch_path.read_text(encoding="utf-8")
+    touched = validate_tier_compat_patch(patch_text)
+    for rel in touched:
+        if not (tg / rel).is_file():
+            raise FileNotFoundError(f"tier compat target missing in tengoku checkout: {rel}")
+    _run(["git", "apply", "--check", "--", str(patch_path)], cwd=tg)
+    _run(["git", "apply", "--", str(patch_path)], cwd=tg)
+    return touched
+
+
+def _format_lean_mod_part(part: str) -> str:
+    if (part.startswith("«") and part.endswith("»")) or re.fullmatch(
+        r"[^\W\d][\w']*", part
+    ):
+        return part
+    return f"«{part}»"
+
+
+def remap_preserved_seed_imports(tg: Path) -> int:
+    """Remap moved `Tengoku.Seed.*` imports in preserved non-intake subtrees against the new seed."""
+    seed_root = tg / "Tengoku" / "Seed"
+    if not seed_root.is_dir():
+        return 0
+    existing: set[str] = set()
+    by_suffix: dict[tuple[str, ...], list[str]] = {}
+    for f in seed_root.rglob("*.lean"):
+        parts = tuple(
+            _format_lean_mod_part(p) for p in f.relative_to(seed_root).with_suffix("").parts
+        )
+        mod = "Tengoku.Seed." + ".".join(parts)
+        existing.add(mod)
+        for k in range(1, min(len(parts), 3) + 1):
+            by_suffix.setdefault(parts[-k:], []).append(mod)
+
+    def _resolve(mod: str) -> str:
+        if mod in existing:
+            return mod
+        rest = mod[len("Tengoku.Seed.") :]
+        parts = tuple(rest.split("."))
+        # 1. Mathlib v4.38+ moved several core modules under `Basic.*` (e.g. `Logic.Basic` -> `Basic.Logic.Basic`,
+        #    `Logic.Denumerable` -> `Basic.Denumerable`).
+        for cand in (f"Tengoku.Seed.Basic.{rest}", f"Tengoku.Seed.Basic.{parts[-1]}"):
+            if cand in existing:
+                return cand
+        # 2. Unique longest trailing suffix match (e.g. `Data.Real.Sqrt` -> `Analysis.Real.Sqrt`).
+        for k in range(min(len(parts), 3), 0, -1):
+            hits = by_suffix.get(parts[-k:], [])
+            if len(hits) == 1:
+                return hits[0]
+        return mod
+
+    remapped = 0
+    for ns in ("EquationalTheories", "CompeteMath"):
+        sub_dir = tg / "Tengoku" / ns
+        if not sub_dir.is_dir():
+            continue
+        for f in sorted(sub_dir.rglob("*.lean")):
+            orig = f.read_text(encoding="utf-8")
+
+            def _sub(m: re.Match[str]) -> str:
+                nonlocal remapped
+                old_mod = m.group(2)
+                new_mod = _resolve(old_mod)
+                if new_mod != old_mod:
+                    remapped += 1
+                    return f"{m.group(1)}{new_mod}{m.group(3)}"
+                return m.group(0)
+
+            updated = SEED_IMPORT_LINE_RE.sub(_sub, orig)
+            if updated != orig:
+                f.write_text(updated, encoding="utf-8")
+    return remapped
 
 
 def fetch_seed_packages(
@@ -212,6 +358,7 @@ def reseed_tengoku(
     packages_dir: Path | None = None,
     manifest_path: Path | None = None,
     mathlib_has_widget: bool | None = None,
+    compat_dir: Path | None = None,
 ) -> dict[str, Any]:
     if not BUMP_ID_RE.fullmatch(bump_id):
         raise ValueError(f"invalid bump_id: {bump_id!r}")
@@ -238,13 +385,19 @@ def reseed_tengoku(
         if not isinstance(lib, str) or not LIB_KEY_RE.fullmatch(lib):
             raise ValueError(f"invalid intake library key in seed manifest: {lib!r}")
 
-    # 1. Preserve [[lean_exe]] targets and non-intake Tengoku/All.lean lines before seed.py overwrites them.
+    # 1. Preserve [[lean_exe]] targets, preserved subtree root files (e.g. Tengoku/EquationalTheories.lean),
+    #    and non-intake Tengoku/All.lean lines before seed.py overwrites them.
     lakefile_path = tg / "lakefile.toml"
     exe_tail = (
         extract_lean_exe_tail(lakefile_path.read_text(encoding="utf-8"))
         if lakefile_path.is_file()
         else ""
     )
+    preserved_root_files: dict[Path, bytes] = {}
+    for rns in sorted(RESERVED_NAMESPACES - {"Seed"}):
+        rf = tg / "Tengoku" / f"{rns}.lean"
+        if rf.is_file():
+            preserved_root_files[rf] = rf.read_bytes()
     all_lean_path = tg / "Tengoku" / "All.lean"
     orig_all_lean = (
         all_lean_path.read_text(encoding="utf-8")
@@ -277,6 +430,10 @@ def reseed_tengoku(
         if mpath.is_file():
             cmd.extend(["--manifest", str(mpath)])
         _run(cmd, cwd=tg)
+
+    # Unconditionally restore preserved root aggregator files if seed.py unlinked or overwrote them.
+    for rf, raw_bytes in preserved_root_files.items():
+        rf.write_bytes(raw_bytes)
 
     # 3. Restore [[lean_exe]] targets in lakefile.toml.
     if exe_tail:
@@ -325,7 +482,11 @@ def reseed_tengoku(
         filter_all_lean(orig_all_lean, removed_ns), encoding="utf-8"
     )
 
-    # 9. Write data/evolution/<bump_id>/seed.json.
+    # 9. Apply any reviewed tier-library compatibility patch for this bump, then remap moved Tengoku.Seed.* imports.
+    tier_compat_files = apply_tier_compat_patch(tg, bump_id, compat_dir=compat_dir)
+    remapped_seed_imports = remap_preserved_seed_imports(tg)
+
+    # 10. Write data/evolution/<bump_id>/seed.json.
     dst_seed = tg / "data" / "evolution" / bump_id / "seed.json"
     dst_seed.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(seed_manifest_path, dst_seed)
@@ -336,6 +497,8 @@ def reseed_tengoku(
         "preserved_lean_exe": bool(exe_tail),
         "removed_widget": removed_widget,
         "cleared_intake_libraries": cleared_intake,
+        "tier_compat_files": tier_compat_files,
+        "remapped_seed_imports": remapped_seed_imports,
         "seed_json": str(dst_seed.relative_to(tg)),
     }
 

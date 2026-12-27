@@ -35,7 +35,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
 REPO_RE = re.compile(r"^competemath/(?:tengoku|tengoku-sandbox)$")
 REF_RE = re.compile(
     r"^(?:main|evolution|[0-9a-f]{40}|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$"

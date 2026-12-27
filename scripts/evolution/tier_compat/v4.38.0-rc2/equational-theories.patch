@@ -1,0 +1,119 @@
+diff --git a/Tengoku/EquationalTheories/Asterix.lean b/Tengoku/EquationalTheories/Asterix.lean
+index 7f2180d38..d920a944a 100644
+--- a/Tengoku/EquationalTheories/Asterix.lean
++++ b/Tengoku/EquationalTheories/Asterix.lean
+@@ -14,7 +14,6 @@ import Tengoku.Seed.Data.List.NodupEquivFin
+ import Tengoku.Seed.Data.Set.Defs
+ import Tengoku.Seed.Algebra.Order.Ring.Nat
+ import Tengoku.Seed.Logic.Denumerable
+-import Tengoku.Seed.Tactic.Recall
+ import Tengoku.EquationalTheories.Deps.Equations
+ 
+ set_option linter.all false
+@@ -315,7 +314,7 @@ lemma PartialSolution.le_move_rev_bad (f : PartialSolution G) (x y : G) (z : G)
+     (hzx : z ≠ x) (hzy : z ≠ y) :
+     f ≤ f.move_rev_bad x y z h1 h2 h22 hz1 hz2 hz3 hzx hzy
+ := by
+-  simp only [move_rev_bad, Finset.union_assoc, le_def, Finset.le_eq_subset,
++  simp only [move_rev_bad, Finset.union_assoc, le_def,
+     Finset.subset_union_left, true_and]
+   rintro ⟨x', y'⟩ mem
+   simp only [Function.uncurry_apply_pair]
+@@ -363,7 +362,7 @@ lemma PartialSolution.le_move_rev_good (f : PartialSolution G) (x y : G) (z : G)
+     (hz2 : ∀ x ∈ f.E1, f.f x.1 x.2 ≠ z) (hz3 : ∀ x ∈ f.E1, x.1 ≠ z)
+     (hzx : z ≠ x) (hzy : z ≠ y) :
+     f ≤ f.move_rev_good x y z h1 h2 hz1 hz2 hz3 hzx hzy := by
+-  simp only [move_rev_good, Finset.union_assoc, le_def, Finset.le_eq_subset,
++  simp only [move_rev_good, Finset.union_assoc, le_def,
+     Finset.subset_union_left, true_and]
+   rintro ⟨x', y'⟩ mem
+   simp only [Function.uncurry_apply_pair]
+@@ -388,7 +387,8 @@ lemma PartialSolution.le_move_rev_good' (f : PartialSolution G) (x y : G) (h1 :
+ := by
+   simp [move_rev_good', le_move_rev_good]
+ 
+-recall Equation65 (G : Type _) [Magma G] := ∀ x y : G, x = y ◇ (x ◇ (y ◇ x))
++-- Mathlib v4.38 removed the `recall` command; preserve the exact definitional check via `example`.
++example : @Equation65 = fun (G : Type _) [Magma G] => ∀ x y : G, x = y ◇ (x ◇ (y ◇ x)) := rfl
+ 
+ lemma PartialSolution.mem_move_rev_good' (f : PartialSolution G) (x y : G) (h1 : (y, x) ∉ f.E1)
+     (h2 : (x, y) ∈ f.E1 → f.f x y ≠ x) : (y, x) ∈ (f.move_rev_good' x y h1 h2).E1
+diff --git a/Tengoku/EquationalTheories/CentralGroupoids.lean b/Tengoku/EquationalTheories/CentralGroupoids.lean
+index ec64f9900..cfe8bb723 100644
+--- a/Tengoku/EquationalTheories/CentralGroupoids.lean
++++ b/Tengoku/EquationalTheories/CentralGroupoids.lean
+@@ -62,7 +62,7 @@ scoped elab "memoFinOp" fn:term:arg :term <= expectedType? => do
+     throwError "expected type {expectedType}, got {type}"
+ 
+   -- Tabulation
+-  let table ← evalNat (mkApp2 (mkConst ``buildMemo) nE fn)
++  let some table ← (evalNat (mkApp2 (mkConst ``buildMemo) nE fn)).run | throwError "evalNat failed"
+   return mkApp2 (mkConst ``opOfTable) nE (.lit (.natVal table))
+ 
+ end MemoFinOp
+diff --git a/Tengoku/EquationalTheories/ForMathlib/Definability.lean b/Tengoku/EquationalTheories/ForMathlib/Definability.lean
+index b0428f801..8cfd1cc01 100644
+--- a/Tengoku/EquationalTheories/ForMathlib/Definability.lean
++++ b/Tengoku/EquationalTheories/ForMathlib/Definability.lean
+@@ -90,7 +90,7 @@ variable (t : L.Term α) {sideVals : Fin (t.subst_definitions Fs).1 → M} (v :
+ set_option backward.isDefEq.respectTransparency false in
+ 
+ theorem subst_definitions_eq
+-    (hFs : ∀ {n} g, ((@Fs n g).Realize : Set (_ → M)) = Function.tupleGraph (g.term.realize ·))
++    (hFs : ∀ {n} g, {x : _ → M | (@Fs n g).Realize x} = Function.tupleGraph (g.term.realize ·))
+     (hSideVals : ∀ s ∈ (t.subst_definitions Fs).2.2, s.Realize (Sum.elim v sideVals)) :
+     (t.subst_definitions Fs).2.1.realize (Sum.elim v sideVals) = t.realize v
+ := by
+@@ -104,8 +104,8 @@ theorem subst_definitions_eq
+     replace ⟨hOutput, hSideVals⟩ := hSideVals
+     simp only [Formula.Realize, Fin.isValue, BoundedFormula.realize_subst] at hOutput
+ 
+-    replace hFs := funext_iff.mp (hFs f)
+-    simp only [Function.tupleGraph, realize_function_term] at hFs
++    replace hFs := fun x => Set.ext_iff.mp (hFs f) x
++    simp only [Set.mem_ofPred_eq, Function.tupleGraph, realize_function_term] at hFs
+     rw [← Formula.Realize.eq_def, hFs] at hOutput; clear hFs
+ 
+     change Structure.funMap f _ = _ at hOutput
+@@ -142,7 +142,7 @@ def subst_definitions_extraVals (t : L.Term α) : Fin (t.subst_definitions Fs).1
+ set_option backward.isDefEq.respectTransparency false in
+ 
+ theorem subst_definitions_extraVals_spec
+-    (hFs : ∀ {n} g, ((@Fs n g).Realize : Set (_ → M)) = Function.tupleGraph (g.term.realize ·))
++    (hFs : ∀ {n} g, {x : _ → M | (@Fs n g).Realize x} = Function.tupleGraph (g.term.realize ·))
+     (v : α → M) :
+     ∀ s ∈ (t.subst_definitions Fs).2.2, s.Realize (Sum.elim v (t.subst_definitions_extraVals Fs v))
+ := by
+@@ -154,8 +154,8 @@ theorem subst_definitions_extraVals_spec
+         finSumFinEquiv_apply_left, List.mem_cons, List.mem_flatMap, List.mem_finRange,
+         List.mem_map, true_and, forall_eq_or_imp, forall_exists_index, and_imp]
+     constructor
+-    · have hFs' := congrFun (hFs f)
+-      simp only [Function.tupleGraph, realize_function_term, Formula.Realize] at hFs'
++    · have hFs' := fun x => Set.ext_iff.mp (hFs f) x
++      simp only [Set.mem_ofPred_eq, Function.tupleGraph, realize_function_term, Formula.Realize] at hFs'
+       simp only [Formula.Realize, BoundedFormula.realize_subst, hFs']
+       change Structure.funMap f _ = _
+       simp only [Sum.elim_inr, realize_var, Fin.isValue, Option.elim_none]
+@@ -180,7 +180,7 @@ theorem subst_definitions_extraVals_spec
+         rw [Equiv.leftInverse_symm finSigmaFinEquiv]
+ 
+ def subst_definitions_extraVals_X
+-    (hFs : ∀ {n} g, ((@Fs n g).Realize : Set (_ → M)) = Function.tupleGraph (g.term.realize ·)) :
++    (hFs : ∀ {n} g, {x : _ → M | (@Fs n g).Realize x} = Function.tupleGraph (g.term.realize ·)) :
+     { xs : Fin (t.subst_definitions Fs).1 → M //
+       ∀ s ∈ (t.subst_definitions Fs).2.2, s.Realize (Sum.elim v xs)} :=
+   ⟨t.subst_definitions_extraVals Fs v, t.subst_definitions_extraVals_spec hFs v⟩
+diff --git a/Tengoku/EquationalTheories/Mathlib/Order/Greedy.lean b/Tengoku/EquationalTheories/Mathlib/Order/Greedy.lean
+index 60463e9f1..551c13a82 100644
+--- a/Tengoku/EquationalTheories/Mathlib/Order/Greedy.lean
++++ b/Tengoku/EquationalTheories/Mathlib/Order/Greedy.lean
+@@ -48,7 +48,7 @@ theorem exists_greedy_chain {α β : Type*} [Preorder α] [Countable β]
+     specialize hF i; simp only [G] at hF
+     revert hF; obtain ⟨a', c, ac, hc, hl⟩ := F i; simp [hi]
+     refine let ⟨a, ha, eq⟩ := Exists.classicalRecOn_eq _ _; eq ▸ ?_
+-    obtain ⟨h1, h2⟩ := ha; simp; intro hF
++    obtain ⟨h1, h2⟩ := ha; intro hF
+     refine ⟨a, ⟨i+1, ?_⟩, h2⟩
+     rw [hF]; simp
+ 
