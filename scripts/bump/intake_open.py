@@ -17,6 +17,7 @@ Tengoku/All.lean, which CODEOWNERS no longer owns, and the gates decide who may 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -40,7 +41,19 @@ RUN_TITLE = re.compile(
 )  # a recut that continues after what the tree has says so in its title; evolution bumps carry `[evolution/v4.XX.Y]`
 OF_TOTAL = re.compile(r"part (\d+) of (\d+)")
 MAIN = "main"
+EVO_BRANCH_RE = re.compile(r"^(?:evolution|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
+TOOLCHAIN_TAG_RE = re.compile(r"^leanprover/lean4:(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
 KEEP = timedelta(hours=72)  # the factory's artifacts are kept 3 days
+
+
+def resolve_evo_id(base_branch: str = MAIN, evo_tag: str | None = None) -> str | None:
+    if base_branch == MAIN:
+        return None
+    if base_branch == "evolution":
+        if not evo_tag or not re.fullmatch(r"v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", evo_tag):
+            raise ValueError(f"permanent branch 'evolution' requires active bump id (got {evo_tag!r})")
+        return evo_tag
+    return base_branch.split("/", 1)[1]
 
 
 @dataclass(frozen=True)
@@ -54,9 +67,9 @@ class Pr:
     parted: bool = True  # the branch has `-part-NNN`: the library was cut into parts; an older bundle is a single `intake/<key>-<run>`
 
 
-def parse_prs(rows: list[dict], base_branch: str = MAIN) -> dict[str, list[Pr]]:
+def parse_prs(rows: list[dict], base_branch: str = MAIN, evo_tag: str | None = None) -> dict[str, list[Pr]]:
     """The intake PRs of the target by library, from `gh pr list --json number,state,headRefName,title`."""
-    want_evo = None if base_branch == MAIN else base_branch.split("/", 1)[1]
+    want_evo = resolve_evo_id(base_branch, evo_tag)
     out: dict[str, list[Pr]] = {}
     for r in rows:
         m = BRANCH.match(r["headRefName"])
@@ -65,10 +78,11 @@ def parse_prs(rows: list[dict], base_branch: str = MAIN) -> dict[str, list[Pr]]:
     return out
 
 
-def newest_bundles(rows: list[dict], now: datetime, base_branch: str = MAIN) -> dict[str, tuple[int, str, bool]]:
+def newest_bundles(rows: list[dict], now: datetime, base_branch: str = MAIN, evo_tag: str | None = None) -> dict[str, tuple[int, str, bool]]:
     """key -> (run id, created, from_tree) of the newest successful bump run of each library whose artifacts are still kept; `rows` are `gh run list --json databaseId,displayTitle,conclusion,createdAt`.
     from_tree: the run is a recut whose parts continue after the parts the tree already has."""
-    want_branch = None if base_branch == MAIN else base_branch
+    evo_id = resolve_evo_id(base_branch, evo_tag)
+    want_branch = None if evo_id is None else f"evolution/{evo_id}"
     best: dict[str, tuple[int, str, bool]] = {}
     for r in rows:
         m = RUN_TITLE.match(r["displayTitle"])
@@ -184,6 +198,16 @@ class Gh:
     def unmanaged_in_tree(self, key: str) -> bool:
         return self.exists(f"Tengoku/{pascal(key)}") and not self.exists(f"data/intake/{key}/manifest.jsonl")
 
+    def evolution_bump_id(self) -> str | None:
+        if self.base_branch != "evolution":
+            return None
+        doc = self.json("api", f"repos/{self.target}/contents/lean-toolchain?ref={self.base_branch}", for_target=True)
+        raw = base64.b64decode(doc.get("content", "")).decode("utf-8").strip()
+        m = TOOLCHAIN_TAG_RE.fullmatch(raw)
+        if not m:
+            raise RuntimeError(f"{self.target} (evolution) lean-toolchain {raw!r} is not a supported v4.33+ tag")
+        return m.group(1)
+
 
 def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool = False, base_branch: str = MAIN) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(Path(__file__).with_name("open_intake_pr.py")), "--key", key, "--run", str(act["run"]), "--repo", target, "--mode", "proposed", "--part", str(act["part"])]
@@ -202,11 +226,12 @@ def open_pr(target: str, key: str, act: dict, auto_merge: bool, auto_first: bool
 def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     base_br = getattr(a, "base_branch", MAIN) or MAIN
-    by_key = parse_prs(gh.prs(), base_branch=base_br)
+    evo_tag = gh.evolution_bump_id() if base_br == "evolution" else None
+    by_key = parse_prs(gh.prs(), base_branch=base_br, evo_tag=evo_tag)
     open_now = sum(1 for ps in by_key.values() for p in ps if p.state == "OPEN")
     room = budget(open_now, gh.opened_since(now - timedelta(hours=24)), a.max_open, a.daily_cap, a.per_tick)
     print(f"open intake/extend PRs: {open_now}; this tick opens at most {room} (max-open {a.max_open}, daily cap {a.daily_cap}, per tick {a.per_tick})")
-    bundles = newest_bundles(gh.runs(), now, base_branch=base_br)
+    bundles = newest_bundles(gh.runs(), now, base_branch=base_br, evo_tag=evo_tag)
     wanted = set(a.keys.split()) if a.keys else None
     opened, skipped, failed = [], {}, []
     for key, (run, _, from_tree) in sorted(bundles.items(), key=lambda kv: kv[1][1]):  # oldest bundle first: they expire first
@@ -266,10 +291,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--auto-merge", action="store_true")
     ap.add_argument("--auto-merge-first", action="store_true", help="also arm auto-merge on a library's FIRST part (LANE_AUTOMERGE_FIRST; needs Tengoku/All.lean unowned in CODEOWNERS)")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--base-branch", default=MAIN, help="target branch in --target (main or evolution/v4.XX.Y)")
+    ap.add_argument("--base-branch", default=MAIN, help="target branch in --target (main, evolution, or evolution/v4.XX.Y)")
     a = ap.parse_args(argv)
-    if a.base_branch != MAIN and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
-        sys.exit(f"--base-branch must be main or evolution/v4.XX.Y, got {a.base_branch!r}")
+    if a.base_branch != MAIN and not EVO_BRANCH_RE.fullmatch(a.base_branch):
+        sys.exit(f"--base-branch must be main, evolution, or evolution/v4.XX.Y, got {a.base_branch!r}")
     res = tick(a, Gh(a.target, a.factory, a.author, base_branch=a.base_branch))
     print(json.dumps(res, indent=1))
     return 1 if res["failed"] else 0

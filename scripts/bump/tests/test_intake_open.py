@@ -56,9 +56,18 @@ class ParsePrs(unittest.TestCase):
 
     def test_evolution_runs_are_isolated_from_main_bundles(self):
         evo_run = {"databaseId": 100, "displayTitle": "bump demo [evolution/v4.37.1]", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        evo_run2 = {"databaseId": 102, "displayTitle": "bump demo [evolution/v4.38.0-rc2]", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")}
         main_run = {"databaseId": 101, "displayTitle": "bump demo", "conclusion": "success", "headBranch": "main", "createdAt": (NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")}
-        self.assertEqual(list(io.newest_bundles([evo_run, main_run], NOW, base_branch="main").values())[0][0], 101)
-        self.assertEqual(list(io.newest_bundles([evo_run, main_run], NOW, base_branch="evolution/v4.37.1").values())[0][0], 100)
+        self.assertEqual(list(io.newest_bundles([evo_run, evo_run2, main_run], NOW, base_branch="main").values())[0][0], 101)
+        self.assertEqual(list(io.newest_bundles([evo_run, evo_run2, main_run], NOW, base_branch="evolution/v4.37.1").values())[0][0], 100)
+        # Permanent `evolution` branch isolates Bump 1 (v4.37.1) from Bump 2 (v4.38.0-rc2) via active toolchain tag!
+        self.assertEqual(list(io.newest_bundles([evo_run, evo_run2, main_run], NOW, base_branch="evolution", evo_tag="v4.38.0-rc2").values())[0][0], 102)
+        pr_rows = rows(
+            (10, "MERGED", "intake/v4.37.1/demo-100000000-part-001", "intake: demo part 1 of 1"),
+            (12, "OPEN", "intake/v4.38.0-rc2/demo-100000002-part-001", "intake: demo part 1 of 1"),
+        )
+        got_bump2 = io.parse_prs(pr_rows, base_branch="evolution", evo_tag="v4.38.0-rc2")
+        self.assertEqual([p.number for p in got_bump2["demo"]], [12])
 
 
 class NewestBundles(unittest.TestCase):

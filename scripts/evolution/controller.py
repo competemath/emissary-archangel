@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Unified self-healing Evolution Controller for Tengoku Lean toolchain upgrades.
 
-Replaces manual one-off upgrade audits with a deterministic state machine driving a protected
-`evolution/<bump_id>` branch in `competemath/tengoku` from preflight parity proof through full
-intake library migration, zero-trust Colab residual rescue, and 99.99%-enforced graduation to `main`.
+Replaces manual one-off upgrade audits with a deterministic state machine driving the permanent
+protected `evolution` branch (or legacy `evolution/<bump_id>`) in `competemath/tengoku` from
+pre-bump synchronization and preflight parity proof through full intake library migration,
+zero-trust Colab residual rescue, and conflict-free 99.99%-enforced graduation to `main`.
 
 Subcommands:
   - `plan`: classify every intake library in `tengoku` `main` (self-bump vs upstream-update,
     single-runner vs sharded, stepped minor hops) and emit `evolution-plan.json`.
   - `residuals`: compute exact integer basis-point preservation (`preserved * 10000 >= eligible * floor_bps`)
-    between `main` and `evolution/<bump_id>` and emit prioritized `residuals.json` for Colab workers.
+    between `main` and `evolution` and emit prioritized `residuals.json` for Colab workers.
   - `seed-manifest`: generate exact `data/evolution/<bump_id>/seed.json` with recomputed
     `baseline_intake_counts` and embedded `feature_parity_proof`.
   - `graduation-manifest`: verify preservation >= floor (or explicit override) and generate exact
     `data/evolution/<bump_id>/graduation.json` bound to `tengoku_tree_sha` and `data_intake_tree_sha`.
+  - `prepare-sync-branch`: create `evolution-sync/<bump_id>` parented on `origin/evolution` with
+    tree byte-identical to `origin/main^{tree}` (blobless git plumbing).
+  - `prepare-promote-branch`: create conflict-free `evolution-promote/<bump_id>` parented on `origin/main`
+    overlaying ONLY `origin/evolution`'s evolution-allowed paths plus `graduation.json` (blobless git plumbing).
   - `advance`: inspect current evolution state JSON and decide the exact next state-machine action.
 """
 
@@ -22,9 +27,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +41,21 @@ import parity_proof  # noqa: E402
 
 BUMP_ID_RE = re.compile(r"^v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
 TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
-EVO_BRANCH_RE = re.compile(r"^evolution/(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
+EVO_BRANCH_RE = re.compile(r"^(?:evolution|evolution/(v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?))$")
+PROMOTE_OVERLAY_EXACT_FILES = (
+    "lean-toolchain",
+    "lakefile.toml",
+    "lake-manifest.json",
+    "Tengoku.lean",
+    "SEED.md",
+    "LICENSE-THIRD-PARTY.md",
+    "NOTICE",
+    "lakefile.lean",
+)
+
+
+def is_valid_evolution_branch(branch: str, bump_id: str) -> bool:
+    return bool(BUMP_ID_RE.fullmatch(bump_id)) and branch in ("evolution", f"evolution/{bump_id}")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BLOB_COMMIT_RE = re.compile(r"/blob/([0-9a-f]{40})/")
@@ -273,9 +294,13 @@ def build_evolution_plan(
     upstream_updated_libs: list[str] | None = None,
     step_minors: int = 2,
     allow_colab_patches: bool = True,
+    evolution_branch: str | None = None,
 ) -> dict[str, Any]:
     """Classify every intake library into the optimal automated Heavy Cannon route."""
     _assert_bump_matches_toolchain(bump_id, target_toolchain)
+    evo_branch = evolution_branch if evolution_branch is not None else "evolution"
+    if not is_valid_evolution_branch(evo_branch, bump_id):
+        raise ValueError(f"invalid evolution_branch {evo_branch!r} for {bump_id!r}")
 
     up_set = set(upstream_updated_libs or ())
     base_minor = _parse_minor(base_toolchain) or 34
@@ -318,7 +343,7 @@ def build_evolution_plan(
     return {
         "schema": 1,
         "bump_id": bump_id,
-        "evolution_branch": f"evolution/{bump_id}",
+        "evolution_branch": evo_branch,
         "base_toolchain": base_toolchain,
         "target_toolchain": target_toolchain,
         "step_minors": step_minors,
@@ -644,9 +669,13 @@ def make_graduation_manifest(
     override_doc: dict[str, Any] | None = None,
     override_reviews: list[dict[str, Any]] | None = None,
     parity_artifact_sha256: str | None = None,
+    evolution_branch: str | None = None,
 ) -> dict[str, Any]:
     """Create `data/evolution/<bump_id>/graduation.json` matching `tengoku/scripts/ci/evolution_check.py`."""
     _assert_bump_matches_toolchain(bump_id, target_toolchain)
+    evo_branch = evolution_branch if evolution_branch is not None else f"evolution/{bump_id}"
+    if not is_valid_evolution_branch(evo_branch, bump_id):
+        raise ValueError(f"invalid evolution_branch {evo_branch!r} for {bump_id!r}")
     if not SHA_RE.fullmatch(evo_head_sha):
         raise ValueError(f"invalid evo_head_sha: {evo_head_sha!r}")
     if not SHA_RE.fullmatch(tengoku_tree_sha) or not SHA_RE.fullmatch(data_intake_tree_sha):
@@ -706,7 +735,7 @@ def make_graduation_manifest(
     return {
         "schema": 1,
         "bump_id": bump_id,
-        "evolution_branch": f"evolution/{bump_id}",
+        "evolution_branch": evo_branch,
         "target_toolchain": target_toolchain,
         "tengoku_tree_sha": tengoku_tree_sha,
         "data_intake_tree_sha": data_intake_tree_sha,
@@ -731,13 +760,191 @@ def make_graduation_manifest(
     }
 
 
+def build_sync_commit(
+    tengoku_dir: Path,
+    *,
+    bump_id: str,
+    evo_ref: str = "origin/evolution",
+    main_ref: str = "origin/main",
+    author_name: str = "emissary-evolution[bot]",
+    author_email: str = "emissary-evolution[bot]@users.noreply.github.com",
+) -> tuple[str, str]:
+    """Create local branch `evolution-sync/<bump_id>` parented on `evo_ref` with tree byte-identical to `main_ref^{tree}`."""
+    if not BUMP_ID_RE.fullmatch(bump_id):
+        raise ValueError(f"invalid bump_id: {bump_id!r}")
+    tg = tengoku_dir.resolve()
+    evo_sha = _git(tg, "rev-parse", "--verify", f"{evo_ref}^{{commit}}").strip()
+    main_tree = _git(tg, "rev-parse", "--verify", f"{main_ref}^{{tree}}").strip()
+    if not SHA_RE.fullmatch(evo_sha) or not SHA_RE.fullmatch(main_tree):
+        raise RuntimeError(f"failed to resolve evo_sha ({evo_sha!r}) or main_tree ({main_tree!r})")
+    msg = f"evolution-sync: {bump_id} (sync evolution to main)\n\nSigned-off-by: {author_name} <{author_email}>\n"
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": author_name,
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_COMMITTER_NAME": author_name,
+        "GIT_COMMITTER_EMAIL": author_email,
+    }
+    res = subprocess.run(
+        ["git", "-C", str(tg), "commit-tree", main_tree, "-p", evo_sha],
+        input=msg,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if res.returncode != 0 or not SHA_RE.fullmatch(res.stdout.strip()):
+        raise RuntimeError(f"git commit-tree failed for evolution-sync: {res.stderr.strip()[:250]}")
+    commit_sha = res.stdout.strip()
+    sync_branch = f"evolution-sync/{bump_id}"
+    _git(tg, "update-ref", f"refs/heads/{sync_branch}", commit_sha)
+    return sync_branch, commit_sha
+
+
+def build_promote_commit(
+    tengoku_dir: Path,
+    *,
+    bump_id: str,
+    target_toolchain: str,
+    graduation_json_bytes: bytes,
+    main_ref: str = "origin/main",
+    evo_ref: str = "origin/evolution",
+    author_name: str = "emissary-evolution[bot]",
+    author_email: str = "emissary-evolution[bot]@users.noreply.github.com",
+) -> tuple[str, str]:
+    """Create conflict-free `evolution-promote/<bump_id>` parented directly on `main_ref`.
+
+    Overlays ONLY `evo_ref`'s evolution-allowed files (`PROMOTE_OVERLAY_EXACT_FILES`, `Tengoku/`,
+    `data/intake/`, `data/evolution/<bump_id>/`, deleting `widget/` if absent on `evo_ref`) plus
+    `data/evolution/<bump_id>/graduation.json` using pure git index plumbing (zero blob downloads,
+    zero concurrent-main conflicts, never pushes to protected `evolution` or `main`).
+    """
+    _assert_bump_matches_toolchain(bump_id, target_toolchain)
+    tg = tengoku_dir.resolve()
+    main_sha = _git(tg, "rev-parse", "--verify", f"{main_ref}^{{commit}}").strip()
+    evo_sha = _git(tg, "rev-parse", "--verify", f"{evo_ref}^{{commit}}").strip()
+    if not SHA_RE.fullmatch(main_sha) or not SHA_RE.fullmatch(evo_sha):
+        raise RuntimeError(f"failed to resolve main_sha ({main_sha!r}) or evo_sha ({evo_sha!r})")
+
+    with tempfile.TemporaryDirectory() as td:
+        idx_path = str(Path(td) / "promote.index")
+        idx_env = {**os.environ, "GIT_INDEX_FILE": idx_path}
+
+        def _git_idx(*args: str, stdin_text: str | None = None) -> str:
+            r = subprocess.run(
+                ["git", "-C", str(tg), *args],
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                env=idx_env,
+                check=False,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"git {' '.join(args[:4])} failed: {r.stderr.strip()[:250]}")
+            return r.stdout
+
+        _git_idx("read-tree", main_sha)
+
+        # Overlay exact root files from evo_sha (or remove if deleted on evo_sha, e.g. optional lakefile.lean)
+        index_updates: list[str] = []
+        for rel in PROMOTE_OVERLAY_EXACT_FILES:
+            ls_out = _git(tg, "ls-tree", evo_sha, "--", rel).strip()
+            if ls_out:
+                index_updates.append(ls_out)
+            else:
+                _git_idx("rm", "--cached", "-q", "--ignore-unmatch", "--", rel)
+
+        # Replace evolution-owned directory trees completely from evo_sha
+        for prefix in ("Tengoku", "data/intake", f"data/evolution/{bump_id}"):
+            _git_idx("rm", "-r", "--cached", "-q", "--ignore-unmatch", "--", prefix)
+            ls_dir = _git(tg, "ls-tree", "-r", evo_sha, "--", prefix)
+            for line in ls_dir.splitlines():
+                if line.strip():
+                    index_updates.append(line)
+
+        # Remove stale widget/ if evo_sha dropped it (never add/modify widget/)
+        if not _git(tg, "ls-tree", evo_sha, "--", "widget").strip():
+            _git_idx("rm", "-r", "--cached", "-q", "--ignore-unmatch", "--", "widget")
+
+        # Write graduation.json blob into git object database and stage it
+        h_res = subprocess.run(
+            ["git", "-C", str(tg), "hash-object", "-w", "--stdin"],
+            input=graduation_json_bytes,
+            capture_output=True,
+            check=False,
+        )
+        grad_blob = h_res.stdout.decode("utf-8", errors="replace").strip()
+        if h_res.returncode != 0 or not SHA_RE.fullmatch(grad_blob):
+            raise RuntimeError(f"git hash-object failed for graduation.json: {h_res.stderr.decode('utf-8', 'replace')[:200]}")
+        index_updates.append(f"100644 blob {grad_blob}\tdata/evolution/{bump_id}/graduation.json")
+
+        _git_idx("update-index", "--index-info", stdin_text="\n".join(index_updates) + "\n")
+        tree_sha = _git_idx("write-tree").strip()
+        if not SHA_RE.fullmatch(tree_sha):
+            raise RuntimeError(f"git write-tree returned invalid SHA: {tree_sha!r}")
+
+    # Fail-closed invariant check: Tengoku/ and data/intake/ trees MUST match evo_sha identically
+    evo_tg_tree = _git(tg, "rev-parse", "--verify", f"{evo_sha}:Tengoku").strip()
+    evo_in_tree = _git(tg, "rev-parse", "--verify", f"{evo_sha}:data/intake").strip()
+    out_tg_tree = _git(tg, "rev-parse", "--verify", f"{tree_sha}:Tengoku").strip()
+    out_in_tree = _git(tg, "rev-parse", "--verify", f"{tree_sha}:data/intake").strip()
+    if out_tg_tree != evo_tg_tree or out_in_tree != evo_in_tree:
+        raise RuntimeError("promote overlay tree mismatch against evolution branch (refusing to commit)")
+
+    msg = f"evolution-promote: {bump_id} ({target_toolchain})\n\nSigned-off-by: {author_name} <{author_email}>\n"
+    c_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": author_name,
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_COMMITTER_NAME": author_name,
+        "GIT_COMMITTER_EMAIL": author_email,
+    }
+    c_res = subprocess.run(
+        ["git", "-C", str(tg), "commit-tree", tree_sha, "-p", main_sha],
+        input=msg,
+        capture_output=True,
+        text=True,
+        env=c_env,
+        check=False,
+    )
+    if c_res.returncode != 0 or not SHA_RE.fullmatch(c_res.stdout.strip()):
+        raise RuntimeError(f"git commit-tree failed for evolution-promote: {c_res.stderr.strip()[:250]}")
+    commit_sha = c_res.stdout.strip()
+    promote_branch = f"evolution-promote/{bump_id}"
+    _git(tg, "update-ref", f"refs/heads/{promote_branch}", commit_sha)
+    return promote_branch, commit_sha
+
+
 def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
     """Pure, deterministic state machine returning the exact next evolution step."""
     bump_id = str(state.get("bump_id") or "")
     target_tc = str(state.get("target_toolchain") or "")
     main_tc = str(state.get("main_toolchain") or "")
+    evo_branch = str(state.get("evolution_branch") or f"evolution/{bump_id}")
     if main_tc == target_tc and target_tc:
         return {"action": "COMPLETE", "reason": f"main is already on {target_tc}", "dispatch": []}
+
+    if evo_branch == "evolution" and state.get("evolution_branch_exists") is False:
+        return {
+            "action": "NEED_EVOLUTION_BRANCH_SETUP",
+            "reason": "permanent protected branch 'evolution' does not exist yet in target repository (create once at main with permanent merge-queue ruleset)",
+            "dispatch": [],
+        }
+
+    # Before seeding a new bump on permanent `evolution`, sync `evolution^{tree}` to `origin/main^{tree}` first
+    # so `evolution-preflight` and `evolution-seed` bind to the freshly synced commit SHA with zero stale drift.
+    if not state.get("evolution_branch_seeded") and state.get("evolution_needs_sync"):
+        if state.get("sync_pr_open"):
+            return {
+                "action": "WAIT_SYNC_APPROVAL",
+                "reason": f"evolution-sync PR targeting {evo_branch} is open and awaiting merge",
+                "dispatch": [],
+            }
+        return {
+            "action": "OPEN_SYNC_PR",
+            "reason": f"{evo_branch} tree differs from origin/main; opening evolution-sync PR before seeding {bump_id}",
+            "dispatch": [],
+        }
 
     if not state.get("parity_proof_valid"):
         return {
@@ -755,7 +962,7 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
             }
         return {
             "action": "OPEN_SEED_PR",
-            "reason": f"parity proof verified; ready to seed evolution/{bump_id}",
+            "reason": f"parity proof verified; ready to seed {evo_branch} for {bump_id}",
             "dispatch": [],
         }
 
@@ -779,7 +986,7 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
         else (preservation.get("completed_libraries") or [])
     )
 
-    # First: dispatch any planned library not yet completed on evolution/<bump_id> (initial bump or fresh Colab rescue)
+    # First: dispatch any planned library not yet completed on evolution branch (initial bump or fresh Colab rescue)
     re_dispatch: list[dict[str, Any]] = []
     for lib_spec in plan_libs:
         src = lib_spec["source"]
@@ -797,7 +1004,7 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
         batch = re_dispatch[:max_wave]
         return {
             "action": "DISPATCH_BUMPS",
-            "reason": f"dispatching {len(batch)} of {len(re_dispatch)} remaining library bump(s) onto evolution/{bump_id}",
+            "reason": f"dispatching {len(batch)} of {len(re_dispatch)} remaining library bump(s) onto {evo_branch}",
             "dispatch": batch,
         }
 
@@ -805,11 +1012,11 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
     if ready_to_open:
         return {
             "action": "OPEN_EVOLUTION_PRS",
-            "reason": f"{len(ready_to_open)} completed bump bundle(s) ready to open against evolution/{bump_id}",
+            "reason": f"{len(ready_to_open)} completed bump bundle(s) ready to open against {evo_branch}",
             "dispatch": [
                 {
                     "workflow": "intake-open.yml",
-                    "base_branch": f"evolution/{bump_id}",
+                    "base_branch": evo_branch,
                     "keys": ready_to_open,
                 }
             ],
@@ -818,7 +1025,7 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
     if in_flight:
         return {
             "action": "WAIT_IN_FLIGHT",
-            "reason": f"{len(in_flight)} library bump/intake PR(s) still active on evolution/{bump_id}",
+            "reason": f"{len(in_flight)} library bump/intake PR(s) still active on {evo_branch}",
             "dispatch": [],
         }
 
@@ -837,8 +1044,8 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
     if not state.get("independent_check_passed"):
         return {
             "action": "DISPATCH_INDEPENDENT_CHECK",
-            "reason": f"preservation floor met; dispatching full Rust nanoda+bookkeeper independent-check on evolution/{bump_id}",
-            "dispatch": [{"workflow": "independent-check.yml", "repo": "competemath/tengoku", "branch": f"evolution/{bump_id}"}],
+            "reason": f"preservation floor met; dispatching full independent-check on {evo_branch}",
+            "dispatch": [{"workflow": "independent-check.yml", "repo": "competemath/tengoku", "branch": evo_branch}],
         }
 
     if state.get("promote_pr_open"):
@@ -850,7 +1057,7 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "action": "OPEN_GRADUATION_PR",
-        "reason": f"all gates passed on evolution/{bump_id}; ready to open evolution-promote PR into main",
+        "reason": f"all gates passed on {evo_branch}; ready to open evolution-promote PR into main",
         "dispatch": [],
     }
 
@@ -867,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--emissary-sources", default="sources.json")
     p_plan.add_argument("--upstream-updated", default="", help="comma-separated keys updated upstream")
     p_plan.add_argument("--step-minors", type=int, default=2)
+    p_plan.add_argument("--evolution-branch", default="evolution", help="protected evolution branch name (default: evolution)")
     p_plan.add_argument("--out", required=True)
 
     p_res = sub.add_parser("residuals", help="Compute exact integer preservation & prioritized residuals.json")
@@ -902,7 +1110,22 @@ def main(argv: list[str] | None = None) -> int:
     p_grad.add_argument("--floor-bps", type=int, default=DEFAULT_PRESERVATION_FLOOR_BPS)
     p_grad.add_argument("--override-json", default="", help="optional path to override.json (or read from evo-ref if present)")
     p_grad.add_argument("--override-reviews-json", default="", help="GitHub PR reviews JSON authenticating @mikaelbashir14096545 override on exact evo_head_sha")
+    p_grad.add_argument("--evolution-branch", default="", help="protected evolution branch recorded in graduation.json (default: derived from --evo-ref or evolution)")
     p_grad.add_argument("--out", required=True)
+
+    p_sync = sub.add_parser("prepare-sync-branch", help="Create evolution-sync/<bump_id> parented on evo-ref matching main-ref tree")
+    p_sync.add_argument("--bump-id", required=True)
+    p_sync.add_argument("--tengoku-dir", required=True)
+    p_sync.add_argument("--main-ref", default="origin/main")
+    p_sync.add_argument("--evo-ref", default="origin/evolution")
+
+    p_prom = sub.add_parser("prepare-promote-branch", help="Create conflict-free evolution-promote/<bump_id> overlay branch parented on main-ref")
+    p_prom.add_argument("--bump-id", required=True)
+    p_prom.add_argument("--target-toolchain", required=True)
+    p_prom.add_argument("--tengoku-dir", required=True)
+    p_prom.add_argument("--main-ref", default="origin/main")
+    p_prom.add_argument("--evo-ref", default="origin/evolution")
+    p_prom.add_argument("--graduation-json", required=True)
 
     p_adv = sub.add_parser("advance", help="Evaluate evolution state JSON and print next state-machine action")
     p_adv.add_argument("--state", required=True)
@@ -924,6 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
             emissary_sources=em_sources,
             upstream_updated_libs=up,
             step_minors=args.step_minors,
+            evolution_branch=args.evolution_branch,
         )
         Path(args.out).write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"bump_id": plan["bump_id"], "libraries": plan["total_libraries"], "theorems": plan["total_baseline_theorems"]}))
@@ -1016,6 +1240,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.override_reviews_json
             else None
         )
+        evo_branch_arg = args.evolution_branch.strip()
+        if not evo_branch_arg:
+            stripped = args.evo_ref.removeprefix("origin/").removeprefix("refs/heads/")
+            evo_branch_arg = stripped if is_valid_evolution_branch(stripped, args.bump_id) else "evolution"
         grad = make_graduation_manifest(
             bump_id=args.bump_id,
             target_toolchain=args.target_toolchain,
@@ -1029,9 +1257,33 @@ def main(argv: list[str] | None = None) -> int:
             override_doc=override_doc,
             override_reviews=override_reviews,
             parity_artifact_sha256=hashlib.sha256(parity_raw).hexdigest(),
+            evolution_branch=evo_branch_arg,
         )
         Path(args.out).write_text(json.dumps(grad, indent=2) + "\n", encoding="utf-8")
         print(f"wrote graduation manifest for {args.bump_id} (preserved {pres['preserved_theorems']}/{pres['eligible_theorems']})")
+        return 0
+
+    if args.cmd == "prepare-sync-branch":
+        br, sha = build_sync_commit(
+            Path(args.tengoku_dir),
+            bump_id=args.bump_id,
+            evo_ref=args.evo_ref,
+            main_ref=args.main_ref,
+        )
+        print(json.dumps({"branch": br, "commit": sha}))
+        return 0
+
+    if args.cmd == "prepare-promote-branch":
+        grad_bytes = Path(args.graduation_json).read_bytes()
+        br, sha = build_promote_commit(
+            Path(args.tengoku_dir),
+            bump_id=args.bump_id,
+            target_toolchain=args.target_toolchain,
+            graduation_json_bytes=grad_bytes,
+            main_ref=args.main_ref,
+            evo_ref=args.evo_ref,
+        )
+        print(json.dumps({"branch": br, "commit": sha}))
         return 0
 
     state = json.loads(Path(args.state).read_text(encoding="utf-8"))

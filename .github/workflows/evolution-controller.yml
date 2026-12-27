@@ -24,9 +24,9 @@ on:
         default: "v4.37.1"
         type: string
       evolution_branch:
-        description: "Protected evolution branch in competemath/tengoku (e.g. evolution/v4.37.1)"
+        description: "Protected evolution branch in competemath/tengoku (default: evolution; legacy evolution/v4.XX.Y also supported)"
         required: true
-        default: "evolution/v4.37.1"
+        default: "evolution"
         type: string
       preservation_floor_bps:
         description: "Exact preservation floor in basis points (default 9999 = 99.99%)"
@@ -99,7 +99,7 @@ jobs:
           [[ "$BUMP_ID" =~ ^v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_mathlib: $BUMP_ID"; exit 1; }
           [[ "$TARGET_TOOLCHAIN" =~ ^leanprover/lean4:v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_toolchain: $TARGET_TOOLCHAIN"; exit 1; }
           [[ "$TARGET_TOOLCHAIN" == "leanprover/lean4:$BUMP_ID" ]] || { echo "::error::target_toolchain ($TARGET_TOOLCHAIN) must match target_mathlib ($BUMP_ID)"; exit 1; }
-          [ "$EVO_BRANCH" = "evolution/$BUMP_ID" ] || { echo "::error::evolution_branch ($EVO_BRANCH) must equal evolution/$BUMP_ID"; exit 1; }
+          [ "$EVO_BRANCH" = "evolution" ] || [ "$EVO_BRANCH" = "evolution/$BUMP_ID" ] || { echo "::error::evolution_branch ($EVO_BRANCH) must be 'evolution' or 'evolution/$BUMP_ID'"; exit 1; }
           [ "$FLOOR_BPS" = "9999" ] || { echo "::error::preservation_floor_bps must be exactly 9999 (overrides require authenticated override.json + @mikaelbashir14096545 PR approval in tengoku)"; exit 1; }
           [[ "$STEP_MINORS" =~ ^[1-4]$ ]] || { echo "::error::step_minors must be 1..4"; exit 1; }
           [ -z "$UPSTREAM_UPDATED_LIBS" ] || [[ "$UPSTREAM_UPDATED_LIBS" =~ ^[a-z0-9][a-z0-9-]{0,127}(,[a-z0-9][a-z0-9-]{0,127})*$ ]] || { echo "::error::invalid upstream_updated_libs: $UPSTREAM_UPDATED_LIBS"; exit 1; }
@@ -139,6 +139,7 @@ jobs:
             --emissary-sources sources.json \
             --upstream-updated "$UPSTREAM_UPDATED_LIBS" \
             --step-minors "$STEP_MINORS" \
+            --evolution-branch "$EVO_BRANCH" \
             --out evo-out/evolution-plan.json
           if [ "$HAS_EVO_BRANCH" = "true" ]; then
             verified_up=$(python3 - <<'PY'
@@ -244,13 +245,25 @@ jobs:
               ["git", "-C", "tengoku", "rev-parse", "origin/main"],
               capture_output=True, text=True, check=False,
           ).stdout.strip()
+          main_tree_sha = subprocess.run(
+              ["git", "-C", "tengoku", "rev-parse", "origin/main^{tree}"],
+              capture_output=True, text=True, check=False,
+          ).stdout.strip()
           evo_head_sha = ""
+          evo_tree_sha = ""
           if os.environ["HAS_EVO_BRANCH"] == "true":
               evo_head_sha = subprocess.run(
                   ["git", "-C", "tengoku", "rev-parse", f"origin/{evo_branch}"],
                   capture_output=True, text=True, check=False,
               ).stdout.strip()
-          target_tengoku_commit = evo_head_sha if (seeded and evo_head_sha) else main_head_sha
+              evo_tree_sha = subprocess.run(
+                  ["git", "-C", "tengoku", "rev-parse", f"origin/{evo_branch}^{{tree}}"],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+          needs_sync = (not seeded) and (os.environ["HAS_EVO_BRANCH"] == "true") and bool(evo_tree_sha) and (evo_tree_sha != main_tree_sha)
+          # Bind preflight to the exact Tengoku commit that evolution-seed / evolution-promote will validate:
+          # when evolution exists and is synced (or already seeded), use evo_head_sha so base_commit matches on Bump 1..N!
+          target_tengoku_commit = evo_head_sha if (evo_head_sha and (seeded or not needs_sync)) else main_head_sha
           parity_valid = False
           expected_title = f"evolution-preflight {bump_id} ({target_tc})"
           for row in gh_api_pages("repos/competemath/emissary-archangel/actions/workflows/evolution-preflight.yml/runs?branch=main&status=success&per_page=100"):
@@ -302,7 +315,8 @@ jobs:
                           Path("evo-out/verified-parity.json").write_bytes(raw_bytes)
                           break
 
-          # 2. Check open seed / graduation PRs (same-repo head only; forks cannot spoof) and validated override.json
+          # 2. Check open sync / seed / graduation PRs (same-repo head only; forks cannot spoof) and validated override.json
+          sync_pr_open = False
           seed_pr_open = False
           promote_pr_open = False
           open_prs = gh_api_pages(f"repos/{tg_repo}/pulls?state=open&per_page=100")
@@ -314,9 +328,11 @@ jobs:
               if head_repo != tg_repo.lower():
                   continue
               labels = {str(lb.get("name") or "") for lb in (pr.get("labels") or [])}
-              if base_r == evo_branch and ("evolution-seed" in labels or f"seed-{bump_id}" in head_r):
+              if base_r == evo_branch and ("evolution-sync" in labels or head_r in (f"evolution-sync/{bump_id}", f"evolution/sync-{bump_id}") or head_r.startswith(("evolution-sync/", "evolution/sync-"))):
+                  sync_pr_open = True
+              if base_r == evo_branch and ("evolution-seed" in labels or head_r in (f"evolution-seed/{bump_id}", f"evolution/seed-{bump_id}") or f"seed-{bump_id}" in head_r):
                   seed_pr_open = True
-              if base_r == "main" and ("evolution-promote" in labels or head_r == evo_branch):
+              if base_r == "main" and ("evolution-promote" in labels or head_r in (evo_branch, f"evolution-promote/{bump_id}", f"evolution/promote-{bump_id}")):
                   promote_pr_open = True
 
           has_override = False
@@ -399,12 +415,13 @@ jobs:
               if m_br and m_br["evo"] == bump_id:
                   evo_open_pr_keys.add(m_br["key"])
           plan_sources = {lib_spec["source"] for lib_spec in plan["libraries"]}
+          run_tag = f"evolution/{bump_id}"
           title_to_src = {}
           for src in plan_sources:
-              title_to_src[f"bump {src} [{evo_branch}]"] = src
-              title_to_src[f"bump {src} (from tree) [{evo_branch}]"] = src
-              title_to_src[f"bump-sharded {src} [{evo_branch}]"] = src
-              title_to_src[f"bump-sharded {src} (from tree) [{evo_branch}]"] = src
+              title_to_src[f"bump {src} [{run_tag}]"] = src
+              title_to_src[f"bump {src} (from tree) [{run_tag}]"] = src
+              title_to_src[f"bump-sharded {src} [{run_tag}]"] = src
+              title_to_src[f"bump-sharded {src} (from tree) [{run_tag}]"] = src
           completed_set = set(pres.get("completed_libraries") or [])
           for wf_name in ("bump-library.yml", "bump-sharded.yml"):
               for row in gh_api_pages(f"repos/competemath/emissary-archangel/actions/workflows/{wf_name}/runs?branch=main&per_page=100"):
@@ -431,6 +448,10 @@ jobs:
 
           state = {
               "bump_id": bump_id,
+              "evolution_branch": evo_branch,
+              "evolution_branch_exists": os.environ["HAS_EVO_BRANCH"] == "true",
+              "evolution_needs_sync": needs_sync,
+              "sync_pr_open": sync_pr_open,
               "target_toolchain": target_tc,
               "main_toolchain": main_tc,
               "evo_head_sha": evo_head_sha,
@@ -472,31 +493,55 @@ jobs:
         run: |
           action=$(python3 -c 'import json; print(json.load(open("evo-out/decision.json"))["action"])')
           echo "Evolution state machine action: $action"
-          if [ "$action" = "DISPATCH_PREFLIGHT" ]; then
+          if [ "$action" = "NEED_EVOLUTION_BRANCH_SETUP" ]; then
+            echo "::error::Permanent protected branch '$EVO_BRANCH' does not exist in $TENGOKU_REPO. Create it once at main with a permanent merge-queue ruleset."
+            exit 1
+          elif [ "$action" = "OPEN_SYNC_PR" ]; then
+            if [ -z "$TENGOKU_DISPATCH_TOKEN" ]; then
+              echo "::error::TENGOKU_DISPATCH_TOKEN is required to open the evolution-sync PR in $TENGOKU_REPO"
+              exit 1
+            fi
+            basic_auth=$(printf 'x-access-token:%s' "$TENGOKU_DISPATCH_TOKEN" | base64 | tr -d '\n')
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-sync
+            git -C tengoku-sync fetch -q origin main "$EVO_BRANCH"
+            sync_branch="evolution-sync/${BUMP_ID}"
+            python3 scripts/evolution/controller.py prepare-sync-branch \
+              --bump-id "$BUMP_ID" --tengoku-dir tengoku-sync --main-ref origin/main --evo-ref "origin/$EVO_BRANCH"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
+              git -C tengoku-sync push -q --force-with-lease origin "$sync_branch"
+            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base "$EVO_BRANCH" --head "$sync_branch" \
+              --title "evolution-sync: $BUMP_ID (sync $EVO_BRANCH to main)" \
+              --body "Automated evolution-sync PR aligning permanent $EVO_BRANCH identically with origin/main^{tree} before seeding $BUMP_ID ($TARGET_TOOLCHAIN)."
+          elif [ "$action" = "DISPATCH_PREFLIGHT" ]; then
             tg_commit=$(python3 -c 'import json; print(json.load(open("evo-out/state.json")).get("target_tengoku_commit") or "main")')
             gh workflow run evolution-preflight.yml -R competemath/emissary-archangel --ref main \
               -f bump_id="$BUMP_ID" -f toolchain="$TARGET_TOOLCHAIN" -f tengoku_ref="$tg_commit" -f tengoku_repo="$TENGOKU_REPO"
           elif [ "$action" = "OPEN_SEED_PR" ]; then
-            python3 scripts/evolution/controller.py seed-manifest \
-              --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \
-              --tengoku-dir tengoku --base-ref origin/main \
-              --parity-proof evo-out/verified-parity.json --out evo-out/seed.json
             if [ -z "$TENGOKU_DISPATCH_TOKEN" ]; then
-              echo "::error::TENGOKU_DISPATCH_TOKEN is required to create $EVO_BRANCH and open the evolution-seed PR in $TENGOKU_REPO"
+              echo "::error::TENGOKU_DISPATCH_TOKEN is required to open the evolution-seed PR in $TENGOKU_REPO"
               exit 1
             fi
-            seed_branch="evolution/seed-${BUMP_ID}"
+            seed_branch="evolution-seed/${BUMP_ID}"
             basic_auth=$(printf 'x-access-token:%s' "$TENGOKU_DISPATCH_TOKEN" | base64 | tr -d '\n')
             git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-seed
             git -C tengoku-seed sparse-checkout set --no-cone \
               "/scripts/" "/lean-toolchain" "/lakefile.toml" "/lake-manifest.json" \
               "/Tengoku.lean" "/Tengoku/" "/SEED.md" "/widget/" "/data/evolution/" "/data/intake/"
             if ! git -C tengoku-seed ls-remote --exit-code --heads origin "$EVO_BRANCH" >/dev/null 2>&1; then
+              if [ "$EVO_BRANCH" = "evolution" ]; then
+                echo "::error::Permanent branch 'evolution' does not exist in $TENGOKU_REPO; create it once at main with a permanent merge-queue ruleset."
+                exit 1
+              fi
               git -C tengoku-seed fetch -q origin main
               GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
                 git -C tengoku-seed push -q origin "origin/main:refs/heads/$EVO_BRANCH"
             fi
             git -C tengoku-seed fetch -q origin "$EVO_BRANCH"
+            seed_base_ref="origin/$EVO_BRANCH"
+            python3 scripts/evolution/controller.py seed-manifest \
+              --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \
+              --tengoku-dir tengoku --base-ref "$seed_base_ref" \
+              --parity-proof evo-out/verified-parity.json --out evo-out/seed.json
             git -C tengoku-seed checkout -q -B "$seed_branch" "origin/$EVO_BRANCH"
             python3 scripts/evolution/reseed_tengoku.py \
               --bump-id "$BUMP_ID" \
@@ -598,6 +643,7 @@ jobs:
             python3 scripts/evolution/controller.py graduation-manifest \
               --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \
               --tengoku-dir tengoku --base-ref origin/main --evo-ref "origin/$EVO_BRANCH" \
+              --evolution-branch "$EVO_BRANCH" \
               --parity-proof evo-out/verified-parity.json \
               --independent-check evo-out/independent-check-meta.json \
               --independent-check-report evo-out/independent-check-report.json \
@@ -606,16 +652,15 @@ jobs:
               --out evo-out/graduation.json
             basic_auth=$(printf 'x-access-token:%s' "$TENGOKU_DISPATCH_TOKEN" | base64 | tr -d '\n')
             git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-grad
-            git -C tengoku-grad sparse-checkout set --no-cone "/data/evolution/"
-            git -C tengoku-grad fetch -q origin "$EVO_BRANCH"
-            git -C tengoku-grad checkout -q "$EVO_BRANCH"
-            mkdir -p "tengoku-grad/data/evolution/$BUMP_ID"
-            cp evo-out/graduation.json "tengoku-grad/data/evolution/$BUMP_ID/graduation.json"
-            git -C tengoku-grad -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" add --sparse "data/evolution/$BUMP_ID/graduation.json"
-            git -C tengoku-grad -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" commit -q -s -m "evolution-promote: $BUMP_ID ($TARGET_TOOLCHAIN)"
+            git -C tengoku-grad fetch -q origin main "$EVO_BRANCH"
+            promote_branch="evolution-promote/${BUMP_ID}"
+            python3 scripts/evolution/controller.py prepare-promote-branch \
+              --bump-id "$BUMP_ID" --target-toolchain "$TARGET_TOOLCHAIN" \
+              --tengoku-dir tengoku-grad --main-ref origin/main --evo-ref "origin/$EVO_BRANCH" \
+              --graduation-json evo-out/graduation.json
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
-              git -C tengoku-grad push -q origin "$EVO_BRANCH"
-            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base main --head "$EVO_BRANCH" \
+              git -C tengoku-grad push -q --force-with-lease origin "$promote_branch"
+            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base main --head "$promote_branch" \
               --title "evolution-promote: $BUMP_ID ($TARGET_TOOLCHAIN)" \
               --body "Automated evolution-promote PR graduating $EVO_BRANCH ($TARGET_TOOLCHAIN) to main after passing 99.99% theorem preservation, 10-tool parity proof, and independent kernel verification."
           else

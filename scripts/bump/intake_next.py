@@ -14,6 +14,7 @@ two workflows of this repository: it opens, closes and merges nothing.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 import subprocess
@@ -24,9 +25,9 @@ from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from intake_open import BRANCH, MAIN  # noqa: E402
+from intake_open import BRANCH, MAIN, TOOLCHAIN_TAG_RE, resolve_evo_id  # noqa: E402
 
-EVO_BRANCH_RE = re.compile(r"^evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?$")
+EVO_BRANCH_RE = re.compile(r"^(?:evolution|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$")
 
 FIELDS = "number,headRefName,state,closedAt"
 OPEN_LIMIT, CLOSED_LIMIT = 1000, 500  # a list that comes back this long may be cut: it is refused (a failed read), never read as complete (cubic, #172)
@@ -34,8 +35,8 @@ POLL = 120  # seconds between looks: the queue takes ~40 minutes or more per par
 TRIES = 5  # a look that fails (an API hiccup) is tried again this many times before the wait gives up and leaves it to the schedule
 
 
-def lane(rows: list[dict], base_branch: str = MAIN) -> list[dict]:
-    want_evo = None if base_branch == MAIN else base_branch.split("/", 1)[1]
+def lane(rows: list[dict], base_branch: str = MAIN, evo_tag: str | None = None) -> list[dict]:
+    want_evo = resolve_evo_id(base_branch, evo_tag)
     out = []
     for r in rows:
         m = BRANCH.match(r.get("headRefName", ""))
@@ -44,19 +45,19 @@ def lane(rows: list[dict], base_branch: str = MAIN) -> list[dict]:
     return out
 
 
-def lane_open(rows: list[dict], base_branch: str = MAIN) -> set[int]:
+def lane_open(rows: list[dict], base_branch: str = MAIN, evo_tag: str | None = None) -> set[int]:
     """the numbers of the open pull requests of the intake lane, from `gh pr list --state all --json number,headRefName,state,closedAt`"""
-    return {r["number"] for r in lane(rows, base_branch=base_branch) if r.get("state", "OPEN") == "OPEN"}
+    return {r["number"] for r in lane(rows, base_branch=base_branch, evo_tag=evo_tag) if r.get("state", "OPEN") == "OPEN"}
 
 
-def closed_since(rows: list[dict], since: datetime | None, base_branch: str = MAIN) -> list[int]:
+def closed_since(rows: list[dict], since: datetime | None, base_branch: str = MAIN, evo_tag: str | None = None) -> list[int]:
     """the lane's pull requests merged or closed at or after `since` (the start of the opener run that started this wait): a part that merged between that run's look and this
     wait's first look is no longer open when the wait starts, and the change would be missed (cubic, #172)"""
     if since is None:
         return []
     return sorted(
         r["number"]
-        for r in lane(rows, base_branch=base_branch)
+        for r in lane(rows, base_branch=base_branch, evo_tag=evo_tag)
         if r.get("state") in ("MERGED", "CLOSED") and r.get("closedAt") and parse_time(r["closedAt"]) >= since
     )
 
@@ -88,7 +89,7 @@ def fetch_rows(gh: Callable[[list[str]], list[dict]], target: str, since: dateti
 
 
 def wait(fetch: Callable[[], list[dict]], sleep: Callable[[float], None], clock: Callable[[], float], deadline_s: float, poll: float = POLL,
-         since: datetime | None = None, base_branch: str = MAIN) -> tuple[str, list[int]]:
+         since: datetime | None = None, base_branch: str = MAIN, evo_tag: str | None = None) -> tuple[str, list[int]]:
     """("changed", the numbers no longer open) when a lane pull request merged or closed since `since` or during the wait; ("none", []) when nothing of the lane is open and
     nothing closed since `since`; ("deadline", the numbers still open) when the time ran out first; ("blind", []) when GitHub could not be read TRIES times in a row (the
     schedule is left to it)."""
@@ -107,10 +108,10 @@ def wait(fetch: Callable[[], list[dict]], sleep: Callable[[float], None], clock:
     rows = look()
     if rows is None:
         return "blind", []
-    already = closed_since(rows, since, base_branch=base_branch)
+    already = closed_since(rows, since, base_branch=base_branch, evo_tag=evo_tag)
     if already:
         return "changed", already
-    first = lane_open(rows, base_branch=base_branch)
+    first = lane_open(rows, base_branch=base_branch, evo_tag=evo_tag)
     if not first:
         return "none", []
     while clock() < end:
@@ -118,7 +119,7 @@ def wait(fetch: Callable[[], list[dict]], sleep: Callable[[float], None], clock:
         rows = look()
         if rows is None:
             return "blind", []
-        gone = first - lane_open(rows, base_branch=base_branch)
+        gone = first - lane_open(rows, base_branch=base_branch, evo_tag=evo_tag)
         if gone:
             return "changed", sorted(gone)
     return "deadline", sorted(first)
@@ -130,20 +131,35 @@ def main() -> int:
     ap.add_argument("--repo", default="competemath/emissary-archangel", help="this repository: where the opener and this wait run")
     ap.add_argument("--deadline-min", type=float, default=330)
     ap.add_argument("--since", default="", help="when the opener run that started this wait began (ISO 8601 with a zone): a part merged after it counts as a change")
-    ap.add_argument("--base-branch", default=MAIN, help="target branch in --target (main or evolution/v4.XX.Y)")
+    ap.add_argument("--base-branch", default=MAIN, help="target branch in --target (main, evolution, or evolution/v4.XX.Y)")
     a = ap.parse_args()
     if a.base_branch != MAIN and not EVO_BRANCH_RE.fullmatch(a.base_branch):
-        sys.exit(f"--base-branch must be main or evolution/v4.XX.Y, got {a.base_branch!r}")
+        sys.exit(f"--base-branch must be main, evolution, or evolution/v4.XX.Y, got {a.base_branch!r}")
     since = parse_time(a.since) if a.since else None
 
     def gh(args: list[str]) -> list[dict]:
         out = subprocess.run(["gh", *args], check=True, capture_output=True, text=True, timeout=120)
         return json.loads(out.stdout)
 
+    evo_tag: str | None = None
+    if a.base_branch == "evolution":
+        out = subprocess.run(
+            ["gh", "api", f"repos/{a.target}/contents/lean-toolchain?ref=evolution"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        raw_tc = base64.b64decode(json.loads(out.stdout).get("content", "")).decode("utf-8").strip()
+        m_tc = TOOLCHAIN_TAG_RE.fullmatch(raw_tc)
+        if not m_tc:
+            sys.exit(f"{a.target} (evolution) lean-toolchain {raw_tc!r} is not a supported v4.33+ tag")
+        evo_tag = m_tc.group(1)
+
     def fetch() -> list[dict]:
         return fetch_rows(gh, a.target, since, base_branch=a.base_branch)
 
-    what, prs = wait(fetch, time.sleep, time.monotonic, a.deadline_min * 60, since=since, base_branch=a.base_branch)
+    what, prs = wait(fetch, time.sleep, time.monotonic, a.deadline_min * 60, since=since, base_branch=a.base_branch, evo_tag=evo_tag)
     if what == "changed":
         print(f"no longer open: {', '.join(f'#{n}' for n in prs)}: the opener is started")
         # `automatic=true`: the opener runs only while the lane is switched on (LANE_ENABLED), as its schedule does; a person's dispatch is not held by the switch (cubic, #172)
