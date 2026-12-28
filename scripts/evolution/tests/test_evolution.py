@@ -935,6 +935,8 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertIn('Path("evo-out/ic-art/independent-check.json")', wf_text)
         self.assertIn('"preflight_in_flight": preflight_in_flight', wf_text)
         self.assertIn('"independent_check_in_flight": independent_check_in_flight', wf_text)
+        self.assertIn('ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")', wf_text)
+        self.assertLess(wf_text.index("if allowed_factory_shas and run_head_sha not in allowed_factory_shas:"), wf_text.index("preflight_in_flight = True"))
 
 
 if __name__ == "__main__":

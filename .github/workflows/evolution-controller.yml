@@ -264,6 +264,14 @@ jobs:
           # Bind preflight to the exact Tengoku commit that evolution-seed / evolution-promote will validate:
           # when evolution exists and is synced (or already seeded), use evo_head_sha so base_commit matches on Bump 1..N!
           target_tengoku_commit = evo_head_sha if (evo_head_sha and (seeded or not needs_sync)) else main_head_sha
+          ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+          target_commit_dt = None
+          if target_tengoku_commit and parity_proof.SHA_RE.fullmatch(target_tengoku_commit):
+              tc_iso = subprocess.run(
+                  ["git", "-C", "tengoku", "show", "-s", "--format=%cI", target_tengoku_commit],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              target_commit_dt = parse_iso_dt(tc_iso)
           parity_valid = False
           preflight_in_flight = False
           expected_title = f"evolution-preflight {bump_id} ({target_tc})"
@@ -274,13 +282,16 @@ jobs:
                   continue
               if str(row.get("display_title") or "") != expected_title:
                   continue
-              if row.get("status") in ("queued", "in_progress", "waiting", "pending"):
+              run_head_sha = str(row.get("head_sha") or "").strip()
+              if allowed_factory_shas and run_head_sha not in allowed_factory_shas:
+                  continue
+              run_created_dt = parse_iso_dt(row.get("created_at"))
+              if target_commit_dt is not None and run_created_dt is not None and run_created_dt < target_commit_dt:
+                  continue
+              if row.get("status") in ACTIVE_RUN_STATUSES:
                   preflight_in_flight = True
                   continue
               if row.get("status") != "completed" or row.get("conclusion") != "success":
-                  continue
-              run_head_sha = str(row.get("head_sha") or "").strip()
-              if allowed_factory_shas and run_head_sha not in allowed_factory_shas:
                   continue
               run_id = str(row.get("id") or "")
               if not run_id.isdigit():
@@ -373,7 +384,7 @@ jobs:
               for row in gh_api_pages(f"repos/{tg_repo}/actions/workflows/independent-check.yml/runs?branch=main&per_page=100"):
                   if row.get("display_title") != ic_title:
                       continue
-                  if row.get("status") in ("queued", "in_progress", "waiting", "pending"):
+                  if row.get("status") in ACTIVE_RUN_STATUSES:
                       independent_check_in_flight = True
                       continue
                   if row.get("status") == "completed" and row.get("conclusion") == "success":
@@ -446,7 +457,7 @@ jobs:
                   created_dt = parse_iso_dt(row.get("created_at"))
                   if seed_since_dt is not None and created_dt is not None and created_dt < seed_since_dt:
                       continue
-                  if st in ("queued", "in_progress", "waiting", "pending"):
+                  if st in ACTIVE_RUN_STATUSES:
                       in_flight_libs.add(matched_src)
                       jobs_r = subprocess.run(
                           ["gh", "api", f"repos/competemath/emissary-archangel/actions/runs/{row['id']}/jobs?per_page=100",
