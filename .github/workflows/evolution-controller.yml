@@ -264,17 +264,34 @@ jobs:
           # Bind preflight to the exact Tengoku commit that evolution-seed / evolution-promote will validate:
           # when evolution exists and is synced (or already seeded), use evo_head_sha so base_commit matches on Bump 1..N!
           target_tengoku_commit = evo_head_sha if (evo_head_sha and (seeded or not needs_sync)) else main_head_sha
+          ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+          target_commit_dt = None
+          if target_tengoku_commit and parity_proof.SHA_RE.fullmatch(target_tengoku_commit):
+              tc_iso = subprocess.run(
+                  ["git", "-C", "tengoku", "show", "-s", "--format=%cI", target_tengoku_commit],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              target_commit_dt = parse_iso_dt(tc_iso)
           parity_valid = False
+          preflight_in_flight = False
           expected_title = f"evolution-preflight {bump_id} ({target_tc})"
-          for row in gh_api_pages("repos/competemath/emissary-archangel/actions/workflows/evolution-preflight.yml/runs?branch=main&status=success&per_page=100"):
-              if row.get("conclusion") != "success" or row.get("event") != "workflow_dispatch":
+          for row in gh_api_pages("repos/competemath/emissary-archangel/actions/workflows/evolution-preflight.yml/runs?branch=main&per_page=100"):
+              if row.get("event") != "workflow_dispatch":
                   continue
               if str((row.get("head_repository") or {}).get("full_name") or "").lower() != "competemath/emissary-archangel":
+                  continue
+              if str(row.get("display_title") or "") != expected_title:
                   continue
               run_head_sha = str(row.get("head_sha") or "").strip()
               if allowed_factory_shas and run_head_sha not in allowed_factory_shas:
                   continue
-              if str(row.get("display_title") or "") != expected_title:
+              run_created_dt = parse_iso_dt(row.get("created_at"))
+              if target_commit_dt is not None and run_created_dt is not None and run_created_dt < target_commit_dt:
+                  continue
+              if row.get("status") in ACTIVE_RUN_STATUSES:
+                  preflight_in_flight = True
+                  continue
+              if row.get("status") != "completed" or row.get("conclusion") != "success":
                   continue
               run_id = str(row.get("id") or "")
               if not run_id.isdigit():
@@ -359,11 +376,18 @@ jobs:
                   except ValueError:
                       has_override = False
 
-          # 3. Check live independent-check.yml completion on target Tengoku repo for evo_head_sha
+          # 3. Check live independent-check.yml completion (and in-flight runs) on target Tengoku repo for evo_head_sha
           independent_check_passed = False
+          independent_check_in_flight = False
           if evo_head_sha:
-              for row in gh_api_pages(f"repos/{tg_repo}/actions/workflows/independent-check.yml/runs?branch=main&status=success&per_page=100"):
-                  if row.get("conclusion") == "success" and row.get("display_title") == f"independent check of {evo_head_sha}":
+              ic_title = f"independent check of {evo_head_sha}"
+              for row in gh_api_pages(f"repos/{tg_repo}/actions/workflows/independent-check.yml/runs?branch=main&per_page=100"):
+                  if row.get("display_title") != ic_title:
+                      continue
+                  if row.get("status") in ACTIVE_RUN_STATUSES:
+                      independent_check_in_flight = True
+                      continue
+                  if row.get("status") == "completed" and row.get("conclusion") == "success":
                       independent_check_passed = True
                       Path("evo-out/verified-independent-check-run.json").write_text(
                           json.dumps({"run_id": row["id"], "commit": evo_head_sha}, indent=2) + "\n", encoding="utf-8"
@@ -433,7 +457,7 @@ jobs:
                   created_dt = parse_iso_dt(row.get("created_at"))
                   if seed_since_dt is not None and created_dt is not None and created_dt < seed_since_dt:
                       continue
-                  if st in ("queued", "in_progress", "waiting", "pending"):
+                  if st in ACTIVE_RUN_STATUSES:
                       in_flight_libs.add(matched_src)
                       jobs_r = subprocess.run(
                           ["gh", "api", f"repos/competemath/emissary-archangel/actions/runs/{row['id']}/jobs?per_page=100",
@@ -457,6 +481,7 @@ jobs:
               "evo_head_sha": evo_head_sha,
               "target_tengoku_commit": target_tengoku_commit,
               "parity_proof_valid": parity_valid,
+              "preflight_in_flight": preflight_in_flight,
               "evolution_branch_seeded": seeded,
               "seed_pr_open": seed_pr_open,
               "active_runner_jobs": active_runner_jobs,
@@ -470,6 +495,7 @@ jobs:
               "preservation": pres,
               "has_override": has_override,
               "independent_check_passed": independent_check_passed,
+              "independent_check_in_flight": independent_check_in_flight,
               "promote_pr_open": promote_pr_open,
               "max_concurrent_bumps": 1,
           }
@@ -611,15 +637,22 @@ jobs:
             fi
             ic_run_id=$(python3 -c 'import json; print(json.load(open("evo-out/verified-independent-check-run.json"))["run_id"])')
             mkdir -p evo-out/ic-art
-            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh run download "$ic_run_id" -R "$TENGOKU_REPO" -D evo-out/ic-art
+            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh run download "$ic_run_id" -R "$TENGOKU_REPO" -n independent-check -D evo-out/ic-art
             python3 - <<'PY'
           import hashlib, json, sys
           from pathlib import Path
           sys.path.insert(0, "scripts/evolution")
           import controller
           ic_meta_in = json.loads(Path("evo-out/verified-independent-check-run.json").read_text(encoding="utf-8"))
-          rep_files = sorted(Path("evo-out/ic-art").rglob("*.json"))
-          report_path = next((p for p in rep_files if "report" in p.name.lower()), rep_files[0] if rep_files else None)
+          exact_report = Path("evo-out/ic-art/independent-check.json")
+          if exact_report.is_file():
+              report_path = exact_report
+          else:
+              rep_files = sorted(Path("evo-out/ic-art").rglob("*.json"))
+              report_path = next(
+                  (p for p in rep_files if p.name == "independent-check.json"),
+                  next((p for p in rep_files if "report" in p.name.lower()), rep_files[0] if rep_files else None),
+              )
           if report_path is None:
               raise SystemExit("missing independent-check report JSON artifact")
           raw = report_path.read_bytes()

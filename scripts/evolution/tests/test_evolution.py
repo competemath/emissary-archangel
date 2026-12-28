@@ -853,6 +853,91 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
             self.assertEqual(git("rev-parse", f"{sync_sha}^"), evo_sha)
             self.assertEqual(git("rev-parse", f"{sync_sha}^{{tree}}"), git("rev-parse", f"{main_sha}^{{tree}}"))
 
+    def test_wave_avoids_redundant_preflight_and_tracks_in_flight_runs(self) -> None:
+        base_state = {
+            "bump_id": "v4.38.0-rc2",
+            "evolution_branch": "evolution",
+            "evolution_branch_exists": True,
+            "evolution_needs_sync": False,
+            "target_toolchain": "leanprover/lean4:v4.38.0-rc2",
+            "main_toolchain": "leanprover/lean4:v4.34.0-rc2",
+            "parity_proof_valid": False,
+            "preflight_in_flight": False,
+            "evolution_branch_seeded": False,
+            "seed_pr_open": False,
+            "plan_libraries": [{"source": "alpha-lib", "workflow": "bump-library.yml"}],
+            "preservation": {
+                "meets_floor": False,
+                "eligible_theorems": 10,
+                "preserved_theorems": 0,
+                "floor_bps": 9999,
+                "actual_bps_floor": 0,
+                "residuals": [{"source": "alpha-lib", "missing_count": 10}],
+            },
+            "independent_check_passed": False,
+            "independent_check_in_flight": False,
+            "promote_pr_open": False,
+        }
+        # Pre-seed: respects open seed PR and in-flight preflight without duplicating dispatches
+        self.assertEqual(controller.decide_next_action({**base_state, "seed_pr_open": True})["action"], "WAIT_SEED_APPROVAL")
+        self.assertEqual(controller.decide_next_action({**base_state, "preflight_in_flight": True})["action"], "WAIT_IN_FLIGHT")
+        self.assertEqual(controller.decide_next_action(base_state)["action"], "DISPATCH_PREFLIGHT")
+
+        # During seeded library wave: parity_proof_valid=False (because evo_head_sha advances on every library merge)
+        # MUST NOT re-trigger evolution-preflight on every merge — proceed directly to bumps, PR opens, and IC!
+        seeded_wave = {**base_state, "evolution_branch_seeded": True, "parity_proof_valid": False}
+        self.assertEqual(controller.decide_next_action(seeded_wave)["action"], "DISPATCH_BUMPS")
+        self.assertEqual(
+            controller.decide_next_action(
+                {**seeded_wave, "attempted_libraries": ["alpha-lib"], "ready_to_open_libraries": ["alpha-lib"]}
+            )["action"],
+            "OPEN_EVOLUTION_PRS",
+        )
+        met_pres = {
+            "meets_floor": True,
+            "eligible_theorems": 10,
+            "preserved_theorems": 10,
+            "floor_bps": 9999,
+            "actual_bps_floor": 10000,
+            "residuals": [],
+        }
+        ready_for_ic = {
+            **seeded_wave,
+            "attempted_libraries": ["alpha-lib"],
+            "completed_libraries": ["alpha-lib"],
+            "preservation": met_pres,
+        }
+        self.assertEqual(controller.decide_next_action(ready_for_ic)["action"], "DISPATCH_INDEPENDENT_CHECK")
+        self.assertEqual(
+            controller.decide_next_action({**ready_for_ic, "independent_check_in_flight": True})["action"],
+            "WAIT_IN_FLIGHT",
+        )
+
+        # Pre-graduation: once independent_check passes, require fresh parity_proof bound to final evolution HEAD
+        ready_for_grad = {**ready_for_ic, "independent_check_passed": True}
+        self.assertEqual(controller.decide_next_action(ready_for_grad)["action"], "DISPATCH_PREFLIGHT")
+        self.assertEqual(
+            controller.decide_next_action({**ready_for_grad, "preflight_in_flight": True})["action"],
+            "WAIT_IN_FLIGHT",
+        )
+        self.assertEqual(
+            controller.decide_next_action({**ready_for_grad, "parity_proof_valid": True})["action"],
+            "OPEN_GRADUATION_PR",
+        )
+        self.assertEqual(
+            controller.decide_next_action({**ready_for_grad, "promote_pr_open": True})["action"],
+            "WAIT_GRADUATION_MERGE",
+        )
+
+        # Regression guard on evolution-controller.yml artifact download and in-flight tracking
+        wf_text = (Path(__file__).resolve().parents[3] / ".github" / "workflows" / "evolution-controller.yml").read_text(encoding="utf-8")
+        self.assertIn("-n independent-check -D evo-out/ic-art", wf_text)
+        self.assertIn('Path("evo-out/ic-art/independent-check.json")', wf_text)
+        self.assertIn('"preflight_in_flight": preflight_in_flight', wf_text)
+        self.assertIn('"independent_check_in_flight": independent_check_in_flight', wf_text)
+        self.assertIn('ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")', wf_text)
+        self.assertLess(wf_text.index("if allowed_factory_shas and run_head_sha not in allowed_factory_shas:"), wf_text.index("preflight_in_flight = True"))
+
 
 if __name__ == "__main__":
     unittest.main()
