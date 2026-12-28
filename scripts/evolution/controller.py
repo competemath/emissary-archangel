@@ -946,19 +946,24 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
             "dispatch": [],
         }
 
-    if not state.get("parity_proof_valid"):
-        return {
-            "action": "DISPATCH_PREFLIGHT",
-            "reason": f"no valid 10-tool feature parity proof for {target_tc}",
-            "dispatch": [{"workflow": "evolution-preflight.yml", "bump_id": bump_id, "toolchain": target_tc}],
-        }
-
     if not state.get("evolution_branch_seeded"):
         if state.get("seed_pr_open"):
             return {
                 "action": "WAIT_SEED_APPROVAL",
                 "reason": "evolution-seed PR is open and awaiting CODEOWNER (@mikaelbashir14096545) approval",
                 "dispatch": [],
+            }
+        if not state.get("parity_proof_valid"):
+            if state.get("preflight_in_flight"):
+                return {
+                    "action": "WAIT_IN_FLIGHT",
+                    "reason": f"pre-seed evolution-preflight is already running for {target_tc}",
+                    "dispatch": [],
+                }
+            return {
+                "action": "DISPATCH_PREFLIGHT",
+                "reason": f"no valid 10-tool feature parity proof for {target_tc}",
+                "dispatch": [{"workflow": "evolution-preflight.yml", "bump_id": bump_id, "toolchain": target_tc}],
             }
         return {
             "action": "OPEN_SEED_PR",
@@ -1042,6 +1047,12 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
         }
 
     if not state.get("independent_check_passed"):
+        if state.get("independent_check_in_flight"):
+            return {
+                "action": "WAIT_IN_FLIGHT",
+                "reason": f"independent-check is already running on {evo_branch}",
+                "dispatch": [],
+            }
         return {
             "action": "DISPATCH_INDEPENDENT_CHECK",
             "reason": f"preservation floor met; dispatching full independent-check on {evo_branch}",
@@ -1053,6 +1064,19 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
             "action": "WAIT_GRADUATION_MERGE",
             "reason": f"evolution-promote PR targeting main is open for {bump_id}",
             "dispatch": [],
+        }
+
+    if not state.get("parity_proof_valid"):
+        if state.get("preflight_in_flight"):
+            return {
+                "action": "WAIT_IN_FLIGHT",
+                "reason": f"pre-graduation evolution-preflight is already running for {target_tc}",
+                "dispatch": [],
+            }
+        return {
+            "action": "DISPATCH_PREFLIGHT",
+            "reason": f"running final pre-graduation 10-tool feature parity proof for {target_tc} bound to {evo_branch} HEAD",
+            "dispatch": [{"workflow": "evolution-preflight.yml", "bump_id": bump_id, "toolchain": target_tc}],
         }
 
     return {
