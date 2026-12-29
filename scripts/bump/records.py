@@ -117,9 +117,49 @@ def prefix_span(lines: list[str], i: int, e: int) -> int:
 
 
 IN_PREFIX = re.compile(r"^\s*(?:open|set_option|attribute|local|universe|variable|namespace|section|include|omit)\b.*\bin\s*$")
+INLINE_IN_PREFIX = re.compile(r"^\s*(?:open|set_option|attribute|local|universe|variable|namespace|section|include|omit)\b.*?(?<![.\w'«])in[ \t]+(\S.*)$")
+
+
 def strip_comments(text: str) -> str:
     """`text` without `--` line comments and `/- … -/` block comments (docstrings included): enough to tell a line of modifiers from one that is followed by a note."""
     return re.sub(r"--[^\n]*", "", re.sub(r"/-.*?-/", "", text, flags=re.S))
+
+
+def inline_prefix_rest(lines: list[str], i: int, e: int) -> tuple[int, str] | None:
+    """When lines[i..j] is a `<prefix> … in <rest>` header whose `<rest>` sits on the `in` line itself (`open scoped Classical in noncomputable` / `def …`, or
+    `open Classical in def …`), returns `(j, rest)` (0-based line `j` and the text after the last `<prefix> … in ` on that line); None otherwise."""
+    if i >= e or not PREFIX_KW.match(lines[i]):
+        return None
+    acc = ""
+    for j in range(i, min(e, i + 8)):
+        if j > i and lines[j][:1] not in (" ", "\t"):
+            return None
+        cl = strip_comments(lines[j]).rstrip()
+        acc = (acc + " " + cl.strip()).strip() if acc else cl.strip()
+        m = INLINE_IN_PREFIX.match(acc)
+        if m:
+            rest = m.group(1)
+            while True:
+                m2 = INLINE_IN_PREFIX.match(rest)
+                if not m2:
+                    break
+                rest = m2.group(1)
+            return j, rest
+        if IN_PREFIX.match(acc):
+            return None
+    return None
+
+
+def prefix_lead_only(lines: list[str], i: int, e: int) -> bool:
+    """Whether segment `lines[i:e]` is an `<open|set_option|…> … in <modifiers|@[attrs]>` lead-in with its declaration keyword on a later segment
+    (forbidden-matrix `ExtremalFunction.lean`: `open scoped Classical in noncomputable` / `def col_density …`, where Lean v4.38 starts `declRangeExt` on the `in` line)."""
+    got = inline_prefix_rest(lines, i, e)
+    if got is None:
+        return False
+    j, rest = got
+    tail = "\n".join([rest, *lines[j + 1 : e]])
+    tail_clean = strip_comments(tail).strip()
+    return bool(MODIFIER_ONLY.match(tail_clean) or (rest.lstrip().startswith("@[") and attrs_only(tail.strip())))
 
 
 COMMENT_CMD = re.compile(r"^\s*(?:/-(?![-!])|--)")  # a plain comment that command_lines reports as a command of its own
@@ -223,6 +263,7 @@ class Module:
                 lead = None
             elif (
                 prefix_span(self.lines, s - 1, e) > 0
+                or prefix_lead_only(self.lines, s - 1, e)
                 or first.startswith("/--")
                 or (first.startswith("@[") and attrs_only("\n".join(self.lines[s - 1 : e])))
                 or MODIFIER_ONLY.match(strip_comments("\n".join(self.lines[s - 1 : e])).strip())
@@ -311,14 +352,20 @@ class Module:
             end = cmds[k + 1][0] - 1 if k + 1 < len(cmds) else len(tlines)
             # a declaration indented under its prefix or docstring (openai/math writes ` theorem …` with one space) is no command line, yet it is the declaration
             indented_decl = bool(DECL_LINE.match(decl_core(tlines, no, end)))
-            if prefix_span(tlines, no - 1, end):
+            if prefix_span(tlines, no - 1, end) or prefix_lead_only(tlines, no - 1, end):
                 nxt = next_real(k)
                 if not (PREFIX_KW.match(nxt) or LEAD_IN.match(nxt) or DECL_LINE.match(nxt) or indented_decl):
                     out.append(f"line {no}: dangling prefix: {ln.strip()[:80]}")
             else:
-                core = ATTR_INLINE.sub("", ln).strip()  # `@[simp] theorem …`: the keyword line is what comes after the attribute
-                if ln.lstrip().startswith("@["):
-                    seg = "\n".join(tlines[no - 1 : cmds[k + 1][0] - 1 if k + 1 < len(cmds) else len(tlines)])
+                seg_lines = tlines[no - 1 : end]
+                if inline := inline_prefix_rest(seg_lines, 0, len(seg_lines)):
+                    ln_eff = inline[1]
+                    seg_lines = [ln_eff, *seg_lines[inline[0] + 1 :]]
+                else:
+                    ln_eff = ln
+                core = ATTR_INLINE.sub("", ln_eff).strip()  # `@[simp] theorem …`: the keyword line is what comes after the attribute
+                if ln_eff.lstrip().startswith("@["):
+                    seg = "\n".join(seg_lines)
                     if (closed := attrs_end(seg)) > 0:
                         core = seg[closed:].strip().split("\n")[0].strip()  # an attribute over several lines: the keyword line follows its closing bracket
                 if DECL_LINE.match(core) and drop_noncomputable(core) not in allowed:
@@ -355,7 +402,7 @@ class Module:
         )
 
 
-PREFIX_IN = re.compile(r"(?:open|set_option|attribute|local|universe|variable|namespace|section|include|omit)\b[^\n]*\bin[ \t]*(?:\n|$)")
+PREFIX_IN = re.compile(r"(?:open|set_option|attribute|local|universe|variable|namespace|section|include|omit)\b[^\n]*?(?<![.\w'«])in(?:[ \t]*\n|[ \t]+|$)")
 CODEGEN_MODS = re.compile(r"(?:private|protected|public|meta|unsafe|partial|nonrec)\s+")
 CODEGEN_DEF = re.compile(r"(?:def|instance|abbrev|opaque)\b")
 
@@ -417,6 +464,15 @@ def decl_core(lines: list[str], s: int, e: int) -> str:
             i = j + 1
         elif n := prefix_span(lines, i, e):
             i += n
+        elif inline := inline_prefix_rest(lines, i, e):
+            j, rest = inline
+            if MODIFIER_ONLY.match(strip_comments(rest).strip()):
+                i = j + 1
+            elif rest.lstrip().startswith("@[") or DECL_LINE.match(rest):
+                sub = [rest, *lines[j + 1 : e]]
+                return decl_core(sub, 1, len(sub))
+            else:
+                break
         elif not ln or ln.startswith("--") or MODIFIER_ONLY.match(ln.strip()):
             i += 1  # (a modifier on a line of its own, `public` / `theorem …`, is part of the lead-in: the keyword line is the next one)
         elif ln.startswith("/--") or ln.startswith("/-!"):

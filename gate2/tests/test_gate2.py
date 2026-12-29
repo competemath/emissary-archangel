@@ -129,6 +129,27 @@ run_cmd (do
         self.assertIn("GATE2_FAIL", v)
         self.assertIn("new_name_is_an_export_name", v)
 
+    def test_compat_shims_install_cleanly_on_lean_core(self):
+        server_src = (GATE2 / "server.py").read_text()
+        m = re.search(r'^_HEADER = """(.*?)^"""', server_src, re.S | re.M)
+        self.assertIsNotNone(m)
+        core = m.group(1).replace("import Mathlib\n", "", 1)
+        (self.proj / "Vendor" / "Core.lean").write_text(core)
+        r_build = subprocess.run(["lake", "build", "Vendor.Core"], cwd=self.proj, capture_output=True, text=True, check=False)
+        self.assertEqual(r_build.returncode, 0, r_build.stdout[-1500:] + r_build.stderr[-1500:])
+        f = self.proj / "CompatCase.lean"
+        f.write_text(
+            "import Vendor.Core\nopen Lean Elab Command\nset_option Elab.async false\n#gate2_install_compat\n"
+            "run_cmd (do\n"
+            "  let env ← getEnv\n"
+            "  unless env.contains `Nat.elimOffset do throwError \"missing Nat.elimOffset\"\n"
+            "  logInfo m!\"COMPAT_CORE_OK\" : CommandElabM Unit)\n"
+        )
+        r = subprocess.run(["lake", "env", "lean", "CompatCase.lean"], cwd=self.proj, capture_output=True, text=True, check=False)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out[-1500:])
+        self.assertIn("COMPAT_CORE_OK", out, out[-1500:])
+
 
 if __name__ == "__main__":
     unittest.main()

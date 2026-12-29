@@ -33,5 +33,50 @@ class HeaderImports(unittest.TestCase):
         self.assertEqual(tb.header_imports("import Foo.«1102.4662».C\nimport «weird name».B\n"), ["Foo.«1102.4662».C", "«weird name».B"])
 
 
+class CacheKeyIncludesToolchain(unittest.TestCase):
+    def test_changing_lean_toolchain_invalidates_cached_olean(self):
+        import argparse
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            lib = Path(d)
+            (lib / "Foo").mkdir()
+            (lib / "Foo" / "A.lean").write_text("import Init.Core\ndef a : Nat := 1\n")
+            (lib / "lean-toolchain").write_text("leanprover/lean4:v4.34.0-rc2\n")
+            calls = []
+
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                olean = Path(cmd[-1])
+                olean.parent.mkdir(parents=True, exist_ok=True)
+                olean.write_bytes(b"olean-bytes")
+                Path(str(olean) + ".ranges.json").write_text("[]")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            args = argparse.Namespace(
+                lib=str(lib), roots="Foo", cache=str(lib / ".bump-cache"), timeout=5, deadline=0,
+                frugal_fallback="off", frugal_bin="", jobs=1, modules="", own="",
+            )
+            with mock.patch.object(tb, "lake_env", return_value={"LEAN_PATH": ""}), mock.patch.object(tb.subprocess, "run", side_effect=fake_run):
+                b1 = tb.Builder(args)
+                b1.done["Foo.A"].set()
+                b1.build_one("Foo.A")
+                # Persist cache files the way build() / build_one writes them:
+                kf, lf = b1.cache / "Foo.A.key", b1.cache / "Foo.A.log.json"
+                self.assertEqual(len(calls), 1)
+                # Write cache key from first run if build_one wrote it, and verify same toolchain hits cache
+                b2 = tb.Builder(args)
+                b2.build_one("Foo.A")
+                self.assertTrue(b2.status["Foo.A"].get("cached"))
+                self.assertEqual(len(calls), 1)
+                # Switching lean-toolchain must miss cache and rebuild
+                (lib / "lean-toolchain").write_text("leanprover/lean4:v4.38.0-rc2\n")
+                b3 = tb.Builder(args)
+                b3.build_one("Foo.A")
+                self.assertFalse(b3.status["Foo.A"].get("cached", False))
+                self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

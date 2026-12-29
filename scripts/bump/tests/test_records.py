@@ -993,5 +993,48 @@ class ModuleFile(unittest.TestCase):
         self.assertEqual(m.lines[0], "theorem t : True := trivial")
 
 
+class InlinePrefixWithModifiersOrDeclarations(unittest.TestCase):
+    """forbidden-matrix `ExtremalFunction.lean`: `open scoped Classical in noncomputable` / `def col_density …` puts `noncomputable` on the `in` line, where
+    Lean v4.38 starts `declRangeExt` (`[L, L+1]`). Treating that line as standalone glue left `(L+1, L+1)` unranged and pruned out."""
+
+    SRC = (
+        "namespace Toy\n\n"
+        "open scoped Classical in noncomputable\n"
+        "def col_density : Nat := 1\n\n"
+        "open Classical in @[simp]\n"
+        "def simped_val : Nat := 2\n\n"
+        "open Classical in def inline_def : Nat := col_density\n\n"
+        "theorem uses_all : inline_def = 1 := rfl\n\n"
+        "end Toy\n"
+    )
+
+    def test_inline_prefix_modifiers_attrs_and_one_line_decls_are_ranged_blocks(self):
+        records, Module, lib, ln = toy_module(self.SRC)
+        # Lean v4.38 declRangeExt starts at `noncomputable` / `@[simp]` / `def` on the `open … in` line
+        ranges = [
+            (ln("open scoped Classical in noncomputable"), ln("def col_density")),
+            (ln("open Classical in @[simp]"), ln("def simped_val")),
+            (ln("open Classical in def inline_def"),) * 2,
+            (ln("theorem uses_all"),) * 2,
+        ]
+        m = Module(lib, "Toy.B", ranges)
+        self.assertEqual(len(m.blocks), 4)
+        self.assertEqual(m.ranged, set(m.blocks))
+        keep_all = set(m.blocks)
+        pruned_all = m.text(keep_all)
+        self.assertEqual(m.dangling(pruned_all, keep_all), [])
+        self.assertEqual(m.leaks(pruned_all, keep_all), [])
+        # Cutting `col_density` and `inline_def` removes their `open … in` headers cleanly with zero leaks
+        keep_last = {m.blocks[1]}
+        pruned_sub = m.text(keep_last)
+        self.assertNotIn("col_density", pruned_sub)
+        self.assertNotIn("inline_def", pruned_sub)
+        self.assertIn("open Classical in @[simp]\ndef simped_val", pruned_sub)
+        self.assertEqual(m.leaks(pruned_sub, keep_last), [])
+        # Leaving `open scoped Classical in noncomputable` behind with `end Toy` after it is caught as a dangling prefix
+        stray = pruned_sub.replace("end Toy", "open scoped Classical in noncomputable\n\nend Toy")
+        self.assertTrue(any("dangling prefix" in x for x in m.leaks(stray, keep_last)))
+
+
 if __name__ == "__main__":
     unittest.main()

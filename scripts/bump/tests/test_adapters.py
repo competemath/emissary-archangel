@@ -132,5 +132,59 @@ class Physlib(unittest.TestCase):
         self.assertEqual(adapters.adapt_physlib(once), (once, 0))
 
 
+ARCHITECT = """module
+
+public import Mathlib.Tactic
+public import Architect
+import Architect.Basic
+
+blueprint_comment /--
+  Section note with [brackets] and /- nested comment -/ inside.
+-/
+
+@[blueprint
+  "thm:main"
+  (statement := /-- Let $x \\in [0, 1]$. -/)
+  (proof := /-- Trivial. -/)]
+theorem main_thm : True := trivial
+
+@[simp, blueprint "lem:helper", grind]
+lemma helper_lem : 1 = 1 := rfl
+
+attribute [blueprint "post"] helper_lem
+
+-- @[blueprint "commented"] stays
+def str_val : String := "@[blueprint] import Architect"
+"""
+
+
+class LeanArchitect(unittest.TestCase):
+    def test_imports_blueprint_attrs_and_comments_are_stripped_preserving_co_attrs(self):
+        out, n = adapters.adapt_architect(ARCHITECT)
+        self.assertNotIn("public import Architect", out)
+        self.assertNotIn("import Architect.Basic", out)
+        self.assertNotIn("blueprint_comment", out)
+        self.assertNotIn("thm:main", out)
+        self.assertNotIn("attribute [blueprint", out)
+        self.assertIn("theorem main_thm : True := trivial", out)
+        self.assertIn("@[simp, grind]\nlemma helper_lem : 1 = 1 := rfl", out)
+        self.assertIn('-- @[blueprint "commented"] stays', out)
+        self.assertIn('def str_val : String := "@[blueprint] import Architect"', out)
+        self.assertGreaterEqual(n, 6)
+        self.assertEqual(adapters.adapt_architect(out), (out, 0))
+
+    def test_adapt_library_triggers_across_transitive_files_when_architect_is_used(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "Foo").mkdir()
+            (d / "Foo" / "Base.lean").write_text("import Architect\ndef x : Nat := 1\n")
+            (d / "Foo" / "Leaf.lean").write_text('import Foo.Base\n\n@[blueprint "leaf"]\ntheorem t : x = 1 := rfl\n')
+            files, n = adapters.adapt_library("unregistered-architect-lib", d, ["Foo"])
+            self.assertEqual(files, 2)
+            self.assertEqual(n, 2)
+            self.assertNotIn("Architect", (d / "Foo" / "Base.lean").read_text())
+            self.assertNotIn("blueprint", (d / "Foo" / "Leaf.lean").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
