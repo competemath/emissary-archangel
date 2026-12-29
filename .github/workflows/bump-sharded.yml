@@ -65,7 +65,10 @@ jobs:
             *) echo "::error::invalid target_repo: $target_repo"; exit 1 ;;
           esac
           git clone -q --filter=blob:none --no-checkout "https://github.com/$target_repo" tengoku
-          git -C tengoku sparse-checkout set --no-cone $(python3 emissary/scripts/bump/tentative_files.py sparse emissary/sources.json "$KEY")
+          git -C tengoku sparse-checkout set --no-cone $(python3 emissary/scripts/bump/tentative_files.py sparse emissary/sources.json "$KEY") "/data/intake/$KEY/manifest.jsonl"
+          if [ -n "${TENGOKU_REF:-}" ] && [ "$TENGOKU_REF" != "main" ]; then
+            git -C tengoku fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+          fi
           # TENGOKU_REF: a branch of the tree repository that holds the records of a library whose PR is not merged yet (empty: main)
           ref=${TENGOKU_REF:+origin/$TENGOKU_REF}; git -C tengoku checkout -q "${ref:-main}"
       # A library whose parts are in the tree already is cut from the tree (from_tree=true, with parts), or the run stops here: otherwise its parts are numbered from 001 again
@@ -138,6 +141,36 @@ jobs:
               sys.exit(str(e))
           if only:
               print("only_modules:", len(only), "named,", len(wanted), "to judge")
+          elif (os.environ.get("TENGOKU_REF") or "").startswith("evolution") and len(imp) > ps.FAST_ABOVE:
+              import subprocess as _sp
+              r_bm = _sp.run(
+                  ["git", "-C", "../tengoku", "show", f"origin/main:data/intake/{key}/manifest.jsonl"],
+                  capture_output=True, text=True, check=False,
+              )
+              if r_bm.returncode == 0 and r_bm.stdout.strip():
+                  base_mods = set()
+                  for _ln in r_bm.stdout.splitlines():
+                      if not _ln.strip():
+                          continue
+                      _mod = json.loads(_ln).get("module", "")
+                      if isinstance(_mod, str) and _mod.startswith("Tengoku.") and _mod.count(".") >= 2:
+                          base_mods.add(_mod.split(".", 2)[2])
+                  if not base_mods or not (wanted & base_mods):
+                      sys.exit(f"::error::{key}: 0 tentative targets intersect baseline manifest ({len(base_mods)} baseline modules)")
+                  wanted &= base_mods
+                  reach = set()
+                  stack = list(wanted)
+                  while stack:
+                      cur = stack.pop()
+                      if cur in reach:
+                          continue
+                      reach.add(cur)
+                      for dep in imp.get(cur, ()):
+                          if dep not in reach:
+                              stack.append(dep)
+                  imp = {m: [d for d in imp[m] if d in reach] for m in reach}
+                  weight = {m: weight[m] for m in reach}
+                  print(f"evolution giant-repo prune ({key}): {len(wanted)} baseline target modules ({len(imp)} closure modules)")
           k = int(os.environ["SHARDS"] or 0)
           if k <= 0:  # automatic: start from one shard per ~200k lines, then as many as it takes for no shard to build more than ps.MAX_SHARD_LINES (Gate 2 is one lean process: a bigger shard is OOM-killed)
               k, plan = ps.choose_k(imp, weight, wanted, max(1, math.ceil(sum(weight.values()) / 200_000)))
@@ -164,6 +197,26 @@ jobs:
         working-directory: emissary
         env: { MATHLIB: "${{ inputs.mathlib }}", TOOLCHAIN: "${{ inputs.toolchain }}", IMPORTS: "${{ inputs.imports }}", TENGOKU_REF: "${{ inputs.tengoku_ref }}", SWAP_GB: "${{ steps.heavy.outputs.swap_gb }}", BUILD_TIMEOUT_MIN: "${{ steps.heavy.outputs.build_timeout_min }}" }
         run: python3 scripts/bump/plan_inputs.py ../plan/inputs.json
+      - name: Moved Mathlib modules for faithful-import repairs
+        if: ${{ inputs.imports == 'faithful' }}
+        working-directory: emissary
+        env: { GH_TOKEN: "${{ github.token }}", TARGET_MATHLIB: "${{ inputs.mathlib }}" }
+        run: |
+          old_m=$(python3 - <<'PY'
+          import json, os, tomllib
+          if os.path.exists("lib/lake-manifest.json"):
+              pkgs = json.load(open("lib/lake-manifest.json")).get("packages", [])
+              print(next((p.get("rev", "") for p in pkgs if p.get("name") == "mathlib"), ""))
+          elif os.path.exists("lib/lakefile.toml"):
+              reqs = tomllib.load(open("lib/lakefile.toml", "rb")).get("require", [])
+              print(next((r.get("rev", "") for r in reqs if r.get("name") == "mathlib"), ""))
+          PY
+          )
+          if [[ "$old_m" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$TARGET_MATHLIB" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$old_m" != "$TARGET_MATHLIB" ]; then
+            python3 scripts/bump/mine_moves.py "$old_m" "$TARGET_MATHLIB" --out ../plan/moves.json || echo '{"moves":{}}' > ../plan/moves.json
+          else
+            echo '{"moves":{}}' > ../plan/moves.json
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: "plan-${{ inputs.key }}", path: plan, retention-days: 14 }
   shard:

@@ -66,7 +66,8 @@ MIN_OVERRIDE_REASON_CHARS = 20
 DEFAULT_PRESERVATION_FLOOR_BPS = 9999
 SHARDED_THRESHOLD_THEOREMS = 250
 SHARDED_THRESHOLD_MODULES = 25
-MAX_ACTIVE_ORG_JOBS = 12
+MAX_ACTIVE_ORG_JOBS = 14
+SHARDED_JOB_FOOTPRINT = 7
 
 
 def _is_int(v: Any) -> bool:
@@ -1019,7 +1020,25 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
 
     if re_dispatch:
         max_wave = max(1, int(state.get("max_concurrent_bumps") or 1))
-        batch = re_dispatch[:max_wave]
+        avail_jobs = max(0, MAX_ACTIVE_ORG_JOBS - active_jobs)
+        batch: list[dict[str, Any]] = []
+        used_jobs = 0
+        for item in re_dispatch:
+            if len(batch) >= max_wave:
+                break
+            cost = SHARDED_JOB_FOOTPRINT if item.get("workflow") == "bump-sharded.yml" else 1
+            if used_jobs + cost > avail_jobs and not (active_jobs == 0 and not batch):
+                continue
+            batch.append(item)
+            used_jobs += cost
+            if used_jobs >= avail_jobs:
+                break
+        if not batch:
+            return {
+                "action": "WAIT_RUNNER_HEADROOM",
+                "reason": f"insufficient runner headroom ({avail_jobs} free slot(s) for remaining sharded bump(s))",
+                "dispatch": [],
+            }
         return {
             "action": "DISPATCH_BUMPS",
             "reason": f"dispatching {len(batch)} of {len(re_dispatch)} remaining library bump(s) onto {evo_branch}",

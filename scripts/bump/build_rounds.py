@@ -184,7 +184,11 @@ def main() -> None:
     paths = module_paths(lib.resolve(), roots, names)
     extra = [Path("moves.json"), Path("state.json")]
     snap = Path(a.snapshot)
-    Path("moves.json").write_text('{"moves":{}}')
+    plan_moves = Path("../plan/moves.json")
+    if plan_moves.is_file():
+        shutil.copyfile(plan_moves, "moves.json")
+    else:
+        Path("moves.json").write_text('{"moves":{}}')
     own = ["--own", a.own] if a.own else []
     frugal_bin_args = ["--frugal-bin", a.frugal_bin] if a.frugal_bin else []
     py = sys.executable

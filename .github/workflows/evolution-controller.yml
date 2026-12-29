@@ -557,7 +557,7 @@ jobs:
               "independent_check_passed": independent_check_passed,
               "independent_check_in_flight": independent_check_in_flight,
               "promote_pr_open": promote_pr_open,
-              "max_concurrent_bumps": 1,
+              "max_concurrent_bumps": 12,
           }
           Path("evo-out/state.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
           PY
@@ -671,12 +671,24 @@ jobs:
                   "-f", f"tengoku_ref={evo_branch}",
               ]
               if wf == "bump-sharded.yml":
-                  heavy_parts = [f"frugal_fallback={item.get('frugal_fallback', 'auto')}", f"target_branch={evo_branch}"]
+                  heavy_parts = []
+                  if (
+                      int(item.get("baseline_theorems") or 0) >= 2000
+                      or int(item.get("baseline_modules") or 0) >= 250
+                      or key in ("prime-gaps-186", "flt-anthropic")
+                  ):
+                      heavy_parts.extend(["swap_gb=48", "build_timeout_min=150"])
+                  heavy_parts.extend([f"frugal_fallback={item.get('frugal_fallback', 'auto')}", f"target_branch={evo_branch}"])
                   if tg_repo != "competemath/tengoku":
                       heavy_parts.append(f"target_repo={tg_repo}")
                   if item.get("colab_patch_sha256"):
                       heavy_parts.append(f"colab_patch={bump_id}/{key}@{item['colab_patch_sha256']}")
-                  cmd.extend(["-f", f"heavy={';'.join(heavy_parts)}"])
+                  cmd.extend([
+                      "-f", "imports=faithful",
+                      "-f", "dups=true",
+                      "-f", "max_targets=250",
+                      "-f", f"heavy={';'.join(heavy_parts)}",
+                  ])
               else:
                   cmd.extend(["-f", f"frugal_fallback={item.get('frugal_fallback', 'auto')}", "-f", f"target_branch={evo_branch}", "-f", f"tengoku_repo={tg_repo}"])
                   if int(item.get("planned_hops") or 1) > 1:
