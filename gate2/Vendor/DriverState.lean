@@ -10,3 +10,7 @@ initialize importedConstantsRef : IO.Ref (Std.HashMap Name ConstantInfo) ← IO.
 /-- scripts/bump/gate2_batch.py: does a library definition mean now
 what it meant in the original? Decided once per definition per process. -/
 initialize gate2bDefMemo : IO.Ref (Std.HashMap Name (Bool × String)) ← IO.mkRef {}
+
+/-- scripts/bump/gate2_batch.py: does a library inductive/structure (and its
+constructors) have kernel-definitionally-equal types to the original? -/
+initialize gate2bInductMemo : IO.Ref (Std.HashMap Name (Bool × String)) ← IO.mkRef {}

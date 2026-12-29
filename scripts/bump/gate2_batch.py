@@ -70,6 +70,12 @@ def gate2bIsDef : ConstantInfo → Bool
   | .defnInfo _ => true
   | _ => false
 
+def gate2bInductRoot : ConstantInfo → Option Name
+  | .inductInfo i => some i.name
+  | .ctorInfo i => some i.induct
+  | .recInfo i => i.all.head?
+  | _ => none
+
 def gate2bRenamable : ConstantInfo → Bool
   | .defnInfo _ | .axiomInfo _ | .opaqueInfo _ => true
   | _ => false
@@ -130,6 +136,71 @@ def gate2bSameDef (all : Std.HashMap Name ConstantInfo) (c : Name) : CommandElab
   gate2bDefMemo.modify (·.insert c r)
   let (ok, msg) := r
   logInfo m!"GATE2B_DEF {c} result={if ok then msg else "drift"} GATE2B_DEFMSG {if ok then "" else msg} GATE2B_END"
+  return r
+
+/-- Kernel-certified definitional equality for a library inductive/structure `c` and all of its constructors:
+verifies identical universe arity, parameter/index counts, constructor names/indices/field counts, and proves via
+`Lean.addDecl` (`Eq.refl`) that the inductive's type and every constructor's type are definitionally equal to the
+original export's (allowing refactored Mathlib instance-projection paths like `Field -> CommSemiring` while rejecting
+any structural or field-type change). -/
+def gate2bSameInductCore (all : Std.HashMap Name ConstantInfo) (c : Name) : CommandElabM (Bool × String) := do
+  let env ← getEnv
+  let some (.inductInfo oldIv) := all[c]? | return (false, "not an inductive in the export")
+  let some (.inductInfo newIv) := env.find? c | return (false, "not a native inductive")
+  if oldIv.levelParams.length != newIv.levelParams.length then return (false, "universe parameter count differs")
+  if oldIv.ctors != newIv.ctors || oldIv.numParams != newIv.numParams || oldIv.numIndices != newIv.numIndices then
+    return (false, "inductive shape or constructors differ")
+  let lvls := newIv.levelParams.map Level.param
+  let inst (lp : List Name) (e : Expr) : Expr :=
+    canonPrivate (stripMData (e.instantiateLevelParams lp lvls))
+  let mut allEqv := (inst oldIv.levelParams oldIv.type).eqv (canonPrivate (stripMData newIv.type))
+  for ctor in oldIv.ctors do
+    match all[ctor]?, env.find? ctor with
+    | some (.ctorInfo oc), some (.ctorInfo nc) =>
+      if oc.induct != nc.induct || oc.cidx != nc.cidx || oc.numFields != nc.numFields || oc.levelParams.length != newIv.levelParams.length then
+        return (false, s!"constructor {ctor} metadata differs")
+      if !((inst oc.levelParams oc.type).eqv (canonPrivate (stripMData nc.type))) then
+        allEqv := false
+    | _, _ => return (false, s!"missing constructor {ctor}")
+  if allEqv then return (true, "identical")
+  let closure := statementReach all (c :: oldIv.ctors)
+  let mut own : NameSet := {}
+  for (n, ci) in closure.toList do
+    if (env.find? n).isSome && gate2bRenamable ci then own := own.insert n
+  let mut copies : Std.HashMap Name ConstantInfo := {}
+  for (n, ci) in closure.toList do
+    if own.contains n then copies := copies.insert (gate2bCopyName n) (gate2bRenameCi own ci)
+  withoutModifyingEnv do
+    try
+      liftCoreM (TengokuImport.replayIntoCoreEnv copies)
+      let checkTypeEq (tag : Name) (oldTy newTy : Expr) : CommandElabM (Option String) := do
+        let r ← liftTermElabM <| observing do
+          let u ← Meta.getLevel newTy
+          Lean.addDecl (Declaration.thmDecl {
+            name := tag
+            levelParams := newIv.levelParams
+            type := mkApp3 (mkConst ``Eq [u.succ]) (Expr.sort u) oldTy newTy
+            value := mkApp2 (mkConst ``Eq.refl [u.succ]) (Expr.sort u) newTy
+          })
+        match r with
+        | .ok _ => return none
+        | .error e => return some s!"{(← e.toMessageData.toString).take 240}"
+      let oldIndTy := gate2bRename own (oldIv.type.instantiateLevelParams oldIv.levelParams lvls)
+      if let some err ← checkTypeEq (Name.mkStr c "_gate2b_ind_tyeq") oldIndTy newIv.type then
+        return (false, s!"inductive type not defeq: {err}")
+      for ctor in oldIv.ctors do
+        let some (.ctorInfo oc) := all[ctor]? | return (false, s!"missing old ctor {ctor}")
+        let some (.ctorInfo nc) := env.find? ctor | return (false, s!"missing new ctor {ctor}")
+        let oldCtorTy := gate2bRename own (oc.type.instantiateLevelParams oc.levelParams lvls)
+        if let some err ← checkTypeEq (Name.mkStr ctor "_gate2b_ctor_tyeq") oldCtorTy nc.type then
+          return (false, s!"constructor {ctor} type not defeq: {err}")
+      return (true, "defeq")
+    catch e => return (false, s!"replay failed: {(← e.toMessageData.toString).take 240}")
+
+def gate2bSameInduct (all : Std.HashMap Name ConstantInfo) (c : Name) : CommandElabM (Bool × String) := do
+  if let some r := (← gate2bInductMemo.get)[c]? then return r
+  let r ← gate2bSameInductCore all c
+  gate2bInductMemo.modify (·.insert c r)
   return r
 
 
@@ -194,6 +265,7 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
       boundary := boundary.erase oldN
       let mut collisions : List String := []
       let mut defsToCheck : List Name := []
+      let mut inductsToCheck : List Name := []
       let mut firstDiff : MessageData := m!""
       for c in boundary.toList do
         match all[c]?, env.find? c with
@@ -202,8 +274,16 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
           if gate2bIsDef ci && gate2bIsDef native then
             defsToCheck := c :: defsToCheck
           else if !(tengokuCompatible false true ci native) then
-            if collisions.isEmpty then firstDiff := m!"{c}: kinds old={gate2bKind ci} new={gate2bKind native}; old type = {ci.type} || new type = {native.type}"
-            collisions := s!"{c}" :: collisions
+            match gate2bInductRoot ci, gate2bInductRoot native with
+            | some r1, some r2 =>
+              if r1 == r2 && gate2bKind ci == gate2bKind native then
+                if !inductsToCheck.contains r1 then inductsToCheck := r1 :: inductsToCheck
+              else
+                if collisions.isEmpty then firstDiff := m!"{c}: kinds old={gate2bKind ci} new={gate2bKind native}; old type = {ci.type} || new type = {native.type}"
+                collisions := s!"{c}" :: collisions
+            | _, _ =>
+              if collisions.isEmpty then firstDiff := m!"{c}: kinds old={gate2bKind ci} new={gate2bKind native}; old type = {ci.type} || new type = {native.type}"
+              collisions := s!"{c}" :: collisions
         | _, _ => pure ()
       if !collisions.isEmpty then
         logInfo m!"GATE2B_FAIL old={oldN} new={newN} reason=name_collision names={String.intercalate "," collisions} GATE2B_DIFF {firstDiff} GATE2B_END"
@@ -213,6 +293,11 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
         let mut why : String := ""
         for c in defsToCheck do
           let (ok, msg) ← gate2bSameDef all c
+          if !ok then
+            if drift.isEmpty then why := s!"{c}: {msg}"
+            drift := s!"{c}" :: drift
+        for c in inductsToCheck do
+          let (ok, msg) ← gate2bSameInduct all c
           if !ok then
             if drift.isEmpty then why := s!"{c}: {msg}"
             drift := s!"{c}" :: drift

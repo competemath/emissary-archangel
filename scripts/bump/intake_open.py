@@ -29,10 +29,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from open_intake_pr import pascal, target_env  # noqa: E402
+from open_intake_pr import choose_free_gap, occupied_gaps_of_line, pascal, target_env, with_import  # noqa: E402
 
 FACTORY = "competemath/emissary-archangel"
 TARGET = "competemath/tengoku"
+ALLOWED_TARGETS = ("competemath/tengoku", "competemath/tengoku-sandbox")
+SAFE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_API_PATH_RE = re.compile(r"^repos/competemath/(?:tengoku|tengoku-sandbox)/[^\x00-\x20\\]{1,400}$")
+TRANSIENT_API_ERR = re.compile(r"HTTP 5\d\d|timed out|timeout|connection reset|EOF|unexpected end of JSON input", re.I)
+IDEMPOTENT_GIT_WRITE = re.compile(r"/git/(?:blobs|trees)$")
 BRANCH = re.compile(
     r"^intake/(?:(?P<evo>v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)/)?(?P<key>[^/]+)-(?P<run>\d{9,})(?:-part-(?P<part>\d+))?$"
 )
@@ -219,6 +225,167 @@ class Gh:
             return False
         raise RuntimeError(f"gh api releases/tags/cache-latest-evo-{evo_id}: {r.stderr.strip()[:300]}")
 
+    def _safe_target(self) -> str:
+        for allowed in ALLOWED_TARGETS:
+            if self.target == allowed:
+                return allowed
+        raise ValueError(f"unsupported target repository: {self.target!r}")
+
+    def target_api(self, method: str, path: str, body: dict | None = None):
+        if method not in ("GET", "POST", "PATCH") or not SAFE_API_PATH_RE.fullmatch(path) or ".." in path.split("/"):
+            raise ValueError(f"refused API path: {method} {path[:120]}")
+        cmd = ["gh", "api", "-X", method, path]
+        if body is not None:
+            cmd += ["--input", "-"]
+        payload = json.dumps(body) if body is not None else None
+        repeatable = method == "GET" or (method == "POST" and IDEMPOTENT_GIT_WRITE.search(path) is not None)
+        attempts = 4 if repeatable else 1
+        r: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(attempts):
+            r = subprocess.run(cmd, input=payload, capture_output=True, text=True, env=self._target_env(), check=False)
+            if r.returncode == 0 or not TRANSIENT_API_ERR.search(r.stderr or "") or attempt == attempts - 1:
+                break
+            time.sleep(2**attempt)
+        assert r is not None
+        if r.returncode != 0:
+            raise RuntimeError(f"gh api {method} {path}: {(r.stderr or '').strip()[:300]}")
+        return json.loads(r.stdout) if (r.stdout or "").strip() else {}
+
+    def open_pr_states(self) -> list[dict]:
+        tgt = self._safe_target()
+        return self.json(
+            "pr", "list", "-R", tgt, "--base", self.base_branch, "--state", "open", "--limit", "200",
+            "--json", "number,headRefName,headRefOid,mergeable,mergeStateStatus,autoMergeRequest,labels",
+            for_target=True,
+        )
+
+    def base_all_lean_state(self) -> dict:
+        tgt = self._safe_target()
+        if self.base_branch != MAIN and not EVO_BRANCH_RE.fullmatch(self.base_branch):
+            raise ValueError(f"invalid base_branch: {self.base_branch!r}")
+        ref_doc = self.target_api("GET", f"repos/{tgt}/git/ref/heads/{self.base_branch}")
+        base_sha = str(((ref_doc.get("object") or {}).get("sha")) or "")
+        if not SHA40_RE.fullmatch(base_sha):
+            raise RuntimeError(f"could not resolve {tgt}:{self.base_branch} commit SHA")
+        commit_doc = self.target_api("GET", f"repos/{tgt}/git/commits/{base_sha}")
+        base_tree_sha = str(((commit_doc.get("tree") or {}).get("sha")) or "")
+        if not SHA40_RE.fullmatch(base_tree_sha):
+            raise RuntimeError(f"could not resolve {tgt}@{base_sha[:10]} tree SHA")
+        all_doc = self.target_api("GET", f"repos/{tgt}/contents/Tengoku/All.lean?ref={base_sha}")
+        all_text = base64.b64decode(all_doc.get("content", "")).decode("utf-8")
+        return {"base_sha": base_sha, "base_tree_sha": base_tree_sha, "all_text": all_text}
+
+    def pr_all_lean_text(self, head_sha: str) -> str:
+        tgt = self._safe_target()
+        if not SHA40_RE.fullmatch(head_sha):
+            raise ValueError(f"invalid head_sha: {head_sha!r}")
+        doc = self.target_api("GET", f"repos/{tgt}/contents/Tengoku/All.lean?ref={head_sha}")
+        return base64.b64decode(doc.get("content", "")).decode("utf-8")
+
+    def arm_auto_merge(self, pr_number: int) -> bool:
+        tgt = self._safe_target()
+        num = int(pr_number)
+        if num < 1:
+            return False
+        r = self.run("pr", "merge", str(num), "-R", tgt, "--auto", "--merge", env=self._target_env())
+        return r.returncode == 0
+
+    def heal_all_lean_conflict(
+        self,
+        *,
+        pr_number: int,
+        key: str,
+        head_ref: str,
+        head_sha: str,
+        base_state: dict,
+        gap: int,
+        evo_tag: str | None = None,
+        auto_merge: bool = False,
+    ) -> str:
+        """Resolve a Tengoku/All.lean merge conflict on an open first-part intake PR via the Git Data API,
+        preserving every isnad-tagged module blob SHA and fast-forwarding the PR branch (`force: False`)."""
+        tgt = self._safe_target()
+        num = int(pr_number)
+        g = int(gap)
+        if num < 1 or g < 0 or not SAFE_KEY_RE.fullmatch(key):
+            raise ValueError(f"invalid heal parameters: pr={num}, key={key!r}, gap={g}")
+        if not BRANCH.fullmatch(head_ref) or ".." in head_ref.split("/"):
+            raise ValueError(f"refused non-intake head_ref: {head_ref!r}")
+        if not (SHA40_RE.fullmatch(head_sha) and SHA40_RE.fullmatch(base_state["base_sha"]) and SHA40_RE.fullmatch(base_state["base_tree_sha"])):
+            raise ValueError("invalid commit or tree SHA in heal_all_lean_conflict")
+        if self.base_branch == "evolution":
+            live_evo = self.evolution_bump_id()
+            if evo_tag and live_evo != evo_tag:
+                raise RuntimeError(f"{tgt} (evolution) lean-toolchain moved to {live_evo!r}, expected {evo_tag!r}")
+        ns = pascal(key)
+        if self.exists(f"Tengoku/{ns}") or self.exists(f"Tengoku/{ns}.lean") or self.exists(f"data/intake/{key}/manifest.jsonl"):
+            raise RuntimeError(f"{tgt} ({self.base_branch}) already contains {key}; refusing conflict heal")
+        info = self.target_api("GET", f"repos/{tgt}/pulls/{num}")
+        if info.get("state") != "open":
+            raise RuntimeError(f"PR #{num} is no longer open")
+        head_info = info.get("head") or {}
+        if head_info.get("sha") != head_sha or head_info.get("ref") != head_ref:
+            raise RuntimeError(f"PR #{num} head moved from {head_sha[:10]} to {str(head_info.get('sha'))[:10]}")
+        if ((head_info.get("repo") or {}).get("full_name")) != tgt or ((info.get("base") or {}).get("ref")) != self.base_branch:
+            raise RuntimeError(f"PR #{num} repo/base mismatch")
+        allowed_exact = {f"Tengoku/{ns}.lean", f"data/intake/{key}/manifest.jsonl", f"data/intake/{key}/report.json"}
+        mod_prefix = f"Tengoku/{ns}/"
+        added_blobs: list[tuple[str, str]] = []
+        saw_all_lean = False
+        page = 1
+        while True:
+            if page > 10:
+                raise RuntimeError(f"PR #{num} exceeds 1000 files; refusing conflict heal")
+            rows = self.target_api("GET", f"repos/{tgt}/pulls/{num}/files?per_page=100&page={page}")
+            if not isinstance(rows, list):
+                raise RuntimeError(f"PR #{num} files response is not a list")
+            for row in rows:
+                fn = str(row.get("filename") or "")
+                st = str(row.get("status") or "")
+                bsha = str(row.get("sha") or "")
+                if not fn or ".." in fn.split("/") or fn.startswith("/"):
+                    raise RuntimeError(f"PR #{num} has unsafe path {fn!r}")
+                if fn == "Tengoku/All.lean":
+                    if st != "modified":
+                        raise RuntimeError(f"PR #{num} Tengoku/All.lean has unexpected status {st!r}")
+                    saw_all_lean = True
+                    continue
+                is_mod = fn.startswith(mod_prefix) and fn.endswith(".lean")
+                if st != "added" or not SHA40_RE.fullmatch(bsha) or not (fn in allowed_exact or is_mod):
+                    raise RuntimeError(f"PR #{num} touches unexpected file {fn!r} (status={st!r})")
+                added_blobs.append((fn, bsha))
+            if len(rows) < 100:
+                break
+            page += 1
+        if not saw_all_lean or not added_blobs:
+            raise RuntimeError(f"PR #{num} is not a standard first-part intake diff")
+        new_all = with_import(base_state["all_text"], f"import Tengoku.{ns}", gap=g)
+        all_blob = self.target_api(
+            "POST",
+            f"repos/{tgt}/git/blobs",
+            {"content": base64.b64encode(new_all.encode("utf-8")).decode(), "encoding": "base64"},
+        )
+        tree_entries = [{"path": "Tengoku/All.lean", "mode": "100644", "type": "blob", "sha": all_blob["sha"]}]
+        for fn, bsha in sorted(added_blobs):
+            tree_entries.append({"path": fn, "mode": "100644", "type": "blob", "sha": bsha})
+        new_tree = self.target_api("POST", f"repos/{tgt}/git/trees", {"base_tree": base_state["base_tree_sha"], "tree": tree_entries})
+        bot_name = os.environ.get("BOT_NAME") or "tengoku-intake[bot]"
+        bot_email = os.environ.get("BOT_EMAIL") or "tengoku-intake[bot]@users.noreply.github.com"
+        who = {"name": bot_name, "email": bot_email}
+        msg = (
+            f"intake: rebase {key} Tengoku/All.lean onto {self.base_branch} (gap {g})\n\n"
+            f"Signed-off-by: {bot_name} <{bot_email}>\n"
+        )
+        commit = self.target_api(
+            "POST",
+            f"repos/{tgt}/git/commits",
+            {"message": msg, "tree": new_tree["sha"], "parents": [head_sha, base_state["base_sha"]], "author": who, "committer": who},
+        )
+        self.target_api("PATCH", f"repos/{tgt}/git/refs/heads/{head_ref}", {"sha": commit["sha"], "force": False})
+        if auto_merge:
+            self.arm_auto_merge(num)
+        return str(commit["sha"])
+
 
 def open_pr(
     target: str,
@@ -236,6 +403,8 @@ def open_pr(
         cmd += ["--evo-tag", evo_tag]
     if act["depends_on"]:
         cmd += ["--depends-on", act["depends_on"]]
+    if act.get("gap") is not None:
+        cmd += ["--gap", str(int(act["gap"]))]
     env = None
     if auto_merge and (act["depends_on"] or auto_first):  # a first part only when the lane says so: LANE_AUTOMERGE_FIRST
         cmd += ["--auto-merge"]
@@ -255,6 +424,80 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
             print(f"evolution cache cache-latest-evo-{evo_id} is not published yet on {a.target}; deferring PR opening until build.yml completes")
             return {"opened": [], "skipped": {"*": f"waiting for cache-latest-evo-{evo_id}"}, "failed": []}
     by_key = parse_prs(gh.prs(), base_branch=base_br, evo_tag=evo_tag)
+    occupied_gaps: set[int] = set()
+    num_all_imports: int | None = None
+    healed: list[str] = []
+    open_states_fn = getattr(gh, "open_pr_states", None)
+    base_all_fn = getattr(gh, "base_all_lean_state", None)
+    if callable(open_states_fn) and callable(base_all_fn):
+        want_evo = resolve_evo_id(base_br, evo_tag)
+        open_rows = open_states_fn()
+        if not a.dry_run and any(
+            (m := BRANCH.match(str(r.get("headRefName") or "")))
+            and m["evo"] == want_evo
+            and int(m["part"] or 1) == 1
+            and r.get("mergeable") == "UNKNOWN"
+            for r in open_rows
+        ):
+            sleep(5)
+            open_rows = open_states_fn()
+        base_state = base_all_fn()
+        num_all_imports = sum(1 for ln in base_state["all_text"].split("\n") if ln.startswith("import "))
+        conflicting: list[tuple[int, str, str, str]] = []
+        for r in sorted(open_rows, key=lambda x: int(x.get("number") or 0)):
+            m = BRANCH.match(str(r.get("headRefName") or ""))
+            if not m or m["evo"] != want_evo:
+                continue
+            labels = {str(lb.get("name") or "") for lb in (r.get("labels") or []) if isinstance(lb, dict)}
+            if "ejected" in labels:
+                continue
+            num = int(r["number"])
+            k = m["key"]
+            part_no = int(m["part"] or 1)
+            hsha = str(r.get("headRefOid") or "")
+            mergeable = str(r.get("mergeable") or "")
+            mstatus = str(r.get("mergeStateStatus") or "")
+            if part_no == 1 and (mergeable == "CONFLICTING" or mstatus == "DIRTY"):
+                conflicting.append((num, k, str(r["headRefName"]), hsha))
+                continue
+            if part_no == 1 and SHA40_RE.fullmatch(hsha) and callable(getattr(gh, "pr_all_lean_text", None)):
+                try:
+                    pr_all = gh.pr_all_lean_text(hsha)
+                    occupied_gaps |= occupied_gaps_of_line(base_state["all_text"], pr_all, f"import Tengoku.{pascal(k)}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"warning: could not inspect All.lean gap for open PR #{num} ({k}): {exc}")
+            should_arm = a.auto_merge and (part_no > 1 or a.auto_merge_first)
+            if not a.dry_run and should_arm and not r.get("autoMergeRequest") and mergeable == "MERGEABLE":
+                if callable(getattr(gh, "arm_auto_merge", None)) and gh.arm_auto_merge(num):
+                    print(f"re-armed auto-merge on open PR #{num} ({k} part {part_no})")
+        for num, k, href, hsha in conflicting:
+            if a.keys and k not in set(a.keys.split()):
+                continue
+            g = choose_free_gap(f"import Tengoku.{pascal(k)}", num_all_imports, occupied_gaps)
+            if g is None:
+                print(f"deferring All.lean conflict heal for PR #{num} ({k}): all non-adjacent gaps occupied on {base_br}")
+                break
+            if a.dry_run:
+                print(f"DRY-HEAL #{num} ({k}) -> gap {g}")
+                occupied_gaps.add(g)
+                healed.append(k)
+                continue
+            try:
+                new_sha = gh.heal_all_lean_conflict(
+                    pr_number=num,
+                    key=k,
+                    head_ref=href,
+                    head_sha=hsha,
+                    base_state=base_state,
+                    gap=g,
+                    evo_tag=evo_tag,
+                    auto_merge=(a.auto_merge and a.auto_merge_first),
+                )
+                print(f"healed All.lean conflict on PR #{num} ({k}) -> gap {g} ({new_sha[:10]})")
+                occupied_gaps.add(g)
+                healed.append(k)
+            except Exception as exc:  # noqa: BLE001
+                print(f"warning: failed to heal All.lean conflict on PR #{num} ({k}): {exc}")
     open_now = sum(1 for ps in by_key.values() for p in ps if p.state == "OPEN")
     room = budget(open_now, gh.opened_since(now - timedelta(hours=24)), a.max_open, a.daily_cap, a.per_tick)
     print(f"open intake/extend PRs: {open_now}; this tick opens at most {room} (max-open {a.max_open}, daily cap {a.daily_cap}, per tick {a.per_tick})")
@@ -273,9 +516,18 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
             skipped[key] = str(what)
             continue
         assert isinstance(what, dict)
+        chosen_gap: int | None = None
+        if num_all_imports is not None and not what["depends_on"]:
+            chosen_gap = choose_free_gap(f"import Tengoku.{pascal(key)}", num_all_imports, occupied_gaps)
+            if chosen_gap is None:
+                skipped[key] = "waiting for free non-adjacent gap in Tengoku/All.lean"
+                continue
+            what = {**what, "gap": chosen_gap}
         line = f"{key} part {what['part']} from run {what['run']}" + (f" (after {what['depends_on']})" if what["depends_on"] else "")
         if a.dry_run:
             print("DRY", line)
+            if chosen_gap is not None:
+                occupied_gaps.add(chosen_gap)
             opened.append(key)
             continue
         base_br = getattr(a, "base_branch", MAIN) or MAIN
@@ -288,6 +540,8 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
         tail = (r.stdout.strip().splitlines() or [""])[-1]
         if r.returncode == 0:
             print("opened", line, "->", tail)
+            if chosen_gap is not None:
+                occupied_gaps.add(chosen_gap)
             opened.append(key)
             if len(opened) < room:
                 sleep(a.pace)

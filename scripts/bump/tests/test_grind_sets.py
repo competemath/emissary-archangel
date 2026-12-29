@@ -140,13 +140,14 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(set(changes), {"L.Attrs", "L.A", "L.B"})
 
     def test_inert_lines(self):
-        t = "import L.X\n\n#adaptation_note /-- after the bump -/\nset_option linter.unusedVariables false\nset_option linter.style.longLine false in\ntheorem t : True := by\n  #adaptation_note /-- x -/\n  trivial\n-- set_option linter.foo false (a comment stays)\n"
+        t = "import L.X\n\n#adaptation_note /-- after the bump -/\nset_option linter.unusedVariables false\nset_option quotPrecheck false\nset_option linter.style.longLine false in\ntheorem t : True := by\n  #adaptation_note /-- x -/\n  trivial\n-- set_option linter.foo false (a comment stays)\n"
         new, n = gs.strip_inert_lines(t)
-        self.assertEqual(n, 4)
+        self.assertEqual(n, 5)
         self.assertNotIn("adaptation_note", new.split("--")[0] if False else new.replace("-- set_option linter.foo false (a comment stays)", ""))
         self.assertIn("theorem t : True := by", new)
         self.assertIn("-- set_option linter.foo false (a comment stays)", new)
         self.assertNotIn("linter.unusedVariables", new)
+        self.assertNotIn("quotPrecheck", new)
         self.assertNotIn("linter.style.longLine", new)
 
     def test_the_guard_keeps_a_module_whose_text_would_change_elsewhere(self):

@@ -149,6 +149,22 @@ class WithImport(unittest.TestCase):
         git("merge", "-q", "--no-edit", "two")  # raises on a conflict
         self.assertEqual((d / "All.lean").read_text().count("import Tengoku."), 10)
 
+    def test_choose_free_gap_packs_non_adjacent_gaps_on_small_all_lean(self):
+        base = "import Tengoku.Seed\nimport Tengoku.EquationalTheories\nimport Tengoku.Fagin\nimport Tengoku.Qrcp\nimport Tengoku.CharSet\n"
+        occ: set[int] = set()
+        picked = []
+        for name in ("LibA", "LibB", "LibC", "LibD"):
+            g = op.choose_free_gap(f"import Tengoku.{name}", 5, occ)
+            if g is not None:
+                occ.add(g)
+                picked.append(g)
+        self.assertEqual(len(picked), 3)
+        for i, a in enumerate(picked):
+            for b in picked[i + 1 :]:
+                self.assertGreaterEqual(abs(a - b), 2)
+        pr_text = op.with_import(base, "import Tengoku.LibA", gap=picked[0])
+        self.assertEqual(op.occupied_gaps_of_line(base, pr_text, "import Tengoku.LibA"), {picked[0]})
+
 
 class RefuseEmpty(unittest.TestCase):
     def test_a_bundle_with_no_verified_theorem_is_refused_and_says_so(self):

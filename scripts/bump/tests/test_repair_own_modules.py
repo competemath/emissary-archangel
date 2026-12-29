@@ -100,6 +100,34 @@ class RepairOwnModules(unittest.TestCase):
         self.assertNotIn("Outside", gone.read_text())
         self.assertIn("import P2M.Util\n", gone.read_text())
 
+    def test_v438_expired_deprecations_and_unhandled_zero_alternatives(self):
+        mod = self.lib / "Theorems" / "V438Fix.lean"
+        mod.write_text(
+            "import Mathlib\n\n"
+            "theorem tp (z : M) : P z := by\n"
+            "  induction z with\n"
+            "  | zero =>\n"
+            "    simp\n"
+            "  | tmul x y => simp [Polynomial.finset_sum_coeff]\n"
+            "  | add x y hx hy => simp [hx, hy]\n",
+            encoding="utf-8",
+        )
+        log = (
+            "error: Theorems/V438Fix.lean:5:2: Invalid alternative name `zero`: There are no unhandled alternatives\n"
+            "error: Theorems/V438Fix.lean:7:22: Unknown constant `Polynomial.finset_sum_coeff`\n"
+        )
+        nz, zfiles = engine.fix_unhandled_zero_alternatives(self.lib, log)
+        ne, efiles = engine.fix_expired_deprecations(
+            self.lib,
+            "error: Theorems/V438Fix.lean:5:22: Unknown constant `Polynomial.finset_sum_coeff`\n",
+        )
+        self.assertEqual((nz, zfiles), (1, 1))
+        self.assertEqual((ne, efiles), (1, 1))
+        after = mod.read_text(encoding="utf-8")
+        self.assertNotIn("| zero =>", after)
+        self.assertIn("| tmul x y => simp [Polynomial.finsetSum_coeff]", after)
+        self.assertIn("| add x y hx hy => simp [hx, hy]", after)
+
 
 if __name__ == "__main__":
     unittest.main()

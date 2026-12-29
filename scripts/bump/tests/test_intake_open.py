@@ -395,6 +395,96 @@ class OpenPrCommand(unittest.TestCase):
         self.assertEqual(res_ready["opened"], ["alpha"])
         self.assertEqual(opened_calls, [("alpha", "evolution", "v4.38.0-rc2")])
 
+    def test_conflicting_first_parts_are_healed_and_gaps_spaced_apart(self):
+        base_all = "import Tengoku.Seed\nimport Tengoku.EquationalTheories\nimport Tengoku.Fagin\nimport Tengoku.Qrcp\nimport Tengoku.CharSet\n"
+
+        class HealGh(FakeGh):
+            def __init__(self):
+                super().__init__(
+                    prs=rows(
+                        (101, "OPEN", "intake/v4.38.0-rc2/alpha-100000001-part-001", "intake: alpha part 1 of 1"),
+                        (102, "OPEN", "intake/v4.38.0-rc2/beta-100000002-part-001", "intake: beta part 1 of 1"),
+                        (103, "MERGED", "intake/v4.38.0-rc2/giant-100000003-part-001", "intake: giant part 1 of 2"),
+                    ),
+                    runs=[
+                        {
+                            "databaseId": 100000003,
+                            "displayTitle": "bump-sharded giant [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "databaseId": 100000004,
+                            "displayTitle": "bump gamma [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "databaseId": 100000005,
+                            "displayTitle": "bump delta [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                    ],
+                )
+                self.heals = []
+
+            def evolution_bump_id(self):
+                return "v4.38.0-rc2"
+
+            def evolution_cache_ready(self, evo_id: str) -> bool:
+                return True
+
+            def open_pr_states(self):
+                return [
+                    {
+                        "number": 101,
+                        "headRefName": "intake/v4.38.0-rc2/alpha-100000001-part-001",
+                        "headRefOid": "a" * 40,
+                        "mergeable": "CONFLICTING",
+                        "mergeStateStatus": "DIRTY",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                    {
+                        "number": 102,
+                        "headRefName": "intake/v4.38.0-rc2/beta-100000002-part-001",
+                        "headRefOid": "b" * 40,
+                        "mergeable": "CONFLICTING",
+                        "mergeStateStatus": "DIRTY",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                ]
+
+            def base_all_lean_state(self):
+                return {"base_sha": "c" * 40, "base_tree_sha": "d" * 40, "all_text": base_all}
+
+            def heal_all_lean_conflict(self, **kw):
+                self.heals.append((kw["pr_number"], kw["key"], kw["gap"], kw["auto_merge"]))
+                return "e" * 40
+
+        gh = HealGh()
+        opened_acts = []
+
+        def opener(target, key, act, auto_merge, auto_first=False, base_branch="main", evo_tag=None):
+            opened_acts.append((key, act))
+            return subprocess.CompletedProcess([], 0, stdout="https://x/pull/200", stderr="")
+
+        res = io.tick(args(base_branch="evolution", auto_merge=True, auto_merge_first=True), gh, opener=opener, sleep=lambda s: None, now=NOW)
+        self.assertEqual([h[1] for h in gh.heals], ["alpha", "beta"])
+        # 5 imports -> max 3 non-adjacent gaps (0, 2, 4): alpha + beta take 2 gaps, gamma takes the 3rd, delta is deferred, while extend PR giant part 2 still opens!
+        self.assertEqual(res["opened"], ["giant", "gamma"])
+        self.assertIn("non-adjacent gap", res["skipped"].get("delta", ""))
+        all_gaps = [h[2] for h in gh.heals] + [act["gap"] for k, act in opened_acts if k == "gamma"]
+        self.assertEqual(len(all_gaps), 3)
+        for i, g1 in enumerate(all_gaps):
+            for g2 in all_gaps[i + 1 :]:
+                self.assertGreaterEqual(abs(g1 - g2), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

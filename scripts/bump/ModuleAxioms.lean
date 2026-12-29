@@ -34,19 +34,69 @@ def listModuleName (s : String) : Name := Id.run do
 
 def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
+private def pushUnique (acc : Array Name) (a : Name) : Array Name :=
+  if acc.contains a then acc else acc.push a
+
+partial def collectNonStdAxioms (env : Environment) (active : NameSet) (n : Name) :
+    StateM (Std.HashMap Name (Array Name)) (Array Name × Bool) := do
+  if let some cached := (← get)[n]? then
+    return (cached, false)
+  if active.contains n then
+    return (#[], true)
+  let active' := active.insert n
+  let stepExpr (e : Expr) (st : Array Name × Bool) :
+      StateM (Std.HashMap Name (Array Name)) (Array Name × Bool) := do
+    let mut (out, cyc) := st
+    for c in e.getUsedConstants do
+      let (sub, subCyc) ← collectNonStdAxioms env active' c
+      cyc := cyc || subCyc
+      for a in sub do
+        out := pushUnique out a
+    return (out, cyc)
+  let (res, hitActive) ← match env.find? n with
+    | none => pure (#[], false)
+    | some (.axiomInfo _) =>
+      pure (if allowed.contains n then #[] else #[n], false)
+    | some (.quotInfo _) => pure (#[], false)
+    | some (.defnInfo v) => do
+      let st ← stepExpr v.type (#[], false)
+      stepExpr v.value st
+    | some (.thmInfo v) => do
+      let st ← stepExpr v.type (#[], false)
+      stepExpr v.value st
+    | some (.opaqueInfo v) => do
+      let st ← stepExpr v.type (#[], false)
+      stepExpr v.value st
+    | some (.ctorInfo v) =>
+      stepExpr v.type (#[], false)
+    | some (.recInfo v) =>
+      stepExpr v.type (#[], false)
+    | some (.inductInfo v) => do
+      let mut (out, cyc) ← stepExpr v.type (#[], false)
+      for ctor in v.ctors do
+        let (sub, subCyc) ← collectNonStdAxioms env active' ctor
+        cyc := cyc || subCyc
+        for a in sub do
+          out := pushUnique out a
+      pure (out, cyc)
+  if !hitActive then
+    modify (·.insert n res)
+  return (res, hitActive)
+
 def check (mods : NameSet) : CoreM UInt32 := do
   let env ← getEnv
   let moduleNames := env.header.moduleNames
   let mut bad := 0
   let mut checked := 0
+  let mut memo : Std.HashMap Name (Array Name) := {}
   for (n, _) in env.constants.toList do
     let some idx := env.getModuleIdxFor? n | continue
     let some m := moduleNames[idx.toNat]? | continue
     if !mods.contains m then continue
     if n.isInternal || n.hasMacroScopes then continue
-    let axioms ← collectAxioms n
+    let ((extra, _), memo') := (collectNonStdAxioms env {} n).run memo
+    memo := memo'
     checked := checked + 1
-    let extra := axioms.filter (!allowed.contains ·)
     if !extra.isEmpty then
       bad := bad + 1
       IO.println s!"AXIOM\t{m}\t{n}\t{" ".intercalate (extra.toList.map toString)}"
@@ -62,7 +112,7 @@ unsafe def main (argv : List String) : IO UInt32 := do
   let [file] := argv | IO.eprintln "usage: ModuleAxioms.lean <modules.txt>"; return 2
   let names := ((← IO.FS.lines file).toList.map trimWs).filter (· != "") |>.map listModuleName
   initSearchPath (← findSysroot)
-  let env ← importModules (names.toArray.map fun m => { module := m }) {} (trustLevel := 0) (loadExts := true)
+  let env ← importModules (names.toArray.map fun m => { module := m }) {} (trustLevel := 0) (loadExts := false)
   let ctx : Core.Context := { fileName := "<ModuleAxioms>", fileMap := default, maxHeartbeats := 0 }
   let (code, _) ← (check (names.foldl (fun s m => s.insert m) {})).toIO ctx { env }
   return code
