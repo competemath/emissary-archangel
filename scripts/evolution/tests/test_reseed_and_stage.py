@@ -475,7 +475,9 @@ class TestStageFromTengoku(unittest.TestCase):
                 (out / "lakefile.toml").read_text(encoding="utf-8"),
             )
 
-            # Simulate seeded `evolution` branch where prior intake bundles were cleared while `main` still holds them
+            # Simulate seeded `evolution` branch where prior intake bundles were cleared while `origin/main` still holds them
+            main_branch = subprocess.check_output(["git", "-C", str(tg), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(tg), "update-ref", "refs/remotes/origin/main", main_branch], check=True)
             subprocess.run(["git", "-C", str(tg), "checkout", "-q", "-b", "evolution"], check=True)
             subprocess.run(["git", "-C", str(tg), "rm", "-rf", "-q", "Tengoku/Hellingerrepolean4"], check=True)
             (tg / "lean-toolchain").write_text("leanprover/lean4:v4.38.0-rc2\n", encoding="utf-8")
@@ -491,11 +493,21 @@ class TestStageFromTengoku(unittest.TestCase):
                 tengoku_dir=tg,
                 tengoku_ref="evolution",
                 out_dir=out_evo,
-                fallback_ref="main",
             )
             self.assertEqual(info_evo["modules_staged"], 3)
             self.assertEqual(info_evo["base_toolchain"], "leanprover/lean4:v4.34.0-rc2")
             self.assertTrue((out_evo / "Hellinger" / "Basic.lean").is_file())
+
+            # Explicit pinned commit SHA must fail closed rather than silently falling back to origin/main
+            evo_sha = subprocess.check_output(["git", "-C", str(tg), "rev-parse", "evolution"], text=True).strip()
+            with self.assertRaises(RuntimeError):
+                stage_from_tengoku.stage_from_local_tengoku(
+                    key="hellingerrepolean4",
+                    roots=["Hellinger"],
+                    tengoku_dir=tg,
+                    tengoku_ref=evo_sha,
+                    out_dir=Path(td) / "staged-from-pinned-sha",
+                )
 
 
 class TestV438Wiring(unittest.TestCase):

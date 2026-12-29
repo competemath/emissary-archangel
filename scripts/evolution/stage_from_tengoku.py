@@ -37,8 +37,12 @@ from typing import Any
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
 REPO_RE = re.compile(r"^competemath/(?:tengoku|tengoku-sandbox)$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REF_RE = re.compile(
     r"^(?:main|origin/main|evolution|origin/evolution|[0-9a-f]{40}|(?:origin/)?evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$"
+)
+EVO_REF_RE = re.compile(
+    r"^(?:origin/)?evolution(?:/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)?$"
 )
 ROOT_MOD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 IMPORT_RE = re.compile(
@@ -138,7 +142,7 @@ def stage_from_local_tengoku(
     if files is None:
         raise RuntimeError(f"failed to list {tree_prefix} at {effective_ref}")
 
-    if not files and fallback_ref and fallback_ref != tengoku_ref:
+    if not files and fallback_ref and fallback_ref != tengoku_ref and EVO_REF_RE.fullmatch(tengoku_ref):
         for cand in dict.fromkeys((fallback_ref, "origin/main", "main")):
             if cand == tengoku_ref or not REF_RE.fullmatch(cand):
                 continue
@@ -304,7 +308,9 @@ def main(argv: list[str] | None = None) -> int:
                 ],
                 check=True,
             )
-            if args.tengoku_ref != "main":
+            fetch_ref = args.tengoku_ref.removeprefix("origin/")
+            is_evo_ref = bool(EVO_REF_RE.fullmatch(args.tengoku_ref))
+            if is_evo_ref:
                 subprocess.run(
                     [
                         "git",
@@ -317,6 +323,11 @@ def main(argv: list[str] | None = None) -> int:
                     ],
                     check=True,
                 )
+            fetch_spec = (
+                fetch_ref
+                if SHA_RE.fullmatch(fetch_ref)
+                else f"+refs/heads/{fetch_ref}:refs/remotes/origin/{fetch_ref}"
+            )
             subprocess.run(
                 [
                     "git",
@@ -325,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
                     "fetch",
                     "-q",
                     "origin",
-                    args.tengoku_ref,
+                    fetch_spec,
                 ],
                 check=True,
             )
@@ -333,16 +344,18 @@ def main(argv: list[str] | None = None) -> int:
                 ["git", "-C", str(clone_dir), "checkout", "-q", "FETCH_HEAD"],
                 check=True,
             )
-            head_sha = subprocess.check_output(
-                ["git", "-C", str(clone_dir), "rev-parse", "HEAD"], text=True
-            ).strip()
+            local_ref = (
+                fetch_ref
+                if SHA_RE.fullmatch(fetch_ref)
+                else f"origin/{fetch_ref}"
+            )
             summary = stage_from_local_tengoku(
                 key=args.key,
                 roots=roots,
                 tengoku_dir=clone_dir,
-                tengoku_ref=head_sha,
+                tengoku_ref=local_ref,
                 out_dir=Path(args.out),
-                fallback_ref="origin/main" if args.tengoku_ref != "main" else None,
+                fallback_ref="origin/main" if is_evo_ref else None,
             )
     print(json.dumps(summary, indent=2))
     return 0

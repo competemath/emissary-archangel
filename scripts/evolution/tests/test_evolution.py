@@ -999,7 +999,7 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertIn('"dups=true"', wf_text)
         self.assertIn('"max_targets=250"', wf_text)
 
-        # Job-budget packing: multiple small bumps fit concurrently while respecting MAX_ACTIVE_ORG_JOBS
+        # Job-budget packing: multiple small bumps fit concurrently while respecting MAX_ACTIVE_ORG_JOBS (14) and SHARDED_JOB_FOOTPRINT (7)
         multi_plan = [
             {"source": f"small-{i}", "workflow": "bump-library.yml", "baseline_theorems": 10}
             for i in range(6)
@@ -1010,14 +1010,40 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         packed = controller.decide_next_action(
             {
                 **seeded_wave,
-                "active_runner_jobs": 4,
+                "active_runner_jobs": 1,
                 "max_concurrent_bumps": 12,
                 "plan_libraries": multi_plan,
             }
         )
         self.assertEqual(packed["action"], "DISPATCH_BUMPS")
-        # 14 - 4 = 10 job slots: 6 small (6 jobs) + big-1 (4 jobs) = 10 jobs -> 7 items!
+        # 14 - 1 = 13 job slots: 6 small (6 jobs) + big-1 (7 jobs) = 13 jobs -> 7 items; big-2 waits!
         self.assertEqual([x["source"] for x in packed["dispatch"]], [*(f"small-{i}" for i in range(6)), "big-1"])
+
+        # When active_runner_jobs leaves <7 slots and only sharded bumps remain, wait for headroom instead of exceeding 14
+        wait_sharded = controller.decide_next_action(
+            {
+                **seeded_wave,
+                "active_runner_jobs": 10,
+                "max_concurrent_bumps": 12,
+                "plan_libraries": [{"source": "big-1", "workflow": "bump-sharded.yml", "baseline_theorems": 500}],
+            }
+        )
+        self.assertEqual(wait_sharded["action"], "WAIT_RUNNER_HEADROOM")
+
+        # 13 small libraries with 14 available jobs must cap at max_concurrent_bumps=12
+        cap_12 = controller.decide_next_action(
+            {
+                **seeded_wave,
+                "active_runner_jobs": 0,
+                "max_concurrent_bumps": 12,
+                "plan_libraries": [
+                    {"source": f"small-{i}", "workflow": "bump-library.yml", "baseline_theorems": 10}
+                    for i in range(13)
+                ],
+            }
+        )
+        self.assertEqual(cap_12["action"], "DISPATCH_BUMPS")
+        self.assertEqual(len(cap_12["dispatch"]), 12)
 
 
 if __name__ == "__main__":

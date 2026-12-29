@@ -155,21 +155,22 @@ jobs:
                       _mod = json.loads(_ln).get("module", "")
                       if isinstance(_mod, str) and _mod.startswith("Tengoku.") and _mod.count(".") >= 2:
                           base_mods.add(_mod.split(".", 2)[2])
-                  if wanted & base_mods:
-                      wanted &= base_mods
-                      reach = set()
-                      stack = list(wanted)
-                      while stack:
-                          cur = stack.pop()
-                          if cur in reach:
-                              continue
-                          reach.add(cur)
-                          for dep in imp.get(cur, ()):
-                              if dep not in reach:
-                                  stack.append(dep)
-                      imp = {m: [d for d in imp[m] if d in reach] for m in reach}
-                      weight = {m: weight[m] for m in reach}
-                      print(f"evolution giant-repo prune ({key}): {len(wanted)} baseline target modules ({len(imp)} closure modules)")
+                  if not base_mods or not (wanted & base_mods):
+                      sys.exit(f"::error::{key}: 0 tentative targets intersect baseline manifest ({len(base_mods)} baseline modules)")
+                  wanted &= base_mods
+                  reach = set()
+                  stack = list(wanted)
+                  while stack:
+                      cur = stack.pop()
+                      if cur in reach:
+                          continue
+                      reach.add(cur)
+                      for dep in imp.get(cur, ()):
+                          if dep not in reach:
+                              stack.append(dep)
+                  imp = {m: [d for d in imp[m] if d in reach] for m in reach}
+                  weight = {m: weight[m] for m in reach}
+                  print(f"evolution giant-repo prune ({key}): {len(wanted)} baseline target modules ({len(imp)} closure modules)")
           k = int(os.environ["SHARDS"] or 0)
           if k <= 0:  # automatic: start from one shard per ~200k lines, then as many as it takes for no shard to build more than ps.MAX_SHARD_LINES (Gate 2 is one lean process: a bigger shard is OOM-killed)
               k, plan = ps.choose_k(imp, weight, wanted, max(1, math.ceil(sum(weight.values()) / 200_000)))
