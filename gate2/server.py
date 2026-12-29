@@ -334,7 +334,41 @@ def gate2CompatShims : Array (Name × Array Name × String) := #[
   (`PowerSeries.instRing, #[`PowerSeries, `Ring],
     "noncomputable def _root_.PowerSeries.instRing.{u} {R : Type u} [_root_.Ring R] : _root_.Ring (_root_.PowerSeries R) := inferInstance"),
   (`PowerSeries.instCommRing, #[`PowerSeries, `CommRing],
-    "noncomputable def _root_.PowerSeries.instCommRing.{u} {R : Type u} [_root_.CommRing R] : _root_.CommRing (_root_.PowerSeries R) := inferInstance")
+    "noncomputable def _root_.PowerSeries.instCommRing.{u} {R : Type u} [_root_.CommRing R] : _root_.CommRing (_root_.PowerSeries R) := inferInstance"),
+  -- Cross-toolchain `abbrev` bridges for Mathlib signatures unbundled/generalized in v4.35..v4.38
+  (`algebraMap, #[`Algebra.algebraMap, `CommSemiring, `Semiring, `Algebra],
+    "abbrev _root_.algebraMap.{u_1, u_2} (R : Type u_1) (A : Type u_2) [_root_.CommSemiring R] [_root_.Semiring A] [_root_.Algebra R A] : R →+* A := _root_.Algebra.algebraMap R A"),
+  (`Gate2Compat.AlgEquiv, #[`AlgEquiv, `CommSemiring, `Semiring, `Algebra],
+    "abbrev _root_.Gate2Compat.AlgEquiv.{u_1, u_2, u_3} (R : Type u_1) (A : Type u_2) (B : Type u_3) [_root_.CommSemiring R] [_root_.Semiring A] [_root_.Semiring B] [_root_.Algebra R A] [_root_.Algebra R B] : Type (max u_2 u_3) := _root_.AlgEquiv R A B"),
+  (`Gate2Compat.KaehlerDifferential_map, #[`KaehlerDifferential.map, `LinearMap, `RingHom.id],
+    "noncomputable abbrev _root_.Gate2Compat.KaehlerDifferential_map.{u_1, u_2, u_3, u_4} (R : Type u_1) (S : Type u_2) [_root_.CommRing R] [_root_.CommRing S] [_root_.Algebra R S] (A : Type u_3) (B : Type u_4) [_root_.CommRing A] [_root_.CommRing B] [_root_.Algebra R A] [_root_.Algebra A B] [_root_.Algebra S B] [_root_.Algebra R B] [_root_.IsScalarTower R A B] [_root_.IsScalarTower R S B] [_root_.SMulCommClass S A B] : _root_.LinearMap (_root_.RingHom.id A) (_root_.KaehlerDifferential R A) (_root_.KaehlerDifferential S B) := _root_.KaehlerDifferential.map R S A B"),
+  (`Gate2Compat.FractionalIdeal_spanSingleton, #[`FractionalIdeal.spanSingleton, `IsLocalization],
+    "noncomputable abbrev _root_.Gate2Compat.FractionalIdeal_spanSingleton.{u_1, u_2} {R : Type u_1} [_root_.CommRing R] (S : _root_.Submonoid R) {P : Type u_2} [_root_.CommRing P] [_root_.Algebra R P] [_root_.IsLocalization S P] (x : P) : _root_.FractionalIdeal S P := _root_.FractionalIdeal.spanSingleton S x"),
+  (`Gate2Compat.Ideal_map, #[`Ideal.map, `Ideal.span, `Set.image, `FunLike],
+    "noncomputable abbrev _root_.Gate2Compat.Ideal_map.{u_1, u_2, u_3} {R : Type u_1} {S : Type u_2} {F : Type u_3} [_root_.Semiring R] [_root_.Semiring S] [_root_.FunLike F R S] (f : F) (I : _root_.Ideal R) : _root_.Ideal S := _root_.Ideal.span (_root_.Set.image f I)"),
+  (`Gate2Compat.Ideal_comap, #[`Ideal.comap, `RingHomClass.toRingHom],
+    "abbrev _root_.Gate2Compat.Ideal_comap.{u_1, u_2, u_3} {R : Type u_1} {S : Type u_2} {F : Type u_3} [_root_.Semiring R] [_root_.Semiring S] [_root_.FunLike F R S] [_root_.RingHomClass F R S] (f : F) (I : _root_.Ideal S) : _root_.Ideal R := _root_.Ideal.comap (_root_.RingHomClass.toRingHom f) I"),
+  -- Additional missing Mathlib instance/projection constants observed in Phase B v4.38 Gate 2 runs
+  (`Monoid.toNatPow, #[`Monoid, `NPow, `NPow.toPow],
+    "noncomputable abbrev _root_.Monoid.toNatPow.{u} {M : Type u} [self : _root_.Monoid M] : Pow M Nat := self.toNPow.toPow"),
+  (`Subalgebra.instModuleSubtypeMem, #[`Subalgebra, `Module],
+    "noncomputable abbrev _root_.Subalgebra.instModuleSubtypeMem.{u_1, u_2} {R : Type u_1} {A : Type u_2} [_root_.CommSemiring R] [_root_.Semiring A] [_root_.Algebra R A] (S : _root_.Subalgebra R A) : _root_.Module R S := inferInstance"),
+  (`PadicInt.instCommRing, #[`PadicInt, `CommRing],
+    "noncomputable abbrev _root_.PadicInt.instCommRing (p : Nat) [Fact (Nat.Prime p)] : _root_.CommRing (_root_.PadicInt p) := inferInstance"),
+  (`Subgroup.instMulAction, #[`Subgroup, `MulAction],
+    "noncomputable abbrev _root_.Subgroup.instMulAction.{u_1, u_2} {G : Type u_1} [_root_.Group G] {α : Type u_2} [_root_.MulAction G α] (H : _root_.Subgroup G) : _root_.MulAction H α := inferInstance"),
+  (`Polynomial.distribMulAction, #[`Polynomial, `DistribMulAction],
+    "noncomputable abbrev _root_.Polynomial.distribMulAction.{u_1, u_2} {R : Type u_1} [_root_.Semiring R] {S : Type u_2} [_root_.Monoid S] [_root_.DistribMulAction S R] : _root_.DistribMulAction S (_root_.Polynomial R) := inferInstance"),
+  (`Ideal.instAlgebraQuotientComapRingHomAlgebraMap, #[`Ideal, `Ideal.Quotient.mk, `Algebra.algebraMap],
+    "noncomputable abbrev _root_.Ideal.instAlgebraQuotientComapRingHomAlgebraMap.{u_1, u_2} {R : Type u_1} {A : Type u_2} [_root_.CommRing R] [_root_.CommRing A] [_root_.Algebra R A] (I : _root_.Ideal A) : _root_.Algebra (R ⧸ _root_.Ideal.comap (_root_.Algebra.algebraMap R A) I) (A ⧸ I) := inferInstance"),
+  (`LinearMap.convOne, #[`WithConv, `Coalgebra],
+    "noncomputable abbrev _root_.LinearMap.convOne.{u_1, u_2, u_3} {R : Type u_1} {A : Type u_2} {C : Type u_3} [_root_.CommSemiring R] [_root_.Semiring A] [_root_.Algebra R A] [_root_.AddCommMonoid C] [_root_.Module R C] [_root_.Coalgebra R C] : One (_root_.WithConv (C →ₗ[R] A)) := inferInstance"),
+  (`ChainCompletePartialOrder.instOfCompleteLattice, #[`ChainCompletePartialOrder, `CompleteLattice],
+    "noncomputable abbrev _root_.ChainCompletePartialOrder.instOfCompleteLattice.{u} (α : Type u) [_root_.CompleteLattice α] : _root_.ChainCompletePartialOrder α := inferInstance"),
+  (`NumberField.InfinitePlace.Completion.instNormedField, #[`NumberField.InfinitePlace.Completion, `NormedField],
+    "noncomputable abbrev _root_.NumberField.InfinitePlace.Completion.instNormedField.{u} {K : Type u} [_root_.Field K] (v : _root_.NumberField.InfinitePlace K) : _root_.NormedField (_root_.NumberField.InfinitePlace.Completion v) := inferInstance"),
+  (`Polynomial.instIsDomainOfIsCancelAdd, #[`Polynomial, `IsCancelAdd, `IsDomain],
+    "theorem _root_.Polynomial.instIsDomainOfIsCancelAdd.{u} {R : Type u} [_root_.Semiring R] [_root_.IsCancelAdd R] [_root_.IsDomain R] : _root_.IsDomain (_root_.Polynomial R) := inferInstance")
 ]
 
 elab "#gate2_install_compat" : command => do

@@ -34,6 +34,22 @@ def renameTable : Std.HashMap Name Name :=
 def applyRename (n : Name) : Name :=
   renameTable.getD n n
 
+vendor_if_const Lean.Literal.byteArrayVal then
+/-- Cross-toolchain Mathlib signatures whose binder count or universe parameter arity changed in v4.35..v4.38.
+Guarded behind `Lean.Literal.byteArrayVal` (Lean >= v4.38) so pre-v4.38 environments remain untouched, and
+applied only at `Expr.const` construction (`handleExpr`) so hierarchical child names (`AlgEquiv.symm`,
+`Ideal.map_mono`, ...) keep their original prefix while references redirect to `#gate2_install_compat` bridges. -/
+def constRenameTable : Std.HashMap Name Name :=
+  Std.HashMap.ofList [
+    (`AlgEquiv, `Gate2Compat.AlgEquiv),
+    (`KaehlerDifferential.map, `Gate2Compat.KaehlerDifferential_map),
+    (`FractionalIdeal.spanSingleton, `Gate2Compat.FractionalIdeal_spanSingleton),
+    (`Ideal.map, `Gate2Compat.Ideal_map),
+    (`Ideal.comap, `Gate2Compat.Ideal_comap)
+  ]
+else
+def constRenameTable : Std.HashMap Name Name := {}
+
 structure ImportState where
   names   : Array Name := #[Name.anonymous]
   levels  : Array Level := #[Level.zero]
@@ -186,7 +202,8 @@ def handleExpr (j : Json) (idx : Nat) : ImportM Unit := do
   else if let .ok v := j.getObjValAs? Nat "sort" then
     pushExpr (Expr.sort (← getLevel v))
   else if let .ok o := j.getObjVal? "const" then
-    let n ← getName (← natField o "name")
+    let rawN ← getName (← natField o "name")
+    let n := constRenameTable.getD rawN rawN
     let usArr ← levelArrField o "us"
     pushExpr (Expr.const n usArr.toList)
   else if let .ok o := j.getObjVal? "app" then

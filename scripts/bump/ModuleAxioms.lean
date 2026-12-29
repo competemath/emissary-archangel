@@ -34,19 +34,120 @@ def listModuleName (s : String) : Name := Id.run do
 
 def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
+private def directDeps (env : Environment) (n : Name) : Array Name × Array Name :=
+  let addExpr (e : Expr) (acc : Array Name) : Array Name :=
+    e.getUsedConstants.foldl (fun a c => a.push c) acc
+  match env.find? n with
+  | none => (#[], #[])
+  | some (.axiomInfo _) =>
+    (if allowed.contains n then #[] else #[n], #[])
+  | some (.quotInfo _) => (#[], #[])
+  | some (.defnInfo v) => (#[], addExpr v.value (addExpr v.type #[]))
+  | some (.thmInfo v) => (#[], addExpr v.value (addExpr v.type #[]))
+  | some (.opaqueInfo v) => (#[], addExpr v.value (addExpr v.type #[]))
+  | some (.ctorInfo v) => (#[], addExpr v.type #[])
+  | some (.recInfo v) => (#[], addExpr v.type #[])
+  | some (.inductInfo v) =>
+    (#[], v.ctors.foldl (fun a c => a.push c) (addExpr v.type #[]))
+
+/-- Iterative Tarjan SCC over the constant-dependency graph: every Lean inductive creates a cycle (`Ind -> Ind.ctor -> Ind`),
+so naive cycle-skipping fails to memoize. Every constant in an SCC shares the exact same reachable non-standard axiom set,
+computed once in reverse topological order in `O(|V| + |E|)` across the entire run. -/
+def ensureAxiomsComputed (env : Environment) (root : Name)
+    (memo0 : Std.HashMap Name (Array Name)) : Std.HashMap Name (Array Name) := Id.run do
+  if memo0.contains root then
+    return memo0
+  let mut memo := memo0
+  let mut nextIdx : Nat := 1
+  let mut disc : Std.HashMap Name Nat := {}
+  let mut low : Std.HashMap Name Nat := {}
+  let mut onStack : NameSet := {}
+  let mut sccStack : Array Name := #[]
+  let mut ownMap : Std.HashMap Name (Array Name) := {}
+  let mut depsMap : Std.HashMap Name (Array Name) := {}
+  let mut frames : Array (Name × Array Name × Nat) := #[]
+
+  let (own0, deps0) := directDeps env root
+  disc := disc.insert root nextIdx
+  low := low.insert root nextIdx
+  nextIdx := nextIdx + 1
+  onStack := onStack.insert root
+  sccStack := sccStack.push root
+  ownMap := ownMap.insert root own0
+  depsMap := depsMap.insert root deps0
+  frames := frames.push (root, deps0, 0)
+
+  while !frames.isEmpty do
+    let (v, deps, i) := frames.back!
+    frames := frames.pop
+    if h : i < deps.size then
+      let w := deps[i]
+      frames := frames.push (v, deps, i + 1)
+      if memo.contains w then
+        pure ()
+      else if !disc.contains w then
+        let (ownW, depsW) := directDeps env w
+        disc := disc.insert w nextIdx
+        low := low.insert w nextIdx
+        nextIdx := nextIdx + 1
+        onStack := onStack.insert w
+        sccStack := sccStack.push w
+        ownMap := ownMap.insert w ownW
+        depsMap := depsMap.insert w depsW
+        frames := frames.push (w, depsW, 0)
+      else if onStack.contains w then
+        let lv := low.getD v 0
+        let dw := disc.getD w 0
+        if dw < lv then
+          low := low.insert v dw
+    else
+      let lv := low.getD v 0
+      if !frames.isEmpty then
+        let (parent, _, _) := frames.back!
+        let lp := low.getD parent 0
+        if lv < lp then
+          low := low.insert parent lv
+      if lv == disc.getD v 0 then
+        let mut comp : Array Name := #[]
+        let mut popping := true
+        while popping && !sccStack.isEmpty do
+          let u := sccStack.back!
+          sccStack := sccStack.pop
+          onStack := onStack.erase u
+          comp := comp.push u
+          if u == v then
+            popping := false
+        let mut compAxioms : Array Name := #[]
+        let mut compSet : NameSet := {}
+        for u in comp do
+          for a in ownMap.getD u #[] do
+            if !compSet.contains a then
+              compSet := compSet.insert a
+              compAxioms := compAxioms.push a
+          for w in depsMap.getD u #[] do
+            if let some sub := memo[w]? then
+              for a in sub do
+                if !compSet.contains a then
+                  compSet := compSet.insert a
+                  compAxioms := compAxioms.push a
+        for u in comp do
+          memo := memo.insert u compAxioms
+  return memo
+
 def check (mods : NameSet) : CoreM UInt32 := do
   let env ← getEnv
   let moduleNames := env.header.moduleNames
   let mut bad := 0
   let mut checked := 0
+  let mut memo : Std.HashMap Name (Array Name) := {}
   for (n, _) in env.constants.toList do
     let some idx := env.getModuleIdxFor? n | continue
     let some m := moduleNames[idx.toNat]? | continue
     if !mods.contains m then continue
     if n.isInternal || n.hasMacroScopes then continue
-    let axioms ← collectAxioms n
+    memo := ensureAxiomsComputed env n memo
+    let extra := memo.getD n #[]
     checked := checked + 1
-    let extra := axioms.filter (!allowed.contains ·)
     if !extra.isEmpty then
       bad := bad + 1
       IO.println s!"AXIOM\t{m}\t{n}\t{" ".intercalate (extra.toList.map toString)}"
@@ -62,7 +163,7 @@ unsafe def main (argv : List String) : IO UInt32 := do
   let [file] := argv | IO.eprintln "usage: ModuleAxioms.lean <modules.txt>"; return 2
   let names := ((← IO.FS.lines file).toList.map trimWs).filter (· != "") |>.map listModuleName
   initSearchPath (← findSysroot)
-  let env ← importModules (names.toArray.map fun m => { module := m }) {} (trustLevel := 0) (loadExts := true)
+  let env ← importModules (names.toArray.map fun m => { module := m }) {} (trustLevel := 0) (loadExts := false)
   let ctx : Core.Context := { fileName := "<ModuleAxioms>", fileMap := default, maxHeartbeats := 0 }
   let (code, _) ← (check (names.foldl (fun s m => s.insert m) {})).toIO ctx { env }
   return code

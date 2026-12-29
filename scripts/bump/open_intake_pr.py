@@ -90,25 +90,59 @@ def gap_of(line: str, imports: int) -> int:
     return int(hashlib.sha1(line.encode()).hexdigest(), 16) % (imports + 1)
 
 
-def with_import(text: str, line: str) -> str:
-    """`text` (Tengoku/All.lean) with the import `line` added, in the gap its own name picks (gap_of). Appending every library at the end made two intake PRs in the merge queue conflict
+def choose_free_gap(line: str, imports: int, occupied: set[int] | frozenset[int] = frozenset()) -> int | None:
+    """Pick a deterministic gap g in [0, imports] at distance >= 2 from every occupied gap, or None if full.
+    Git's 3-way merge treats |g1 - g2| >= 2 as a sufficient conservative spacing rule for concurrent insertions into Tengoku/All.lean.
+    When All.lean has < 24 imports (e.g. a freshly seeded evolution branch), even-indexed gaps pack ceil((imports + 1) / 2)
+    concurrent first-part PRs without collision; once larger, probes outward from the library's SHA-1 gap."""
+    if imports < 0:
+        return None
+    pref = gap_of(line, imports)
+    if imports < 24:
+        order = sorted(range(imports + 1), key=lambda g: (g % 2, abs(g - pref), g))
+    else:
+        order = sorted(range(imports + 1), key=lambda g: (abs(g - pref), g))
+    for g in order:
+        if all(abs(g - o) >= 2 for o in occupied):
+            return g
+    return None
+
+
+def occupied_gaps_of_line(base_all_text: str, pr_all_text: str, line: str) -> set[int]:
+    """Which gap index(es) in [0, M] of `base_all_text` an already-open PR's `pr_all_text` occupies for `line`."""
+    base_imports = [ln for ln in base_all_text.split("\n") if ln.startswith("import ")]
+    idx_of = {ln: i for i, ln in enumerate(base_imports)}
+    pr_imports = [ln for ln in pr_all_text.split("\n") if ln.startswith("import ")]
+    if line not in pr_imports:
+        return set()
+    pos = pr_imports.index(line)
+    out: set[int] = set()
+    nxt = next((idx_of[ln] for ln in pr_imports[pos + 1 :] if ln in idx_of), None)
+    out.add(len(base_imports) if nxt is None else nxt)
+    prv = next((idx_of[ln] for ln in reversed(pr_imports[:pos]) if ln in idx_of), None)
+    out.add(0 if prv is None else prv + 1)
+    return out
+
+
+def with_import(text: str, line: str, gap: int | None = None) -> str:
+    """`text` (Tengoku/All.lean) with the import `line` added, in the gap its own name picks (gap_of) or an explicit `gap`. Appending every library at the end made two intake PRs in the merge queue conflict
     on the last line (2026-10-08, #348); 'before the first import that sorts after it' did the same at the top, because the head of the real file is not sorted (22 descents in 59
     imports): every name from A to M landed before `MerelyTrue`, and chebotarev-density, groebner-proj and lean-pool conflicted with each other in the queue (2026-10-11). Two PRs
-    conflict only when they pick the same gap."""
+    conflict only when they pick the same or adjacent gap."""
     lines = text.split("\n")
     if line in lines:
         return text
     imports = [i for i, ln in enumerate(lines) if ln.startswith("import ")]
     if not imports:
         return text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
-    gap = gap_of(line, len(imports))
-    if gap == len(imports):  # after the last import line
+    chosen = gap_of(line, len(imports)) if gap is None else max(0, min(len(imports), int(gap)))
+    if chosen == len(imports):  # after the last import line
         return text + ("" if text.endswith("\n") else "\n") + line + "\n"
-    at = imports[gap]
+    at = imports[chosen]
     return "\n".join([*lines[:at], line, *lines[at:]])
 
 
-def place(stage: Path, repo: Path, key: str, ns: str, part: int | None) -> None:
+def place(stage: Path, repo: Path, key: str, ns: str, part: int | None, gap: int | None = None) -> None:
     """Write the unpacked bundle (or part) `stage` into the checkout `repo` in the tree's layout. An extend part (N > 1) appends its manifest lines to the tree's and keeps
     its report under parts/; the first part and an unparted bundle are an intake: manifest and report as they are, and the library's one line in Tengoku/All.lean."""
     extend = part is not None and part > 1
@@ -126,7 +160,7 @@ def place(stage: Path, repo: Path, key: str, ns: str, part: int | None) -> None:
         dst.write_bytes(data)
     if not extend:
         allp = repo / "Tengoku" / "All.lean"
-        allp.write_text(with_import(allp.read_text(), f"import Tengoku.{ns}"))
+        allp.write_text(with_import(allp.read_text(), f"import Tengoku.{ns}", gap=gap))
 
 
 def main() -> None:
@@ -142,7 +176,10 @@ def main() -> None:
     ap.add_argument("--auto-merge", action="store_true", help="arm auto-merge (the merge queue) on the PR once it is open; the caller passes it for extend parts when the lane is on")
     ap.add_argument("--base-branch", default="main", help="target branch in --repo (main, evolution, or evolution/v4.XX.Y)")
     ap.add_argument("--evo-tag", default="", help="expected active bump id when --base-branch=evolution (fails closed if lean-toolchain moved)")
+    ap.add_argument("--gap", type=int, default=None, help="explicit gap index in Tengoku/All.lean for a first-part intake PR")
     a = ap.parse_args()
+    if a.gap is not None and a.gap < 0:
+        sys.exit("--gap must be >= 0")
     if a.base_branch not in ("main", "evolution") and not re.fullmatch(r"evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.base_branch):
         sys.exit(f"--base-branch must be main, evolution, or evolution/v4.XX.Y, got {a.base_branch!r}")
     if a.evo_tag and not re.fullmatch(r"v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", a.evo_tag):
@@ -202,7 +239,7 @@ def main() -> None:
         evo_tag = f"{a.base_branch.split('/', 1)[1]}/"
     branch = f"intake/{evo_tag}{a.key}-{a.run}{suffix}"
     sh("git", "checkout", "-q", "-b", branch, cwd=str(repo))
-    place(stage, repo, a.key, ns, a.part)
+    place(stage, repo, a.key, ns, a.part, gap=a.gap)
     n_files = sum(1 for _ in (stage / "Tengoku" / ns).rglob("*.lean"))
     nparts = ""
     if a.part is not None:

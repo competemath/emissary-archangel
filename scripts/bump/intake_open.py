@@ -23,16 +23,27 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from open_intake_pr import pascal, target_env  # noqa: E402
+from bundle_tar import write_tar  # noqa: E402
+from isnad_tag import canonical_text  # noqa: E402
+from open_intake_pr import choose_free_gap, occupied_gaps_of_line, pascal, target_env, with_import  # noqa: E402
 
 FACTORY = "competemath/emissary-archangel"
 TARGET = "competemath/tengoku"
+ALLOWED_TARGETS = ("competemath/tengoku", "competemath/tengoku-sandbox")
+SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SAFE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_API_PATH_RE = re.compile(r"^repos/competemath/(?:tengoku|tengoku-sandbox)/[^\x00-\x20\\]{1,400}$")
+TRANSIENT_API_ERR = re.compile(r"HTTP 5\d\d|timed out|timeout|connection reset|EOF|unexpected end of JSON input", re.I)
+IDEMPOTENT_GIT_WRITE = re.compile(r"/git/(?:blobs|trees)$")
 BRANCH = re.compile(
     r"^intake/(?:(?P<evo>v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)/)?(?P<key>[^/]+)-(?P<run>\d{9,})(?:-part-(?P<part>\d+))?$"
 )
@@ -67,11 +78,107 @@ class Pr:
     parted: bool = True  # the branch has `-part-NNN`: the library was cut into parts; an older bundle is a single `intake/<key>-<run>`
 
 
-def parse_prs(rows: list[dict], base_branch: str = MAIN, evo_tag: str | None = None) -> dict[str, list[Pr]]:
-    """The intake PRs of the target by library, from `gh pr list --json number,state,headRefName,title`."""
+def trusted_author_logins(author: str) -> frozenset[str]:
+    """Canonical GitHub login forms for the trusted intake App (`app/<slug>` in GraphQL/CLI, `<slug>[bot]` in REST)."""
+    raw = (author or "").strip()
+    if raw.startswith("app/"):
+        slug = raw[4:]
+    elif raw.endswith("[bot]"):
+        slug = raw[:-5]
+    else:
+        slug = raw
+    if not slug or not SAFE_KEY_RE.fullmatch(slug):
+        return frozenset()
+    return frozenset({f"app/{slug}", f"{slug}[bot]"})
+
+
+def _row_has_trusted_repo_and_author(row: dict, target: str, author: str) -> bool:
+    if row.get("isCrossRepository") is not False:
+        return False
+    head_repo = row.get("headRepository") if isinstance(row.get("headRepository"), dict) else {}
+    head_owner = row.get("headRepositoryOwner") if isinstance(row.get("headRepositoryOwner"), dict) else {}
+    nwo = str(head_repo.get("nameWithOwner") or "")
+    if not nwo and head_owner.get("login") and head_repo.get("name"):
+        nwo = f"{head_owner['login']}/{head_repo['name']}"
+    if nwo != target:
+        return False
+    pr_author = row.get("author") if isinstance(row.get("author"), dict) else {}
+    if pr_author.get("is_bot") is not True or str(pr_author.get("login") or "") not in trusted_author_logins(author):
+        return False
+    return True
+
+
+def verified_run_ids_by_key(rows: list[dict], base_branch: str = MAIN, evo_tag: str | None = None) -> dict[str, set[int]]:
+    """All succeeded main-branch factory run IDs by library key matching `base_branch` / `evo_tag`."""
+    evo_id = resolve_evo_id(base_branch, evo_tag)
+    want_branch = None if evo_id is None else f"evolution/{evo_id}"
+    out: dict[str, set[int]] = {}
+    for r in rows:
+        m = RUN_TITLE.match(str(r.get("displayTitle") or ""))
+        if not m or r.get("conclusion") != "success" or r.get("headBranch") != MAIN or m["branch"] != want_branch:
+            continue
+        rid = r.get("databaseId")
+        if isinstance(rid, int) and rid > 0:
+            out.setdefault(m["key"], set()).add(rid)
+    return out
+
+
+def is_verified_open_intake_pr(
+    row: dict,
+    *,
+    target: str,
+    author: str,
+    factory: str,
+    key: str,
+    run_id: int,
+    valid_runs_by_key: dict[str, set[int]],
+) -> bool:
+    """Fail-closed provenance gate for open PR reconciliation (CMO-FD-17): requires same-repository non-fork head,
+    trusted intake bot author, and a succeeded main-branch factory run referenced in the PR body."""
+    if not _row_has_trusted_repo_and_author(row, target, author):
+        return False
+    if run_id not in valid_runs_by_key.get(key, set()):
+        return False
+    body = str(row.get("body") or "")
+    if f"https://github.com/{factory}/actions/runs/{run_id}" not in body:
+        return False
+    return True
+
+
+def _parse_attestation_certs(raw_json: str) -> list[dict]:
+    try:
+        entries = json.loads(raw_json or "[]")
+    except ValueError:
+        return []
+    if not isinstance(entries, list):
+        return []
+    certs: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        vr = entry.get("verificationResult")
+        sig = vr.get("signature") if isinstance(vr, dict) else None
+        cert = sig.get("certificate") if isinstance(sig, dict) else None
+        if isinstance(cert, dict):
+            certs.append(cert)
+    return certs
+
+
+def parse_prs(
+    rows: list[dict],
+    base_branch: str = MAIN,
+    evo_tag: str | None = None,
+    *,
+    target: str | None = None,
+    author: str | None = None,
+) -> dict[str, list[Pr]]:
+    """The intake PRs of the target by library, from `gh pr list --json number,state,headRefName,title,...`."""
     want_evo = resolve_evo_id(base_branch, evo_tag)
     out: dict[str, list[Pr]] = {}
     for r in rows:
+        if target and author and any(k in r for k in ("isCrossRepository", "headRepository", "author")):
+            if not _row_has_trusted_repo_and_author(r, target, author):
+                continue
         m = BRANCH.match(r["headRefName"])
         if m and m["evo"] == want_evo:
             out.setdefault(m["key"], []).append(Pr(r["number"], r["state"], m["key"], int(m["run"]), int(m["part"] or 1), r.get("title", ""), bool(m["part"])))
@@ -165,7 +272,21 @@ class Gh:
         return json.loads(r.stdout)
 
     def prs(self) -> list[dict]:
-        return self.json("pr", "list", "-R", self.target, "--base", self.base_branch, "--state", "all", "--limit", "2000", "--json", "number,state,headRefName,title", for_target=True)
+        return self.json(
+            "pr",
+            "list",
+            "-R",
+            self.target,
+            "--base",
+            self.base_branch,
+            "--state",
+            "all",
+            "--limit",
+            "2000",
+            "--json",
+            "number,state,headRefName,title,isCrossRepository,headRepository,headRepositoryOwner,author",
+            for_target=True,
+        )
 
     def runs(self) -> list[dict]:
         rows: list[dict] = []
@@ -219,6 +340,360 @@ class Gh:
             return False
         raise RuntimeError(f"gh api releases/tags/cache-latest-evo-{evo_id}: {r.stderr.strip()[:300]}")
 
+    def _safe_target(self) -> str:
+        for allowed in ALLOWED_TARGETS:
+            if self.target == allowed:
+                return allowed
+        raise ValueError(f"unsupported target repository: {self.target!r}")
+
+    def target_api(self, method: str, path: str, body: dict | None = None):
+        if method not in ("GET", "POST", "PATCH") or not SAFE_API_PATH_RE.fullmatch(path) or ".." in path.split("/"):
+            raise ValueError(f"refused API path: {method} {path[:120]}")
+        cmd = ["gh", "api", "-X", method, path]
+        if body is not None:
+            cmd += ["--input", "-"]
+        payload = json.dumps(body) if body is not None else None
+        repeatable = method == "GET" or (method == "POST" and IDEMPOTENT_GIT_WRITE.search(path) is not None)
+        attempts = 4 if repeatable else 1
+        r: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(attempts):
+            r = subprocess.run(cmd, input=payload, capture_output=True, text=True, env=self._target_env(), check=False)
+            if r.returncode == 0 or not TRANSIENT_API_ERR.search(r.stderr or "") or attempt == attempts - 1:
+                break
+            time.sleep(2**attempt)
+        assert r is not None
+        if r.returncode != 0:
+            raise RuntimeError(f"gh api {method} {path}: {(r.stderr or '').strip()[:300]}")
+        return json.loads(r.stdout) if (r.stdout or "").strip() else {}
+
+    def open_pr_states(self) -> list[dict]:
+        tgt = self._safe_target()
+        return self.json(
+            "pr",
+            "list",
+            "-R",
+            tgt,
+            "--base",
+            self.base_branch,
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "number,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,author,body,mergeable,mergeStateStatus,autoMergeRequest,labels",
+            for_target=True,
+        )
+
+    def base_all_lean_state(self) -> dict:
+        tgt = self._safe_target()
+        if self.base_branch != MAIN and not EVO_BRANCH_RE.fullmatch(self.base_branch):
+            raise ValueError(f"invalid base_branch: {self.base_branch!r}")
+        ref_doc = self.target_api("GET", f"repos/{tgt}/git/ref/heads/{self.base_branch}")
+        base_sha = str(((ref_doc.get("object") or {}).get("sha")) or "")
+        if not SHA40_RE.fullmatch(base_sha):
+            raise RuntimeError(f"could not resolve {tgt}:{self.base_branch} commit SHA")
+        commit_doc = self.target_api("GET", f"repos/{tgt}/git/commits/{base_sha}")
+        base_tree_sha = str(((commit_doc.get("tree") or {}).get("sha")) or "")
+        if not SHA40_RE.fullmatch(base_tree_sha):
+            raise RuntimeError(f"could not resolve {tgt}@{base_sha[:10]} tree SHA")
+        all_doc = self.target_api("GET", f"repos/{tgt}/contents/Tengoku/All.lean?ref={base_sha}")
+        all_text = base64.b64decode(all_doc.get("content", "")).decode("utf-8")
+        return {"base_sha": base_sha, "base_tree_sha": base_tree_sha, "all_text": all_text}
+
+    def pr_all_lean_text(self, head_sha: str) -> str:
+        tgt = self._safe_target()
+        if not SHA40_RE.fullmatch(head_sha):
+            raise ValueError(f"invalid head_sha: {head_sha!r}")
+        doc = self.target_api("GET", f"repos/{tgt}/contents/Tengoku/All.lean?ref={head_sha}")
+        return base64.b64decode(doc.get("content", "")).decode("utf-8")
+
+    def _blob_bytes_by_sha(self, tgt: str, bsha: str) -> bytes:
+        if not SHA40_RE.fullmatch(bsha):
+            raise ValueError(f"invalid blob SHA: {bsha!r}")
+        doc = self.target_api("GET", f"repos/{tgt}/git/blobs/{bsha}")
+        return base64.b64decode(doc.get("content", ""))
+
+    def _blob_at_commit(self, tgt: str, commit_sha: str, rel_path: str) -> bytes:
+        if not SHA40_RE.fullmatch(commit_sha) or not rel_path or ".." in rel_path.split("/"):
+            raise ValueError(f"invalid commit/path lookup: {commit_sha!r} {rel_path!r}")
+        commit_doc = self.target_api("GET", f"repos/{tgt}/git/commits/{commit_sha}")
+        tree_sha = str(((commit_doc.get("tree") or {}).get("sha")) or "")
+        parts = [p for p in rel_path.split("/") if p]
+        for idx, seg in enumerate(parts):
+            if not SHA40_RE.fullmatch(tree_sha):
+                raise RuntimeError(f"invalid tree SHA while resolving {rel_path}")
+            tree_doc = self.target_api("GET", f"repos/{tgt}/git/trees/{tree_sha}")
+            entries = tree_doc.get("tree") if isinstance(tree_doc.get("tree"), list) else []
+            match = next((e for e in entries if isinstance(e, dict) and e.get("path") == seg), None)
+            if match is None:
+                raise RuntimeError(f"{rel_path} missing at {commit_sha[:10]}")
+            if idx == len(parts) - 1:
+                if match.get("type") != "blob":
+                    raise RuntimeError(f"{rel_path} at {commit_sha[:10]} is not a blob")
+                return self._blob_bytes_by_sha(tgt, str(match.get("sha") or ""))
+            if match.get("type") != "tree":
+                raise RuntimeError(f"{seg} in {rel_path} at {commit_sha[:10]} is not a tree")
+            tree_sha = str(match.get("sha") or "")
+        raise RuntimeError(f"empty path {rel_path!r}")
+
+    def verify_open_pr_attestation(
+        self,
+        *,
+        pr_number: int,
+        key: str,
+        part_no: int,
+        run_id: int,
+        head_ref: str,
+        head_sha: str,
+    ) -> list[tuple[str, str]]:
+        """Fail-closed PR provenance & Sigstore SLSA bundle verification (CMO-FD-17).
+
+        Verifies via GitHub's REST API that the PR lives in `self.target` (non-fork), targets `self.base_branch`,
+        was opened by the trusted intake bot at `(head_ref, head_sha)`, touches only the expected intake/extend paths,
+        and that the canonical archive rebuilt directly from the PR's Git blobs passes `gh attestation verify`
+        against `self.factory` (`refs/heads/main`, `github-hosted`, `run_id`). Returns the non-`All.lean` `(path, blob_sha)` pairs.
+        """
+        tgt = self._safe_target()
+        num = int(pr_number)
+        pno = int(part_no)
+        rid = int(run_id)
+        if num < 1 or pno < 1 or rid < 1 or not SAFE_KEY_RE.fullmatch(key):
+            raise ValueError(f"invalid PR provenance parameters: pr={num}, key={key!r}, part={pno}, run={rid}")
+        if not SAFE_REPO_RE.fullmatch(self.factory):
+            raise ValueError(f"invalid factory repository: {self.factory!r}")
+        if not BRANCH.fullmatch(head_ref) or ".." in head_ref.split("/") or not SHA40_RE.fullmatch(head_sha):
+            raise ValueError(f"invalid head_ref/head_sha on PR #{num}")
+        info = self.target_api("GET", f"repos/{tgt}/pulls/{num}")
+        if info.get("state") != "open":
+            raise RuntimeError(f"PR #{num} is no longer open")
+        head_info = info.get("head") or {}
+        base_info = info.get("base") or {}
+        head_repo_info = head_info.get("repo") or {}
+        base_repo_info = base_info.get("repo") or {}
+        if head_info.get("sha") != head_sha or head_info.get("ref") != head_ref:
+            raise RuntimeError(f"PR #{num} head moved from {head_sha[:10]} to {str(head_info.get('sha'))[:10]}")
+        if head_repo_info.get("full_name") != tgt or head_repo_info.get("fork") is not False:
+            raise RuntimeError(f"PR #{num} is a cross-repository or fork pull request")
+        if base_repo_info.get("full_name") != tgt or base_info.get("ref") != self.base_branch:
+            raise RuntimeError(f"PR #{num} base repository/branch mismatch")
+        user_info = info.get("user") or {}
+        if user_info.get("type") != "Bot" or str(user_info.get("login") or "") not in trusted_author_logins(self.author):
+            raise RuntimeError(f"PR #{num} author {user_info.get('login')!r} is not the trusted intake bot")
+        base_sha = str(base_info.get("sha") or "")
+        if not SHA40_RE.fullmatch(base_sha):
+            raise RuntimeError(f"PR #{num} missing valid base commit SHA")
+
+        ns = pascal(key)
+        umbrella_path = f"Tengoku/{ns}.lean"
+        manifest_path = f"data/intake/{key}/manifest.jsonl"
+        report_path = f"data/intake/{key}/report.json" if pno == 1 else f"data/intake/{key}/parts/{pno:03d}.json"
+        mod_prefix = f"Tengoku/{ns}/"
+
+        bundle_blobs: list[tuple[str, str]] = []
+        saw_all_lean = False
+        page = 1
+        while True:
+            if page > 10:
+                raise RuntimeError(f"PR #{num} exceeds 1000 files; refusing provenance verification")
+            rows = self.target_api("GET", f"repos/{tgt}/pulls/{num}/files?per_page=100&page={page}")
+            if not isinstance(rows, list):
+                raise RuntimeError(f"PR #{num} files response is not a list")
+            for row in rows:
+                fn = str(row.get("filename") or "")
+                st = str(row.get("status") or "")
+                bsha = str(row.get("sha") or "")
+                if not fn or ".." in fn.split("/") or fn.startswith("/"):
+                    raise RuntimeError(f"PR #{num} has unsafe path {fn!r}")
+                if fn == "Tengoku/All.lean":
+                    if pno != 1 or st != "modified":
+                        raise RuntimeError(f"PR #{num} unexpectedly touches Tengoku/All.lean (part={pno}, status={st!r})")
+                    saw_all_lean = True
+                    continue
+                if not SHA40_RE.fullmatch(bsha):
+                    raise RuntimeError(f"PR #{num} file {fn!r} missing valid blob SHA")
+                is_mod = fn.startswith(mod_prefix) and fn.endswith(".lean")
+                if pno == 1:
+                    if st != "added" or not (fn in {umbrella_path, manifest_path, report_path} or is_mod):
+                        raise RuntimeError(f"PR #{num} touches unexpected file {fn!r} (status={st!r})")
+                else:
+                    expected_mod = fn in {umbrella_path, manifest_path} and st == "modified"
+                    expected_add = (fn == report_path or is_mod) and st == "added"
+                    if not (expected_mod or expected_add):
+                        raise RuntimeError(f"PR #{num} extend part {pno} touches unexpected file {fn!r} (status={st!r})")
+                bundle_blobs.append((fn, bsha))
+            if len(rows) < 100:
+                break
+            page += 1
+
+        if (pno == 1 and not saw_all_lean) or not bundle_blobs:
+            raise RuntimeError(f"PR #{num} is missing required intake files")
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fetched = list(pool.map(lambda pair: (pair[0], self._blob_bytes_by_sha(tgt, pair[1])), bundle_blobs))
+
+        raw_members: dict[str, bytes] = {}
+        for fn, raw in fetched:
+            if fn == manifest_path:
+                if pno > 1:
+                    base_manifest = self._blob_at_commit(tgt, base_sha, manifest_path)
+                    if not raw.startswith(base_manifest):
+                        raise RuntimeError(f"PR #{num} extend manifest does not append cleanly to base")
+                    raw_members["manifest.jsonl"] = raw[len(base_manifest) :]
+                else:
+                    raw_members["manifest.jsonl"] = raw
+            elif fn == report_path:
+                raw_members["report.json"] = raw
+            else:
+                raw_members[fn] = raw
+
+        if not {"manifest.jsonl", "report.json", umbrella_path} <= set(raw_members):
+            raise RuntimeError(f"PR #{num} archive missing manifest, report, or umbrella module")
+
+        expected_run_prefix = f"https://github.com/{self.factory}/actions/runs/{rid}/"
+        verified = False
+        with tempfile.TemporaryDirectory() as td:
+            tar_path = str(Path(td) / "bundle.tar")
+            for canonical in (True, False):
+                packed: dict[str, bytes] = {}
+                for k_path, raw in raw_members.items():
+                    if canonical and k_path.endswith(".lean"):
+                        try:
+                            raw = canonical_text(raw.decode("utf-8")).encode("utf-8")
+                        except UnicodeDecodeError:
+                            pass
+                    packed[k_path] = raw
+                write_tar(packed, tar_path)
+                for wf in ("bump-library", "bump-sharded"):
+                    res = subprocess.run(
+                        [
+                            "gh",
+                            "attestation",
+                            "verify",
+                            tar_path,
+                            "--repo",
+                            self.factory,
+                            "--signer-workflow",
+                            f"{self.factory}/.github/workflows/{wf}.yml",
+                            "--deny-self-hosted-runners",
+                            "--format",
+                            "json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if res.returncode != 0:
+                        continue
+                    for cert in _parse_attestation_certs(res.stdout):
+                        if (
+                            cert.get("runnerEnvironment") == "github-hosted"
+                            and cert.get("sourceRepositoryRef") == "refs/heads/main"
+                            and str(cert.get("runInvocationURI") or "").startswith(expected_run_prefix)
+                        ):
+                            verified = True
+                            break
+                    if verified:
+                        break
+                if verified:
+                    break
+        if not verified:
+            raise RuntimeError(f"PR #{num} failed Sigstore SLSA bundle attestation check against {self.factory} run {rid}")
+        return bundle_blobs
+
+    def _enable_auto_merge_cli(self, tgt: str, num: int) -> bool:
+        r = self.run("pr", "merge", str(num), "-R", tgt, "--auto", "--merge", env=self._target_env())
+        return r.returncode == 0
+
+    def arm_auto_merge(
+        self,
+        pr_number: int,
+        *,
+        key: str,
+        part_no: int,
+        run_id: int,
+        head_ref: str,
+        head_sha: str,
+    ) -> bool:
+        tgt = self._safe_target()
+        num = int(pr_number)
+        if num < 1:
+            return False
+        self.verify_open_pr_attestation(
+            pr_number=num,
+            key=key,
+            part_no=part_no,
+            run_id=run_id,
+            head_ref=head_ref,
+            head_sha=head_sha,
+        )
+        return self._enable_auto_merge_cli(tgt, num)
+
+    def heal_all_lean_conflict(
+        self,
+        *,
+        pr_number: int,
+        key: str,
+        run_id: int,
+        head_ref: str,
+        head_sha: str,
+        base_state: dict,
+        gap: int,
+        evo_tag: str | None = None,
+        auto_merge: bool = False,
+    ) -> str:
+        """Resolve a Tengoku/All.lean merge conflict on a verified open first-part intake PR via the Git Data API,
+        preserving every isnad-tagged module blob SHA and fast-forwarding the PR branch (`force: False`)."""
+        tgt = self._safe_target()
+        num = int(pr_number)
+        g = int(gap)
+        if num < 1 or g < 0 or not SAFE_KEY_RE.fullmatch(key):
+            raise ValueError(f"invalid heal parameters: pr={num}, key={key!r}, gap={g}")
+        if not BRANCH.fullmatch(head_ref) or ".." in head_ref.split("/"):
+            raise ValueError(f"refused non-intake head_ref: {head_ref!r}")
+        if not (SHA40_RE.fullmatch(head_sha) and SHA40_RE.fullmatch(base_state["base_sha"]) and SHA40_RE.fullmatch(base_state["base_tree_sha"])):
+            raise ValueError("invalid commit or tree SHA in heal_all_lean_conflict")
+        if self.base_branch == "evolution":
+            live_evo = self.evolution_bump_id()
+            if evo_tag and live_evo != evo_tag:
+                raise RuntimeError(f"{tgt} (evolution) lean-toolchain moved to {live_evo!r}, expected {evo_tag!r}")
+        ns = pascal(key)
+        if self.exists(f"Tengoku/{ns}") or self.exists(f"Tengoku/{ns}.lean") or self.exists(f"data/intake/{key}/manifest.jsonl"):
+            raise RuntimeError(f"{tgt} ({self.base_branch}) already contains {key}; refusing conflict heal")
+        added_blobs = self.verify_open_pr_attestation(
+            pr_number=num,
+            key=key,
+            part_no=1,
+            run_id=run_id,
+            head_ref=head_ref,
+            head_sha=head_sha,
+        )
+        new_all = with_import(base_state["all_text"], f"import Tengoku.{ns}", gap=g)
+        all_blob = self.target_api(
+            "POST",
+            f"repos/{tgt}/git/blobs",
+            {"content": base64.b64encode(new_all.encode("utf-8")).decode(), "encoding": "base64"},
+        )
+        tree_entries = [{"path": "Tengoku/All.lean", "mode": "100644", "type": "blob", "sha": all_blob["sha"]}]
+        for fn, bsha in sorted(added_blobs):
+            tree_entries.append({"path": fn, "mode": "100644", "type": "blob", "sha": bsha})
+        new_tree = self.target_api("POST", f"repos/{tgt}/git/trees", {"base_tree": base_state["base_tree_sha"], "tree": tree_entries})
+        bot_name = os.environ.get("BOT_NAME") or "tengoku-intake[bot]"
+        bot_email = os.environ.get("BOT_EMAIL") or "tengoku-intake[bot]@users.noreply.github.com"
+        who = {"name": bot_name, "email": bot_email}
+        msg = (
+            f"intake: rebase {key} Tengoku/All.lean onto {self.base_branch} (gap {g})\n\n"
+            f"Signed-off-by: {bot_name} <{bot_email}>\n"
+        )
+        commit = self.target_api(
+            "POST",
+            f"repos/{tgt}/git/commits",
+            {"message": msg, "tree": new_tree["sha"], "parents": [head_sha, base_state["base_sha"]], "author": who, "committer": who},
+        )
+        self.target_api("PATCH", f"repos/{tgt}/git/refs/heads/{head_ref}", {"sha": commit["sha"], "force": False})
+        if auto_merge:
+            self._enable_auto_merge_cli(tgt, num)
+        return str(commit["sha"])
+
 
 def open_pr(
     target: str,
@@ -236,6 +711,8 @@ def open_pr(
         cmd += ["--evo-tag", evo_tag]
     if act["depends_on"]:
         cmd += ["--depends-on", act["depends_on"]]
+    if act.get("gap") is not None:
+        cmd += ["--gap", str(int(act["gap"]))]
     env = None
     if auto_merge and (act["depends_on"] or auto_first):  # a first part only when the lane says so: LANE_AUTOMERGE_FIRST
         cmd += ["--auto-merge"]
@@ -254,11 +731,122 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
         if evo_id and callable(cache_ready) and not cache_ready(evo_id):
             print(f"evolution cache cache-latest-evo-{evo_id} is not published yet on {a.target}; deferring PR opening until build.yml completes")
             return {"opened": [], "skipped": {"*": f"waiting for cache-latest-evo-{evo_id}"}, "failed": []}
-    by_key = parse_prs(gh.prs(), base_branch=base_br, evo_tag=evo_tag)
+    trusted_author = getattr(a, "author", None) or getattr(gh, "author", "app/tengoku-intake") or "app/tengoku-intake"
+    by_key = parse_prs(gh.prs(), base_branch=base_br, evo_tag=evo_tag, target=a.target, author=trusted_author)
+    run_rows = gh.runs()
+    valid_runs_by_key = verified_run_ids_by_key(run_rows, base_branch=base_br, evo_tag=evo_tag)
+    factory_repo = getattr(a, "factory", None) or getattr(gh, "factory", FACTORY) or FACTORY
+    occupied_gaps: set[int] = set()
+    num_all_imports: int | None = None
+    healed: list[str] = []
+    open_states_fn = getattr(gh, "open_pr_states", None)
+    base_all_fn = getattr(gh, "base_all_lean_state", None)
+    if callable(open_states_fn) and callable(base_all_fn):
+        want_evo = resolve_evo_id(base_br, evo_tag)
+        open_rows = open_states_fn()
+        if not a.dry_run and any(
+            (m := BRANCH.match(str(r.get("headRefName") or "")))
+            and m["evo"] == want_evo
+            and int(m["part"] or 1) == 1
+            and is_verified_open_intake_pr(
+                r,
+                target=a.target,
+                author=trusted_author,
+                factory=factory_repo,
+                key=m["key"],
+                run_id=int(m["run"]),
+                valid_runs_by_key=valid_runs_by_key,
+            )
+            and r.get("mergeable") == "UNKNOWN"
+            for r in open_rows
+        ):
+            sleep(5)
+            open_rows = open_states_fn()
+        base_state = base_all_fn()
+        num_all_imports = sum(1 for ln in base_state["all_text"].split("\n") if ln.startswith("import "))
+        conflicting: list[tuple[int, str, int, str, str]] = []
+        for r in sorted(open_rows, key=lambda x: int(x.get("number") or 0)):
+            m = BRANCH.match(str(r.get("headRefName") or ""))
+            if not m or m["evo"] != want_evo:
+                continue
+            k = m["key"]
+            run_id = int(m["run"])
+            if not is_verified_open_intake_pr(
+                r,
+                target=a.target,
+                author=trusted_author,
+                factory=factory_repo,
+                key=k,
+                run_id=run_id,
+                valid_runs_by_key=valid_runs_by_key,
+            ):
+                continue
+            labels = {str(lb.get("name") or "") for lb in (r.get("labels") or []) if isinstance(lb, dict)}
+            if "ejected" in labels:
+                continue
+            num = int(r["number"])
+            part_no = int(m["part"] or 1)
+            href = str(r["headRefName"])
+            hsha = str(r.get("headRefOid") or "")
+            mergeable = str(r.get("mergeable") or "")
+            mstatus = str(r.get("mergeStateStatus") or "")
+            if part_no == 1 and (mergeable == "CONFLICTING" or mstatus == "DIRTY"):
+                conflicting.append((num, k, run_id, href, hsha))
+                continue
+            if part_no == 1 and SHA40_RE.fullmatch(hsha) and callable(getattr(gh, "pr_all_lean_text", None)):
+                try:
+                    pr_all = gh.pr_all_lean_text(hsha)
+                    occupied_gaps |= occupied_gaps_of_line(base_state["all_text"], pr_all, f"import Tengoku.{pascal(k)}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"warning: could not inspect All.lean gap for open PR #{num} ({k}): {exc}")
+            should_arm = a.auto_merge and (part_no > 1 or a.auto_merge_first)
+            if not a.dry_run and should_arm and not r.get("autoMergeRequest") and mergeable == "MERGEABLE":
+                if callable(getattr(gh, "arm_auto_merge", None)):
+                    try:
+                        if gh.arm_auto_merge(
+                            num,
+                            key=k,
+                            part_no=part_no,
+                            run_id=run_id,
+                            head_ref=href,
+                            head_sha=hsha,
+                        ):
+                            print(f"re-armed auto-merge on open PR #{num} ({k} part {part_no})")
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"warning: refused to arm auto-merge on PR #{num} ({k}): {exc}")
+        for num, k, run_id, href, hsha in conflicting:
+            if a.keys and k not in set(a.keys.split()):
+                continue
+            g = choose_free_gap(f"import Tengoku.{pascal(k)}", num_all_imports, occupied_gaps)
+            if g is None:
+                print(f"deferring All.lean conflict heal for PR #{num} ({k}): all non-adjacent gaps occupied on {base_br}")
+                break
+            if a.dry_run:
+                print(f"DRY-HEAL #{num} ({k}) -> gap {g}")
+                occupied_gaps.add(g)
+                healed.append(k)
+                continue
+            try:
+                new_sha = gh.heal_all_lean_conflict(
+                    pr_number=num,
+                    key=k,
+                    run_id=run_id,
+                    head_ref=href,
+                    head_sha=hsha,
+                    base_state=base_state,
+                    gap=g,
+                    evo_tag=evo_tag,
+                    auto_merge=(a.auto_merge and a.auto_merge_first),
+                )
+                print(f"healed All.lean conflict on PR #{num} ({k}) -> gap {g} ({new_sha[:10]})")
+                occupied_gaps.add(g)
+                healed.append(k)
+            except Exception as exc:  # noqa: BLE001
+                print(f"warning: failed to heal All.lean conflict on PR #{num} ({k}): {exc}")
     open_now = sum(1 for ps in by_key.values() for p in ps if p.state == "OPEN")
     room = budget(open_now, gh.opened_since(now - timedelta(hours=24)), a.max_open, a.daily_cap, a.per_tick)
     print(f"open intake/extend PRs: {open_now}; this tick opens at most {room} (max-open {a.max_open}, daily cap {a.daily_cap}, per tick {a.per_tick})")
-    bundles = newest_bundles(gh.runs(), now, base_branch=base_br, evo_tag=evo_tag)
+    bundles = newest_bundles(run_rows, now, base_branch=base_br, evo_tag=evo_tag)
     wanted = set(a.keys.split()) if a.keys else None
     opened, skipped, failed = [], {}, []
     for key, (run, _, from_tree) in sorted(bundles.items(), key=lambda kv: kv[1][1]):  # oldest bundle first: they expire first
@@ -273,9 +861,18 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
             skipped[key] = str(what)
             continue
         assert isinstance(what, dict)
+        chosen_gap: int | None = None
+        if num_all_imports is not None and not what["depends_on"]:
+            chosen_gap = choose_free_gap(f"import Tengoku.{pascal(key)}", num_all_imports, occupied_gaps)
+            if chosen_gap is None:
+                skipped[key] = "waiting for free non-adjacent gap in Tengoku/All.lean"
+                continue
+            what = {**what, "gap": chosen_gap}
         line = f"{key} part {what['part']} from run {what['run']}" + (f" (after {what['depends_on']})" if what["depends_on"] else "")
         if a.dry_run:
             print("DRY", line)
+            if chosen_gap is not None:
+                occupied_gaps.add(chosen_gap)
             opened.append(key)
             continue
         base_br = getattr(a, "base_branch", MAIN) or MAIN
@@ -288,6 +885,8 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
         tail = (r.stdout.strip().splitlines() or [""])[-1]
         if r.returncode == 0:
             print("opened", line, "->", tail)
+            if chosen_gap is not None:
+                occupied_gaps.add(chosen_gap)
             opened.append(key)
             if len(opened) < room:
                 sleep(a.pace)

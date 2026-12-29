@@ -395,6 +395,352 @@ class OpenPrCommand(unittest.TestCase):
         self.assertEqual(res_ready["opened"], ["alpha"])
         self.assertEqual(opened_calls, [("alpha", "evolution", "v4.38.0-rc2")])
 
+    def test_conflicting_first_parts_are_healed_and_gaps_spaced_apart(self):
+        base_all = "import Tengoku.Seed\nimport Tengoku.EquationalTheories\nimport Tengoku.Fagin\nimport Tengoku.Qrcp\nimport Tengoku.CharSet\n"
+
+        class HealGh(FakeGh):
+            def __init__(self):
+                super().__init__(
+                    prs=rows(
+                        (101, "OPEN", "intake/v4.38.0-rc2/alpha-100000001-part-001", "intake: alpha part 1 of 1"),
+                        (102, "OPEN", "intake/v4.38.0-rc2/beta-100000002-part-001", "intake: beta part 1 of 1"),
+                        (103, "MERGED", "intake/v4.38.0-rc2/giant-100000003-part-001", "intake: giant part 1 of 2"),
+                    ),
+                    runs=[
+                        {
+                            "databaseId": 100000001,
+                            "displayTitle": "bump alpha [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "databaseId": 100000002,
+                            "displayTitle": "bump beta [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "databaseId": 100000003,
+                            "displayTitle": "bump-sharded giant [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "databaseId": 100000004,
+                            "displayTitle": "bump gamma [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        {
+                            "databaseId": 100000005,
+                            "displayTitle": "bump delta [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "headBranch": "main",
+                            "createdAt": (NOW - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                    ],
+                )
+                self.heals = []
+
+            def evolution_bump_id(self):
+                return "v4.38.0-rc2"
+
+            def evolution_cache_ready(self, evo_id: str) -> bool:
+                return True
+
+            def open_pr_states(self):
+                return [
+                    {
+                        "number": 101,
+                        "headRefName": "intake/v4.38.0-rc2/alpha-100000001-part-001",
+                        "headRefOid": "a" * 40,
+                        "isCrossRepository": False,
+                        "headRepository": {"name": "t", "nameWithOwner": "o/t"},
+                        "headRepositoryOwner": {"login": "o"},
+                        "author": {"is_bot": True, "login": "app/tengoku-intake"},
+                        "body": "run https://github.com/competemath/emissary-archangel/actions/runs/100000001",
+                        "mergeable": "CONFLICTING",
+                        "mergeStateStatus": "DIRTY",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                    {
+                        "number": 102,
+                        "headRefName": "intake/v4.38.0-rc2/beta-100000002-part-001",
+                        "headRefOid": "b" * 40,
+                        "isCrossRepository": False,
+                        "headRepository": {"name": "t", "nameWithOwner": "o/t"},
+                        "headRepositoryOwner": {"login": "o"},
+                        "author": {"is_bot": True, "login": "app/tengoku-intake"},
+                        "body": "run https://github.com/competemath/emissary-archangel/actions/runs/100000002",
+                        "mergeable": "CONFLICTING",
+                        "mergeStateStatus": "DIRTY",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                ]
+
+            def base_all_lean_state(self):
+                return {"base_sha": "c" * 40, "base_tree_sha": "d" * 40, "all_text": base_all}
+
+            def heal_all_lean_conflict(self, **kw):
+                self.heals.append((kw["pr_number"], kw["key"], kw["gap"], kw["auto_merge"]))
+                return "e" * 40
+
+        gh = HealGh()
+        opened_acts = []
+
+        def opener(target, key, act, auto_merge, auto_first=False, base_branch="main", evo_tag=None):
+            opened_acts.append((key, act))
+            return subprocess.CompletedProcess([], 0, stdout="https://x/pull/200", stderr="")
+
+        res = io.tick(args(base_branch="evolution", auto_merge=True, auto_merge_first=True), gh, opener=opener, sleep=lambda s: None, now=NOW)
+        self.assertEqual([h[1] for h in gh.heals], ["alpha", "beta"])
+        # 5 imports -> max 3 non-adjacent gaps (0, 2, 4): alpha + beta take 2 gaps, gamma takes the 3rd, delta is deferred, while extend PR giant part 2 still opens!
+        self.assertEqual(res["opened"], ["giant", "gamma"])
+        self.assertIn("non-adjacent gap", res["skipped"].get("delta", ""))
+        all_gaps = [h[2] for h in gh.heals] + [act["gap"] for k, act in opened_acts if k == "gamma"]
+        self.assertEqual(len(all_gaps), 3)
+        for i, g1 in enumerate(all_gaps):
+            for g2 in all_gaps[i + 1 :]:
+                self.assertGreaterEqual(abs(g1 - g2), 2)
+
+    def test_cmo_fd_17_fork_or_unprovenanced_prs_never_arm_auto_merge_or_heal(self):
+        """Regression test for Hacktron CMO-FD-17: fork PRs, untrusted authors, unknown/non-main runs,
+        and unattested archives must never be re-armed for auto-merge or rebased."""
+        import base64
+        import json
+
+        class ProvGh(FakeGh):
+            def __init__(self):
+                super().__init__(
+                    prs=[
+                        # Attacker fork PRs matching BRANCH must be ignored by parse_prs as well
+                        {
+                            "number": 901,
+                            "state": "OPEN",
+                            "headRefName": "intake/example-123456789-part-002",
+                            "title": "extend: example part 2",
+                            "isCrossRepository": True,
+                            "headRepository": {"name": "tengoku", "nameWithOwner": "attacker/tengoku"},
+                            "headRepositoryOwner": {"login": "attacker"},
+                            "author": {"is_bot": False, "login": "attacker"},
+                        },
+                        {
+                            "number": 905,
+                            "state": "OPEN",
+                            "headRefName": "intake/legit-555555555-part-002",
+                            "title": "extend: legit part 2",
+                            "isCrossRepository": False,
+                            "headRepository": {"name": "tengoku", "nameWithOwner": "competemath/tengoku"},
+                            "headRepositoryOwner": {"login": "competemath"},
+                            "author": {"is_bot": True, "login": "app/tengoku-intake"},
+                        },
+                    ],
+                    runs=[
+                        # Valid succeeded main-branch run for `example` AND `legit`
+                        run_row(123456789, "example", 1),
+                        run_row(555555555, "legit", 1),
+                        # Feature-branch run must NOT be accepted
+                        {
+                            "databaseId": 777777777,
+                            "displayTitle": "bump featlib",
+                            "conclusion": "success",
+                            "headBranch": "feat/untrusted",
+                            "createdAt": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                    ],
+                )
+                self.armed = []
+                self.heals = []
+
+            def open_pr_states(self):
+                return [
+                    # 1. CMO-FD-17 PoC steps 1-4: Fork extend PR matching a real run ID
+                    {
+                        "number": 901,
+                        "headRefName": "intake/example-123456789-part-002",
+                        "headRefOid": "1" * 40,
+                        "isCrossRepository": True,
+                        "headRepository": {"name": "tengoku", "nameWithOwner": "attacker/tengoku"},
+                        "headRepositoryOwner": {"login": "attacker"},
+                        "author": {"is_bot": True, "login": "app/tengoku-intake"},
+                        "body": "https://github.com/competemath/emissary-archangel/actions/runs/123456789",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                    # 2. CMO-FD-17 PoC step 5: Fork first-part PR (both MERGEABLE and CONFLICTING variants)
+                    {
+                        "number": 902,
+                        "headRefName": "intake/example-123456789",
+                        "headRefOid": "2" * 40,
+                        "isCrossRepository": True,
+                        "headRepository": {"name": "tengoku", "nameWithOwner": "attacker/tengoku"},
+                        "headRepositoryOwner": {"login": "attacker"},
+                        "author": {"is_bot": False, "login": "attacker"},
+                        "body": "https://github.com/competemath/emissary-archangel/actions/runs/123456789",
+                        "mergeable": "CONFLICTING",
+                        "mergeStateStatus": "DIRTY",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                    # 3. Same-repo PR by untrusted human author
+                    {
+                        "number": 903,
+                        "headRefName": "intake/example-123456789-part-002",
+                        "headRefOid": "3" * 40,
+                        "isCrossRepository": False,
+                        "headRepository": {"name": "tengoku", "nameWithOwner": "competemath/tengoku"},
+                        "headRepositoryOwner": {"login": "competemath"},
+                        "author": {"is_bot": False, "login": "mallory"},
+                        "body": "https://github.com/competemath/emissary-archangel/actions/runs/123456789",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                    # 4. Same-repo bot PR referencing a non-main feature-branch run
+                    {
+                        "number": 904,
+                        "headRefName": "intake/featlib-777777777-part-002",
+                        "headRefOid": "4" * 40,
+                        "isCrossRepository": False,
+                        "headRepository": {"name": "tengoku", "nameWithOwner": "competemath/tengoku"},
+                        "headRepositoryOwner": {"login": "competemath"},
+                        "author": {"is_bot": True, "login": "app/tengoku-intake"},
+                        "body": "https://github.com/competemath/emissary-archangel/actions/runs/777777777",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                    # 5. Verified same-repo bot PR from succeeded main factory run
+                    {
+                        "number": 905,
+                        "headRefName": "intake/legit-555555555-part-002",
+                        "headRefOid": "5" * 40,
+                        "isCrossRepository": False,
+                        "headRepository": {"name": "tengoku", "nameWithOwner": "competemath/tengoku"},
+                        "headRepositoryOwner": {"login": "competemath"},
+                        "author": {"is_bot": True, "login": "app/tengoku-intake"},
+                        "body": "https://github.com/competemath/emissary-archangel/actions/runs/555555555",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "autoMergeRequest": None,
+                        "labels": [],
+                    },
+                ]
+
+            def base_all_lean_state(self):
+                return {"base_sha": "c" * 40, "base_tree_sha": "d" * 40, "all_text": "import Tengoku.Seed\n"}
+
+            def arm_auto_merge(self, pr_number, **kw):
+                self.armed.append((pr_number, kw["key"], kw["part_no"], kw["run_id"]))
+                return True
+
+            def heal_all_lean_conflict(self, **kw):
+                self.heals.append(kw["pr_number"])
+                return "e" * 40
+
+        pgh = ProvGh()
+        opened = []
+
+        def opener(target, key, act, auto_merge, auto_first=False, base_branch="main", evo_tag=None):
+            opened.append(key)
+            return subprocess.CompletedProcess([], 0, stdout="https://x/pull/999", stderr="")
+
+        io.tick(
+            args(target="competemath/tengoku", author="app/tengoku-intake", auto_merge=True, auto_merge_first=True),
+            pgh,
+            opener=opener,
+            sleep=lambda s: None,
+            now=NOW,
+        )
+        # Only #905 (legit) was re-armed; fork #901/#902, human #903, and feature-run #904 were completely ignored!
+        self.assertEqual(pgh.armed, [(905, "legit", 2, 555555555)])
+        self.assertEqual(pgh.heals, [])
+        # And fork #901 did NOT block legitimate `example` from opening!
+        self.assertIn("example", opened)
+
+        # Also test Gh.arm_auto_merge defense-in-depth REST + Sigstore SLSA verification directly:
+        real_gh = io.Gh("competemath/tengoku", "competemath/emissary-archangel", "app/tengoku-intake")
+        b64 = lambda s: base64.b64encode(s.encode("utf-8")).decode()
+        api_map = {
+            "repos/competemath/tengoku/pulls/905": {
+                "state": "open",
+                "head": {
+                    "sha": "5" * 40,
+                    "ref": "intake/legit-555555555-part-001",
+                    "repo": {"full_name": "competemath/tengoku", "fork": False},
+                },
+                "base": {
+                    "sha": "6" * 40,
+                    "ref": "main",
+                    "repo": {"full_name": "competemath/tengoku"},
+                },
+                "user": {"type": "Bot", "login": "tengoku-intake[bot]"},
+            },
+            "repos/competemath/tengoku/pulls/905/files?per_page=100&page=1": [
+                {"filename": "Tengoku/All.lean", "status": "modified", "sha": "a" * 40},
+                {"filename": "Tengoku/Legit.lean", "status": "added", "sha": "b" * 40},
+                {"filename": "data/intake/legit/manifest.jsonl", "status": "added", "sha": "c" * 40},
+                {"filename": "data/intake/legit/report.json", "status": "added", "sha": "d" * 40},
+            ],
+            f"repos/competemath/tengoku/git/blobs/{'b' * 40}": {"content": b64("import Tengoku\n")},
+            f"repos/competemath/tengoku/git/blobs/{'c' * 40}": {"content": b64('{"name":"t"}\n')},
+            f"repos/competemath/tengoku/git/blobs/{'d' * 40}": {"content": b64('{"theorems":1}\n')},
+        }
+        with mock.patch.object(real_gh, "target_api", side_effect=lambda m, p, b=None: api_map[p]):
+            with mock.patch.object(
+                io.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="no attestation"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "failed Sigstore SLSA bundle attestation"):
+                    real_gh.arm_auto_merge(
+                        905,
+                        key="legit",
+                        part_no=1,
+                        run_id=555555555,
+                        head_ref="intake/legit-555555555-part-001",
+                        head_sha="5" * 40,
+                    )
+            valid_cert = json.dumps([
+                {
+                    "verificationResult": {
+                        "signature": {
+                            "certificate": {
+                                "runnerEnvironment": "github-hosted",
+                                "sourceRepositoryRef": "refs/heads/main",
+                                "runInvocationURI": "https://github.com/competemath/emissary-archangel/actions/runs/555555555/attempts/1",
+                            }
+                        }
+                    }
+                }
+            ])
+            with mock.patch.object(
+                io.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=valid_cert, stderr=""),
+            ), mock.patch.object(real_gh, "_enable_auto_merge_cli", return_value=True) as cli_merge:
+                self.assertTrue(
+                    real_gh.arm_auto_merge(
+                        905,
+                        key="legit",
+                        part_no=1,
+                        run_id=555555555,
+                        head_ref="intake/legit-555555555-part-001",
+                        head_sha="5" * 40,
+                    )
+                )
+                cli_merge.assert_called_once_with("competemath/tengoku", 905)
+
 
 if __name__ == "__main__":
     unittest.main()

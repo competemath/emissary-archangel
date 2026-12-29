@@ -34,9 +34,12 @@ from pathlib import Path
 # The deprecation fixer below is Mathlib's scripts/fix_deprecations.py (Apache-2.0, Mathlib contributors) reading our own build
 # log instead of running `lake build --no-build` (which replays only warnings Lake itself built; the tolerant build is not Lake's)
 DEPRECATED_AT = re.compile(r"^warning: (?:\./)*(\S+?\.lean):(\d+):(\d+): .*?`([^`]+)` has been deprecated.*?[Uu]se `([^`]+)` instead")
+UNKNOWN_IDENT_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): .*?[Uu]nknown (?:constant|identifier) `([^`]+)`")
+UNHANDLED_ZERO_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid alternative name `zero`: There are no unhandled alternatives")
 BAD_IMPORT = re.compile(r"error: (\S+\.lean): bad import '([^']+)'")
 UNKNOWN = re.compile(r"error: (\S+\.lean):\d+:\d+: .*?[Uu]nknown (?:identifier|constant|namespace)")
 IMPORT_LINE = re.compile(r"^(?P<pre>\s*(?:(?:public|private|meta)\s+)*import\s+)(?P<mod>[\w.«»]+)\s*$")
+EXPIRED_DEPS_PATH = Path(__file__).with_name("expired-deprecations.json")
 
 
 def lean_files(lib: Path, roots: list[str]) -> list[Path]:
@@ -97,6 +100,143 @@ def fix_deprecations(lib: Path, log: str) -> tuple[int, int]:
                     break
         if changed:
             path.write_text("".join(lines))
+            files += 1
+    return total, files
+
+
+def _safe_lib_file(lib: Path, rel: str) -> Path | None:
+    if not rel or ".." in Path(rel).parts:
+        return None
+    root = lib.resolve()
+    cand = (root / rel).resolve()
+    if not cand.is_relative_to(root) or not cand.is_file():
+        return None
+    return cand
+
+
+def fix_expired_deprecations(lib: Path, log: str, table_path: Path = EXPIRED_DEPS_PATH) -> tuple[int, int]:
+    """Position-exact rewrites for Mathlib `@[deprecated]` aliases removed between v4.34 and v4.38, applied ONLY
+    when the compiler reports `Unknown constant/identifier` at that exact `file:line:col`."""
+    if not table_path.is_file():
+        return 0, 0
+    doc = json.loads(table_path.read_text(encoding="utf-8"))
+    qual: dict[str, str] = doc.get("qualified") or {}
+    short: dict[str, str] = doc.get("unambiguous_short") or {}
+    by_file: dict[Path, list[tuple[int, int, str, str]]] = {}
+    for ln in log.splitlines():
+        m = UNKNOWN_IDENT_AT.match(ln)
+        if not m:
+            continue
+        safe_path = _safe_lib_file(lib, m.group(1))
+        if safe_path is None:
+            continue
+        unk = m.group(4)
+        if unk in qual:
+            old_n, new_n = unk, qual[unk]
+        elif unk in short:
+            old_n, new_n = unk, short[unk]
+        else:
+            continue
+        by_file.setdefault(safe_path, []).append((int(m.group(2)), int(m.group(3)), old_n, new_n))
+    total = files = 0
+    ident_tail = re.compile(r"[\w']")
+    for path, items in sorted(by_file.items()):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        changed = False
+        for line_no, col, old, new in sorted(set(items), reverse=True):
+            if line_no - 1 >= len(lines) or line_no < 1:
+                continue
+            text = lines[line_no - 1]
+            if new.startswith("_root_."):
+                candidates = [(old, new)]
+            else:
+                op, np = old.split("."), new.split(".")
+                candidates = [
+                    (".".join(op[i:]), ".".join(np[i:]) if i < len(np) else new)
+                    for i in range(len(op))
+                ]
+            for o, n in candidates:
+                end_col = col + len(o)
+                if text[col:end_col] == o and not ident_tail.match(text[end_col : end_col + 1]):
+                    lines[line_no - 1] = text[:col] + n + text[end_col:]
+                    changed = True
+                    total += 1
+                    break
+        if changed:
+            path.write_text("".join(lines), encoding="utf-8")
+            files += 1
+    return total, files
+
+
+def fix_unhandled_zero_alternatives(lib: Path, log: str) -> tuple[int, int]:
+    """Remove superfluous `| zero => ...` induction arms when Lean reports `Invalid alternative name 'zero': There are no unhandled alternatives`
+    (e.g. `TensorProduct.inductionOn` in Mathlib >= v4.37, where `tmul` and `add` already cover all alternatives)."""
+    by_file: dict[Path, set[tuple[int, int]]] = {}
+    for ln in log.splitlines():
+        m = UNHANDLED_ZERO_AT.match(ln)
+        if m:
+            safe_path = _safe_lib_file(lib, m.group(1))
+            if safe_path is not None:
+                by_file.setdefault(safe_path, set()).add((int(m.group(2)), int(m.group(3))))
+    total = files = 0
+    same_line_next_sib = re.compile(r"^(\|[ \t]*zero[ \t]*=>.*?)(?=[ \t]+\|(?![|])[ \t]*[\w`«])")
+    same_line_tail_zero = re.compile(r"[ \t]*\|[ \t]*zero[ \t]*=>[^\r\n]*")
+    for path, locs in sorted(by_file.items()):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        changed = False
+        for line_no, col in sorted(locs, reverse=True):
+            idx = line_no - 1
+            if idx < 0 or idx >= len(lines):
+                continue
+            line_txt = lines[idx]
+            if 0 <= col < len(line_txt):
+                m_mid = same_line_next_sib.match(line_txt[col:])
+                if m_mid:
+                    cut_end = col + m_mid.end(1)
+                    while cut_end < len(line_txt) and line_txt[cut_end] in " \t":
+                        cut_end += 1
+                    lines[idx] = line_txt[:col] + line_txt[cut_end:]
+                    changed = True
+                    total += 1
+                    continue
+                if re.search(r"\|(?![|])[ \t]*[\w`«]", line_txt[:col]):
+                    m_tail = same_line_tail_zero.match(line_txt, max(0, col - 1))
+                    if m_tail and m_tail.start() <= col:
+                        eol = "\r\n" if line_txt.endswith("\r\n") else ("\n" if line_txt.endswith("\n") else "")
+                        lines[idx] = line_txt[: m_tail.start()].rstrip(" \t") + eol
+                        changed = True
+                        total += 1
+                        continue
+            m_arm = re.match(r"^([ \t]*)\|[ \t]*zero[ \t]*=>", line_txt)
+            if not m_arm:
+                continue
+            ind = m_arm.group(1)
+            sib_re = re.compile(r"^" + re.escape(ind) + r"\|(?![|])")
+            end = idx + 1
+            while end < len(lines):
+                s = lines[end].strip()
+                if not s or s.startswith("--"):
+                    k = end + 1
+                    while k < len(lines) and (not lines[k].strip() or lines[k].strip().startswith("--")):
+                        k += 1
+                    if k >= len(lines) or sib_re.match(lines[k]) or (len(lines[k]) - len(lines[k].lstrip(" \t"))) <= len(ind):
+                        break
+                    end += 1
+                    continue
+                if sib_re.match(lines[end]):
+                    break
+                if (len(lines[end]) - len(lines[end].lstrip(" \t"))) <= len(ind):
+                    break
+                end += 1
+            has_sibling = (end < len(lines) and bool(sib_re.match(lines[end]))) or (
+                idx > 0 and any(bool(sib_re.match(lines[p])) for p in range(max(0, idx - 15), idx))
+            )
+            if has_sibling:
+                del lines[idx:end]
+                changed = True
+                total += 1
+        if changed:
+            path.write_text("".join(lines), encoding="utf-8")
             files += 1
     return total, files
 
@@ -177,15 +317,30 @@ def repair(a: argparse.Namespace) -> None:
     moves = json.loads(Path(a.moves).read_text())["moves"] if a.moves and Path(a.moves).exists() else {}
     state_path = Path(a.state)
     state = json.loads(state_path.read_text()) if state_path.exists() else {"replaced": {}}
-    summary = {"round": a.round, "moved_imports": 0, "fell_back_to_all": 0, "deprecations_fixed": 0, "files_changed": []}
+    summary = {
+        "round": a.round,
+        "moved_imports": 0,
+        "fell_back_to_all": 0,
+        "deprecations_fixed": 0,
+        "expired_deprecations_fixed": 0,
+        "unhandled_zero_alts_fixed": 0,
+        "files_changed": [],
+    }
 
-    # 0. deprecations: Mathlib's fixer, over the warnings of the last build log. Done before the import edits: a warning's line
-    #    and column are positions in the file that was built, and a rewritten import line shifts every line below it
+    # 0. deprecations and exact-position v4.38 source repairs, BEFORE any import edits shift line numbers
     if a.deprecations:
         n, nfiles = fix_deprecations(lib, log)
         summary["deprecations_fixed"] = n
         if nfiles:
             summary["files_changed"].append(f"({nfiles} files by fix_deprecations)")
+        ne, nefiles = fix_expired_deprecations(lib, log)
+        summary["expired_deprecations_fixed"] = ne
+        if nefiles:
+            summary["files_changed"].append(f"({nefiles} files by fix_expired_deprecations)")
+        nz, nzfiles = fix_unhandled_zero_alternatives(lib, log)
+        summary["unhandled_zero_alts_fixed"] = nz
+        if nzfiles:
+            summary["files_changed"].append(f"({nzfiles} files by fix_unhandled_zero_alternatives)")
     # 1. a replacement that a later build found insufficient (the file now has unknown names) becomes `import Mathlib`
     files_with_unknown = {m.group(1) for m in UNKNOWN.finditer(log)}
     for f, repl in list(state["replaced"].items()):
@@ -225,7 +380,13 @@ def repair(a: argparse.Namespace) -> None:
             summary["files_changed"].append(f)
 
     state_path.write_text(json.dumps(state, indent=1))
-    summary["changed"] = bool(summary["moved_imports"] or summary["fell_back_to_all"] or summary["deprecations_fixed"])
+    summary["changed"] = bool(
+        summary["moved_imports"]
+        or summary["fell_back_to_all"]
+        or summary["deprecations_fixed"]
+        or summary["expired_deprecations_fixed"]
+        or summary["unhandled_zero_alts_fixed"]
+    )
     Path(a.out).write_text(json.dumps(summary, indent=1))
     print(json.dumps({k: v for k, v in summary.items() if k != "files_changed"}))
 
