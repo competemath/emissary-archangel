@@ -92,7 +92,7 @@ def gap_of(line: str, imports: int) -> int:
 
 def choose_free_gap(line: str, imports: int, occupied: set[int] | frozenset[int] = frozenset()) -> int | None:
     """Pick a deterministic gap g in [0, imports] at distance >= 2 from every occupied gap, or None if full.
-    Git's 3-way merge uses 3 context lines, so two concurrent insertions into Tengoku/All.lean merge cleanly iff |g1 - g2| >= 2.
+    Git's 3-way merge treats |g1 - g2| >= 2 as a sufficient conservative spacing rule for concurrent insertions into Tengoku/All.lean.
     When All.lean has < 24 imports (e.g. a freshly seeded evolution branch), even-indexed gaps pack ceil((imports + 1) / 2)
     concurrent first-part PRs without collision; once larger, probes outward from the library's SHA-1 gap."""
     if imports < 0:

@@ -34,8 +34,8 @@ from pathlib import Path
 # The deprecation fixer below is Mathlib's scripts/fix_deprecations.py (Apache-2.0, Mathlib contributors) reading our own build
 # log instead of running `lake build --no-build` (which replays only warnings Lake itself built; the tolerant build is not Lake's)
 DEPRECATED_AT = re.compile(r"^warning: (?:\./)*(\S+?\.lean):(\d+):(\d+): .*?`([^`]+)` has been deprecated.*?[Uu]se `([^`]+)` instead")
-UNKNOWN_IDENT_AT = re.compile(r"^error: (?:\./)*(\S+?\.lean):(\d+):(\d+): .*?[Uu]nknown (?:constant|identifier) `([^`]+)`")
-UNHANDLED_ZERO_AT = re.compile(r"^error: (?:\./)*(\S+?\.lean):(\d+):(\d+): Invalid alternative name `zero`: There are no unhandled alternatives")
+UNKNOWN_IDENT_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): .*?[Uu]nknown (?:constant|identifier) `([^`]+)`")
+UNHANDLED_ZERO_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid alternative name `zero`: There are no unhandled alternatives")
 BAD_IMPORT = re.compile(r"error: (\S+\.lean): bad import '([^']+)'")
 UNKNOWN = re.compile(r"error: (\S+\.lean):\d+:\d+: .*?[Uu]nknown (?:identifier|constant|namespace)")
 IMPORT_LINE = re.compile(r"^(?P<pre>\s*(?:(?:public|private|meta)\s+)*import\s+)(?P<mod>[\w.«»]+)\s*$")
@@ -171,22 +171,43 @@ def fix_expired_deprecations(lib: Path, log: str, table_path: Path = EXPIRED_DEP
 def fix_unhandled_zero_alternatives(lib: Path, log: str) -> tuple[int, int]:
     """Remove superfluous `| zero => ...` induction arms when Lean reports `Invalid alternative name 'zero': There are no unhandled alternatives`
     (e.g. `TensorProduct.inductionOn` in Mathlib >= v4.37, where `tmul` and `add` already cover all alternatives)."""
-    by_file: dict[Path, set[int]] = {}
+    by_file: dict[Path, set[tuple[int, int]]] = {}
     for ln in log.splitlines():
         m = UNHANDLED_ZERO_AT.match(ln)
         if m:
             safe_path = _safe_lib_file(lib, m.group(1))
             if safe_path is not None:
-                by_file.setdefault(safe_path, set()).add(int(m.group(2)))
+                by_file.setdefault(safe_path, set()).add((int(m.group(2)), int(m.group(3))))
     total = files = 0
-    for path, line_nos in sorted(by_file.items()):
+    same_line_next_sib = re.compile(r"^(\|[ \t]*zero[ \t]*=>.*?)(?=[ \t]+\|(?![|])[ \t]*[\w`«])")
+    same_line_tail_zero = re.compile(r"[ \t]*\|[ \t]*zero[ \t]*=>[^\r\n]*")
+    for path, locs in sorted(by_file.items()):
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         changed = False
-        for line_no in sorted(line_nos, reverse=True):
+        for line_no, col in sorted(locs, reverse=True):
             idx = line_no - 1
             if idx < 0 or idx >= len(lines):
                 continue
-            m_arm = re.match(r"^([ \t]*)\|[ \t]*zero[ \t]*=>", lines[idx])
+            line_txt = lines[idx]
+            if 0 <= col < len(line_txt):
+                m_mid = same_line_next_sib.match(line_txt[col:])
+                if m_mid:
+                    cut_end = col + m_mid.end(1)
+                    while cut_end < len(line_txt) and line_txt[cut_end] in " \t":
+                        cut_end += 1
+                    lines[idx] = line_txt[:col] + line_txt[cut_end:]
+                    changed = True
+                    total += 1
+                    continue
+                if re.search(r"\|(?![|])[ \t]*[\w`«]", line_txt[:col]):
+                    m_tail = same_line_tail_zero.match(line_txt, max(0, col - 1))
+                    if m_tail and m_tail.start() <= col:
+                        eol = "\r\n" if line_txt.endswith("\r\n") else ("\n" if line_txt.endswith("\n") else "")
+                        lines[idx] = line_txt[: m_tail.start()].rstrip(" \t") + eol
+                        changed = True
+                        total += 1
+                        continue
+            m_arm = re.match(r"^([ \t]*)\|[ \t]*zero[ \t]*=>", line_txt)
             if not m_arm:
                 continue
             ind = m_arm.group(1)

@@ -34,9 +34,6 @@ def listModuleName (s : String) : Name := Id.run do
 
 def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
-private def pushUnique (acc : Array Name) (a : Name) : Array Name :=
-  if acc.contains a then acc else acc.push a
-
 private def directDeps (env : Environment) (n : Name) : Array Name × Array Name :=
   let addExpr (e : Expr) (acc : Array Name) : Array Name :=
     e.getUsedConstants.foldl (fun a c => a.push c) acc
@@ -121,13 +118,18 @@ def ensureAxiomsComputed (env : Environment) (root : Name)
           if u == v then
             popping := false
         let mut compAxioms : Array Name := #[]
+        let mut compSet : NameSet := {}
         for u in comp do
           for a in ownMap.getD u #[] do
-            compAxioms := pushUnique compAxioms a
+            if !compSet.contains a then
+              compSet := compSet.insert a
+              compAxioms := compAxioms.push a
           for w in depsMap.getD u #[] do
             if let some sub := memo[w]? then
               for a in sub do
-                compAxioms := pushUnique compAxioms a
+                if !compSet.contains a then
+                  compSet := compSet.insert a
+                  compAxioms := compAxioms.push a
         for u in comp do
           memo := memo.insert u compAxioms
   return memo

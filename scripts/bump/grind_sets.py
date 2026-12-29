@@ -39,8 +39,8 @@ DECL = re.compile(
 NAMESPACE = re.compile(rf"^[ \t]*(namespace|section|end)\b[ \t]*({IDENT})?", re.M)
 GRIND_CALL = re.compile(r"\bgrind(?:\?|_)?\b(?:[ \t]+(?:only\b|\([^)\n]*\)|[ \t]))*[ \t]*\[")
 ADAPTATION = re.compile(r"#adaptation_note\b[ \t]*(?:/--.*?-/)?[ \t]*\n?", re.S)
-LINTER_IN = re.compile(r"set_option[ \t]+(?:linter\.[\w.]+|quotPrecheck)[ \t]+\S+[ \t]+in\b[ \t]*\n?[ \t]*")
-LINTER_LINE = re.compile(r"^[ \t]*set_option[ \t]+(?:linter\.[\w.]+|quotPrecheck)[ \t]+\S+[ \t]*(?:\n|$)", re.M)
+LINTER_IN = re.compile(r"set_option[ \t]+linter\.[\w.]+[ \t]+\S+[ \t]+in\b[ \t]*\n?[ \t]*")
+LINTER_LINE = re.compile(r"^[ \t]*set_option[ \t]+linter\.[\w.]+[ \t]+\S+[ \t]*(?:\n|$)", re.M)
 
 
 _MASKS: dict[str, list[bool]] = {}
