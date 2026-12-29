@@ -947,7 +947,10 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
         }
 
     if not state.get("evolution_branch_seeded"):
-        if state.get("seed_pr_open"):
+        seed_open = bool(state.get("seed_pr_open"))
+        seed_ejected = bool(state.get("seed_pr_ejected"))
+        seed_needs_refresh = bool(state.get("seed_pr_needs_refresh"))
+        if seed_open and not seed_ejected:
             return {
                 "action": "WAIT_SEED_APPROVAL",
                 "reason": "evolution-seed PR is open and awaiting CODEOWNER (@mikaelbashir14096545) approval",
@@ -965,9 +968,19 @@ def decide_next_action(state: dict[str, Any]) -> dict[str, Any]:
                 "reason": f"no valid 10-tool feature parity proof for {target_tc}",
                 "dispatch": [{"workflow": "evolution-preflight.yml", "bump_id": bump_id, "toolchain": target_tc}],
             }
+        if seed_open and seed_ejected and not seed_needs_refresh:
+            return {
+                "action": "WAIT_SEED_APPROVAL",
+                "reason": "ejected evolution-seed PR already carries the latest verified parity proof and awaits CODEOWNER (@mikaelbashir14096545) approval",
+                "dispatch": [],
+            }
         return {
             "action": "OPEN_SEED_PR",
-            "reason": f"parity proof verified; ready to seed {evo_branch} for {bump_id}",
+            "reason": (
+                f"refreshing ejected evolution-seed PR on {evo_branch} with newly verified parity proof for {bump_id}"
+                if (seed_open and seed_ejected)
+                else f"parity proof verified; ready to seed {evo_branch} for {bump_id}"
+            ),
             "dispatch": [],
         }
 

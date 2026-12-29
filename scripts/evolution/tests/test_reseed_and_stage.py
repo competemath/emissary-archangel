@@ -297,11 +297,97 @@ class TestReseedTengoku(unittest.TestCase):
             )
             applied = reseed_tengoku.apply_tier_compat_patch(tg, "v4.38.0-rc2", compat_dir=compat_root)
             self.assertEqual(applied, ["Tengoku/EquationalTheories/Demo.lean"])
+            # Applying the same compat patch a second time (e.g. pre-graduation preflight) must be idempotent
+            self.assertEqual(reseed_tengoku.apply_tier_compat_patch(tg, "v4.38.0-rc2", compat_dir=compat_root), [])
             self.assertEqual(reseed_tengoku.remap_preserved_seed_imports(tg), 1)
             self.assertEqual(
                 target.read_text(encoding="utf-8"),
                 "import Tengoku.Seed.Basic.«1-Quoted»\ntheorem t : True := trivial\n",
             )
+
+    def test_reconcile_folded_instance_suffixes_and_verify_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tg = Path(td)
+            (tg / "Tengoku" / "Seed" / "Std" / "Classes").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Order" / "Defs").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Lean").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Widgets" / "Component").mkdir(parents=True)
+            (tg / "Tengoku" / "Seed" / "Tactic" / "Sat").mkdir(parents=True)
+
+            (tg / "Tengoku" / "Seed" / "Init.lean").write_text("module\nimport Init\n", encoding="utf-8")
+            (tg / "Tengoku" / "Seed" / "Std" / "Classes" / "Order.lean").write_text(
+                "module\nnamespace Std\n/- Example:\nclass ToJson where\n-/\nclass LawfulBCmp where\nabbrev LawfulBOrd := LawfulBCmp\nend Std\n",
+                encoding="utf-8",
+            )
+            # Quoted dotted module name in a folded package defining a `def` type alias
+            (tg / "Tengoku" / "Seed" / "Std" / "Dotted.Alias.lean").write_text(
+                "module\ndef FoldedDefAlias := Nat\n",
+                encoding="utf-8",
+            )
+            # Mathlib file referencing instances of Batteries `abbrev` and dotted-module `def`: `_tengoku` must be stripped
+            lin = tg / "Tengoku" / "Seed" / "Order" / "Defs" / "LinearOrder.lean"
+            lin.write_text(
+                "/-\nCopyright (c) 2016 Microsoft Corporation.\n"
+                "Changed for Tengoku: copied from Mathlib (leanprover-community/mathlib4 at 3b556f815b81); "
+                "import paths rewritten, instance-name suffix `_mathlib` renamed `_tengoku`.\n"
+                "-/\n"
+                "module\n"
+                "public import Tengoku.Seed.Std.Classes.Order\n"
+                "public import Tengoku.Seed.Std.«Dotted.Alias»\n"
+                'def quoteChar := \'"\'\n'
+                '@[deprecated (since := "2026-12-10")] alias instLawfulBCmpCompare_tengoku := instLawfulBOrd_tengoku\n'
+                "alias instFooFoldedDefAlias_tengoku := instBarFoldedDefAlias_tengoku\n",
+                encoding="utf-8",
+            )
+            # Mathlib file referencing an instance of a core Lean class (Lean.ToJson PUnit): `_tengoku` must stay
+            # even when an imported folded dependency mentions `class ToJson` inside a comment block!
+            js = tg / "Tengoku" / "Seed" / "Lean" / "Json.lean"
+            js.write_text(
+                "/-\nCopyright (c) 2022 Eric Wieser.\n"
+                "Changed for Tengoku: copied from Mathlib (leanprover-community/mathlib4 at 3b556f815b81); "
+                "import paths rewritten, instance-name suffix `_mathlib` renamed `_tengoku`.\n"
+                "-/\n"
+                "module\n"
+                "public import Lean.Data.Json.FromToJson.Basic\n"
+                "public import Tengoku.Seed.Std.Classes.Order\n"
+                "public import Tengoku.Seed.Init\n"
+                "attribute [nolint unusedArguments] Lean.instToJsonPUnit_tengoku.toJson\n",
+                encoding="utf-8",
+            )
+            # ProofWidgets include_str file (real code) vs commented-out include_str (must be ignored)
+            (tg / "Tengoku" / "Seed" / "Widgets" / "Component" / "Basic.lean").write_text(
+                'module\ndef js := include_str ".." / ".." / "widget" / "js" / "a.js"\n',
+                encoding="utf-8",
+            )
+            (tg / "Tengoku" / "Seed" / "Tactic" / "Sat" / "FromLRAT.lean").write_text(
+                'module\n-- (include_str "full2.cnf")\n',
+                encoding="utf-8",
+            )
+
+            reconciled = reseed_tengoku.reconcile_folded_instance_suffixes(tg)
+            self.assertEqual(reconciled, ["Tengoku/Seed/Order/Defs/LinearOrder.lean"])
+            lin_out = lin.read_text(encoding="utf-8")
+            self.assertIn("alias instLawfulBCmpCompare := instLawfulBOrd\n", lin_out)
+            self.assertIn("alias instFooFoldedDefAlias := instBarFoldedDefAlias\n", lin_out)
+            self.assertNotIn("_tengoku", lin_out)
+            self.assertIn("import paths rewritten.\n", lin_out)
+
+            js_out = js.read_text(encoding="utf-8")
+            self.assertIn("Lean.instToJsonPUnit_tengoku.toJson", js_out)
+            self.assertIn("instance-name suffix `_mathlib` renamed `_tengoku`.", js_out)
+
+            targets = reseed_tengoku.collect_seed_verify_targets(tg, reconciled_files=reconciled)
+            self.assertEqual(
+                targets,
+                [
+                    "Tengoku.Seed.Init",
+                    "Tengoku.Seed.Lean.Json",
+                    "Tengoku.Seed.Order.Defs.LinearOrder",
+                    "Tengoku.Seed.Widgets.Component.Basic",
+                ],
+            )
+            # Re-running reconciliation is idempotent
+            self.assertEqual(reseed_tengoku.reconcile_folded_instance_suffixes(tg), [])
 
 
 class TestStageFromTengoku(unittest.TestCase):
