@@ -475,6 +475,28 @@ class TestStageFromTengoku(unittest.TestCase):
                 (out / "lakefile.toml").read_text(encoding="utf-8"),
             )
 
+            # Simulate seeded `evolution` branch where prior intake bundles were cleared while `main` still holds them
+            subprocess.run(["git", "-C", str(tg), "checkout", "-q", "-b", "evolution"], check=True)
+            subprocess.run(["git", "-C", str(tg), "rm", "-rf", "-q", "Tengoku/Hellingerrepolean4"], check=True)
+            (tg / "lean-toolchain").write_text("leanprover/lean4:v4.38.0-rc2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(tg), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(tg), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "seed"],
+                check=True,
+            )
+            out_evo = Path(td) / "staged-from-evo-fallback"
+            info_evo = stage_from_tengoku.stage_from_local_tengoku(
+                key="hellingerrepolean4",
+                roots=["Hellinger"],
+                tengoku_dir=tg,
+                tengoku_ref="evolution",
+                out_dir=out_evo,
+                fallback_ref="main",
+            )
+            self.assertEqual(info_evo["modules_staged"], 3)
+            self.assertEqual(info_evo["base_toolchain"], "leanprover/lean4:v4.34.0-rc2")
+            self.assertTrue((out_evo / "Hellinger" / "Basic.lean").is_file())
+
 
 class TestV438Wiring(unittest.TestCase):
     def test_parity_proof_v438_lean4export_pin(self) -> None:

@@ -38,7 +38,7 @@ from typing import Any
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
 REPO_RE = re.compile(r"^competemath/(?:tengoku|tengoku-sandbox)$")
 REF_RE = re.compile(
-    r"^(?:main|evolution|[0-9a-f]{40}|evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$"
+    r"^(?:main|origin/main|evolution|origin/evolution|[0-9a-f]{40}|(?:origin/)?evolution/v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?)$"
 )
 ROOT_MOD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 IMPORT_RE = re.compile(
@@ -93,6 +93,22 @@ def _extract_mathlib_tag(toolchain: str) -> str:
     return toolchain.strip()
 
 
+def _list_library_lean_files(tg: Path, ref: str, tree_prefix: str) -> list[str] | None:
+    ls_res = subprocess.run(
+        ["git", "-C", str(tg), "ls-tree", "-r", "--name-only", ref, tree_prefix],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls_res.returncode != 0:
+        return None
+    return [
+        p.strip()
+        for p in ls_res.stdout.splitlines()
+        if p.strip().endswith(".lean") and p.strip() != f"{tree_prefix}/Deps.lean"
+    ]
+
+
 def stage_from_local_tengoku(
     *,
     key: str,
@@ -100,11 +116,14 @@ def stage_from_local_tengoku(
     tengoku_dir: Path,
     tengoku_ref: str,
     out_dir: Path,
+    fallback_ref: str | None = "origin/main",
 ) -> dict[str, Any]:
     if not KEY_RE.fullmatch(key):
         raise ValueError(f"invalid library key: {key!r}")
     if not REF_RE.fullmatch(tengoku_ref):
         raise ValueError(f"invalid tengoku_ref: {tengoku_ref!r}")
+    if fallback_ref is not None and not REF_RE.fullmatch(fallback_ref):
+        raise ValueError(f"invalid fallback_ref: {fallback_ref!r}")
     if not roots or not all(ROOT_MOD_RE.fullmatch(r) for r in roots):
         raise ValueError(f"invalid roots for {key}: {roots!r}")
 
@@ -113,58 +132,48 @@ def stage_from_local_tengoku(
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
+    tree_prefix = f"Tengoku/{ns}"
+    effective_ref = tengoku_ref
+    files = _list_library_lean_files(tg, effective_ref, tree_prefix)
+    if files is None:
+        raise RuntimeError(f"failed to list {tree_prefix} at {effective_ref}")
+
+    if not files and fallback_ref and fallback_ref != tengoku_ref:
+        for cand in dict.fromkeys((fallback_ref, "origin/main", "main")):
+            if cand == tengoku_ref or not REF_RE.fullmatch(cand):
+                continue
+            cand_files = _list_library_lean_files(tg, cand, tree_prefix)
+            if cand_files:
+                effective_ref = cand
+                files = cand_files
+                break
+
     tc_res = subprocess.run(
-        ["git", "-C", str(tg), "show", f"{tengoku_ref}:lean-toolchain"],
+        ["git", "-C", str(tg), "show", f"{effective_ref}:lean-toolchain"],
         capture_output=True,
         text=True,
         check=False,
     )
     if tc_res.returncode != 0 or not tc_res.stdout.strip():
         raise RuntimeError(
-            f"failed to read lean-toolchain from {tengoku_ref}: {tc_res.stderr.strip()}"
+            f"failed to read lean-toolchain from {effective_ref}: {tc_res.stderr.strip()}"
         )
     base_toolchain = tc_res.stdout.strip()
     mathlib_tag = _extract_mathlib_tag(base_toolchain)
 
-    tree_prefix = f"Tengoku/{ns}"
-    ls_res = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(tg),
-            "ls-tree",
-            "-r",
-            "--name-only",
-            tengoku_ref,
-            tree_prefix,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if ls_res.returncode != 0:
-        raise RuntimeError(
-            f"failed to list {tree_prefix} at {tengoku_ref}: {ls_res.stderr.strip()}"
-        )
-
-    files = [
-        p.strip() for p in ls_res.stdout.splitlines() if p.strip().endswith(".lean")
-    ]
     written = 0
     for rel in files:
-        if rel == f"{tree_prefix}/Deps.lean":
-            continue
         sub = rel[len(tree_prefix) + 1 :]
         if not sub:
             continue
         blob_res = subprocess.run(
-            ["git", "-C", str(tg), "show", f"{tengoku_ref}:{rel}"],
+            ["git", "-C", str(tg), "show", f"{effective_ref}:{rel}"],
             capture_output=True,
             text=True,
             check=False,
         )
         if blob_res.returncode != 0:
-            raise RuntimeError(f"failed to read {rel} at {tengoku_ref}")
+            raise RuntimeError(f"failed to read {rel} at {effective_ref}")
         dst = out / sub
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(inverse_rewrite_source(blob_res.stdout, ns), encoding="utf-8")
@@ -172,7 +181,7 @@ def stage_from_local_tengoku(
 
     if written == 0:
         raise RuntimeError(
-            f"no Lean modules found under {tree_prefix} at {tengoku_ref}"
+            f"no Lean modules found under {tree_prefix} at {effective_ref}"
         )
 
     def _fmt_part(part: str) -> str:
@@ -295,6 +304,19 @@ def main(argv: list[str] | None = None) -> int:
                 ],
                 check=True,
             )
+            if args.tengoku_ref != "main":
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(clone_dir),
+                        "fetch",
+                        "-q",
+                        "origin",
+                        "+refs/heads/main:refs/remotes/origin/main",
+                    ],
+                    check=True,
+                )
             subprocess.run(
                 [
                     "git",
@@ -320,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
                 tengoku_dir=clone_dir,
                 tengoku_ref=head_sha,
                 out_dir=Path(args.out),
+                fallback_ref="origin/main" if args.tengoku_ref != "main" else None,
             )
     print(json.dumps(summary, indent=2))
     return 0

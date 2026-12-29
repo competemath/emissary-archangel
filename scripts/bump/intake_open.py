@@ -208,6 +208,17 @@ class Gh:
             raise RuntimeError(f"{self.target} (evolution) lean-toolchain {raw!r} is not a supported v4.33+ tag")
         return m.group(1)
 
+    def evolution_cache_ready(self, evo_id: str) -> bool:
+        """Whether `build.yml` has published `cache-latest-evo-<evo_id>` on the target repository."""
+        if not re.fullmatch(r"v4\.(?:3[3-9]|[4-9][0-9])\.[0-9]+(?:-rc[0-9]+)?", evo_id):
+            raise ValueError(f"invalid evolution bump id: {evo_id!r}")
+        r = self.run("api", f"repos/{self.target}/releases/tags/cache-latest-evo-{evo_id}", "--silent", env=self._target_env())
+        if r.returncode == 0:
+            return True
+        if "404" in r.stderr:
+            return False
+        raise RuntimeError(f"gh api releases/tags/cache-latest-evo-{evo_id}: {r.stderr.strip()[:300]}")
+
 
 def open_pr(
     target: str,
@@ -237,6 +248,12 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
     now = now or datetime.now(timezone.utc)
     base_br = getattr(a, "base_branch", MAIN) or MAIN
     evo_tag = gh.evolution_bump_id() if base_br == "evolution" else None
+    if base_br != MAIN and not a.dry_run:
+        evo_id = resolve_evo_id(base_br, evo_tag)
+        cache_ready = getattr(gh, "evolution_cache_ready", None)
+        if evo_id and callable(cache_ready) and not cache_ready(evo_id):
+            print(f"evolution cache cache-latest-evo-{evo_id} is not published yet on {a.target}; deferring PR opening until build.yml completes")
+            return {"opened": [], "skipped": {"*": f"waiting for cache-latest-evo-{evo_id}"}, "failed": []}
     by_key = parse_prs(gh.prs(), base_branch=base_br, evo_tag=evo_tag)
     open_now = sum(1 for ps in by_key.values() for p in ps if p.state == "OPEN")
     room = budget(open_now, gh.opened_since(now - timedelta(hours=24)), a.max_open, a.daily_cap, a.per_tick)

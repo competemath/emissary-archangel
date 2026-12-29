@@ -359,6 +359,42 @@ class OpenPrCommand(unittest.TestCase):
         self.assertNotIn("--evo-tag", cmd_main)
         self.assertNotIn("--base-branch", cmd_main)
 
+    def test_evolution_tick_defers_until_evolution_cache_is_published(self):
+        class EvoGh(FakeGh):
+            def __init__(self, ready: bool):
+                super().__init__(
+                    runs=[{
+                        "databaseId": 999000001,
+                        "displayTitle": "bump alpha [evolution/v4.38.0-rc2]",
+                        "conclusion": "success",
+                        "headBranch": "main",
+                        "createdAt": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }]
+                )
+                self._ready = ready
+
+            def evolution_bump_id(self):
+                return "v4.38.0-rc2"
+
+            def evolution_cache_ready(self, evo_id: str) -> bool:
+                assert evo_id == "v4.38.0-rc2"
+                return self._ready
+
+        opened_calls = []
+
+        def opener(target, key, act, auto_merge, auto_first=False, base_branch="main", evo_tag=None):
+            opened_calls.append((key, base_branch, evo_tag))
+            return subprocess.CompletedProcess([], 0, stdout="https://x/pull/2", stderr="")
+
+        res_not_ready = io.tick(args(base_branch="evolution"), EvoGh(False), opener=opener, sleep=lambda s: None, now=NOW)
+        self.assertEqual(res_not_ready["opened"], [])
+        self.assertEqual(opened_calls, [])
+        self.assertIn("cache-latest-evo-v4.38.0-rc2", res_not_ready["skipped"].get("*", ""))
+
+        res_ready = io.tick(args(base_branch="evolution"), EvoGh(True), opener=opener, sleep=lambda s: None, now=NOW)
+        self.assertEqual(res_ready["opened"], ["alpha"])
+        self.assertEqual(opened_calls, [("alpha", "evolution", "v4.38.0-rc2")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -994,6 +994,30 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         self.assertIn('"independent_check_in_flight": independent_check_in_flight', wf_text)
         self.assertIn('ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")', wf_text)
         self.assertLess(wf_text.index("if allowed_factory_shas and run_head_sha not in allowed_factory_shas:"), wf_text.index("preflight_in_flight = True"))
+        self.assertIn('"max_concurrent_bumps": 12', wf_text)
+        self.assertIn('"imports=faithful"', wf_text)
+        self.assertIn('"dups=true"', wf_text)
+        self.assertIn('"max_targets=250"', wf_text)
+
+        # Job-budget packing: multiple small bumps fit concurrently while respecting MAX_ACTIVE_ORG_JOBS
+        multi_plan = [
+            {"source": f"small-{i}", "workflow": "bump-library.yml", "baseline_theorems": 10}
+            for i in range(6)
+        ] + [
+            {"source": "big-1", "workflow": "bump-sharded.yml", "baseline_theorems": 500},
+            {"source": "big-2", "workflow": "bump-sharded.yml", "baseline_theorems": 600},
+        ]
+        packed = controller.decide_next_action(
+            {
+                **seeded_wave,
+                "active_runner_jobs": 4,
+                "max_concurrent_bumps": 12,
+                "plan_libraries": multi_plan,
+            }
+        )
+        self.assertEqual(packed["action"], "DISPATCH_BUMPS")
+        # 14 - 4 = 10 job slots: 6 small (6 jobs) + big-1 (4 jobs) = 10 jobs -> 7 items!
+        self.assertEqual([x["source"] for x in packed["dispatch"]], [*(f"small-{i}" for i in range(6)), "big-1"])
 
 
 if __name__ == "__main__":
