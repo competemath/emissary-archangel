@@ -25,7 +25,10 @@ in the destination environment, so the closure walk in the driver correctly excl
 `delta` instead of trying to replay a dead name. -/
 def renameTable : Std.HashMap Name Name :=
   Std.HashMap.ofList [
-    (`List.Sublist.below.cons₂, `List.Sublist.below.cons_cons)
+    (`List.Sublist.below.cons₂, `List.Sublist.below.cons_cons),
+    (`instAddCommGroupFreeAbelianGroup, `instAddCommGroupFreeAddCommGroup),
+    (`Submodule.orthogonalProjection, `Submodule.orthogonalProjectionOnto),
+    (`UniformContinuousConstSMul.to_continuousConstSMul, `UniformContinuousConstSMul.instContinuousConstSMul)
   ]
 
 def applyRename (n : Name) : Name :=

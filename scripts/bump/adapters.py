@@ -158,22 +158,149 @@ def adapt_physlib(text: str) -> tuple[str, int]:
 
 ADAPTERS = {"compfiles": adapt_compfiles, "physlib": adapt_physlib}
 
+# ── LeanArchitect (https://github.com/hanwenzhu/LeanArchitect) ───────────────────────────────────────────────────────────────────
+# `Architect` attaches LaTeX blueprint metadata (`@[blueprint …]`, `attribute [blueprint …]`, `blueprint_comment /-- … -/`) to plain
+# Lean declarations; its package defines `initialize` and `elab`, so vendor_deps refuses to vendor it and the tree's content lint strips
+# `blueprint` at bundle time anyway. Removing `import Architect*`, `blueprint_comment` and `blueprint` attributes before the build lets
+# libraries (and vendored dependencies such as PrimeNumberTheoremAnd) compile without running LeanArchitect's elaborators.
+ARCHITECT_IMPORT = re.compile(r"^[ \t]*(?:(?:public|private|meta)[ \t]+)*import[ \t]+Architect(?:\.[\w.]*)?[ \t]*(?:\n|\Z)", re.M)
+ARCHITECT_COMMENT = re.compile(r"^[ \t]*blueprint_comment[ \t]*/--", re.M)
+_ATTR_OPEN = re.compile(r"@\[|^[ \t]*(?:(?:scoped|local)[ \t]+)?attribute[ \t]*\[", re.M)
+
+
+def has_architect_import(text: str) -> bool:
+    if "Architect" not in text:
+        return False
+    mask = code_mask(text)
+    for m in ARCHITECT_IMPORT.finditer(text):
+        pos = m.start() + len(m.group(0)) - len(m.group(0).lstrip(" \t"))
+        if pos < len(mask) and mask[pos]:
+            return True
+    return False
+
+
+def _attr_spans(text: str, mask: list[bool], a: int, b: int) -> list[tuple[int, int]]:
+    spans, start, depth = [], a, 0
+    for k in range(a, b):
+        if not mask[k]:
+            continue
+        depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(text[k], 0)
+        if text[k] == "," and depth == 0:
+            spans.append((start, k))
+            start = k + 1
+    spans.append((start, b))
+    return [(x, y) for x, y in spans if text[x:y].strip()]
+
+
+def _attr_head_name(text: str, mask: list[bool], a: int, b: int) -> str:
+    code = "".join(text[k] if mask[k] else " " for k in range(a, b)).strip().lstrip("-")
+    words = code.split()
+    while words and words[0] in ("scoped", "local"):
+        words = words[1:]
+    if not words:
+        return ""
+    head = re.split(r"[\s(\[{]", words[0], maxsplit=1)[0]
+    return head.rstrip("↓←!")
+
+
+def adapt_architect(text: str) -> tuple[str, int]:
+    if "Architect" not in text and "blueprint" not in text:
+        return text, 0
+    mask = code_mask(text)
+    edits: list[tuple[int, int, str]] = []
+    for m in ARCHITECT_IMPORT.finditer(text):
+        pos = m.start() + len(m.group(0)) - len(m.group(0).lstrip(" \t"))
+        if pos < len(mask) and mask[pos]:
+            edits.append((m.start(), m.end(), ""))
+    for m in ARCHITECT_COMMENT.finditer(text):
+        pos = m.start() + len(m.group(0)) - len(m.group(0).lstrip(" \t"))
+        if pos >= len(mask) or not mask[pos]:
+            continue
+        # m.end() is just past `/--`; balance nested `/- ... -/` to find closing `-/`
+        depth, j = 1, m.end()
+        while j < len(text) and depth:
+            if text.startswith("/-", j):
+                depth, j = depth + 1, j + 2
+            elif text.startswith("-/", j):
+                depth, j = depth - 1, j + 2
+            else:
+                j += 1
+        if depth == 0:
+            while j < len(text) and text[j] in " \t":
+                j += 1
+            if j < len(text) and text[j] == "\n":
+                j += 1
+            edits.append((m.start(), j, ""))
+    for m in _ATTR_OPEN.finditer(text):
+        start_kw = m.start() if m.group(0).startswith("@") else m.start() + len(m.group(0)) - len(m.group(0).lstrip(" \t"))
+        if start_kw >= len(mask) or not mask[start_kw]:
+            continue
+        i, depth = m.end(), 1
+        while i < len(text) and depth:
+            if mask[i]:
+                depth += {"[": 1, "]": -1}.get(text[i], 0)
+            i += 1
+        if depth:
+            continue
+        spans = _attr_spans(text, mask, m.end(), i - 1)
+        gone = [(a, b) for a, b in spans if _attr_head_name(text, mask, a, b) == "blueprint"]
+        if not gone:
+            continue
+        keep = [text[a:b].strip() for a, b in spans if (a, b) not in gone]
+        if keep:
+            edits.append((m.end(), i - 1, ", ".join(keep)))
+        elif m.group(0).startswith("@"):
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            end = i
+            while end < len(text) and text[end] in " \t":
+                end += 1
+            if text[line_start : m.start()].strip() == "" and (end == len(text) or text[end] == "\n"):
+                edits.append((line_start, min(len(text), end + 1), ""))
+            else:
+                edits.append((m.start(), end, ""))
+        else:
+            nxt = re.compile(r"\n(?=\S)").search(text, i)
+            edits.append((m.start(), nxt.start() + 1 if nxt else len(text), ""))
+    if not edits:
+        return text, 0
+    edits.sort(reverse=True)
+    last = len(text) + 1
+    done = 0
+    for s, e, r in edits:
+        if e > last:
+            continue
+        text = text[:s] + r + text[e:]
+        last = s
+        done += 1
+    return text, done
+
 
 def adapt_library(key: str, lib: Path, roots: list[str]) -> tuple[int, int]:
     """Rewrite the library's files in place; returns (files changed, rewrites)."""
     fn = ADAPTERS.get(key)
-    if fn is None:
-        return 0, 0
-    files, total = 0, 0
     paths = []
     for r in roots:
         if (lib / f"{r}.lean").is_file():
             paths.append(lib / f"{r}.lean")
         if (lib / r).is_dir():
             paths += sorted(p for p in (lib / r).rglob("*.lean") if p.is_file())
+    use_architect = any(
+        "Architect" in (lib / mf).read_text(encoding="utf-8", errors="replace")
+        for mf in ("lake-manifest.json", "lakefile.toml", "lakefile.lean")
+        if (lib / mf).is_file()
+    ) or any(has_architect_import(p.read_text(encoding="utf-8", errors="replace")) for p in paths)
+    if fn is None and not use_architect:
+        return 0, 0
+    files, total = 0, 0
     for p in paths:
         old = p.read_text(encoding="utf-8")
-        new, n = fn(old)
+        new, n = old, 0
+        if fn is not None:
+            new, k = fn(new)
+            n += k
+        if use_architect:
+            new, k = adapt_architect(new)
+            n += k
         if new != old:
             p.write_text(new, encoding="utf-8")
             files += 1
@@ -184,4 +311,4 @@ def adapt_library(key: str, lib: Path, roots: list[str]) -> tuple[int, int]:
 if __name__ == "__main__":
     key, lib, roots = sys.argv[1], Path(sys.argv[2]), [r for r in sys.argv[3].split(",") if r]
     f, n = adapt_library(key, lib, roots)
-    print(f"adapters[{key}]: {n} rewrites in {f} files" if key in ADAPTERS else f"adapters[{key}]: none registered")
+    print(f"adapters[{key}]: {n} rewrites in {f} files" if (key in ADAPTERS or n) else f"adapters[{key}]: none registered")

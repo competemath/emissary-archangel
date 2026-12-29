@@ -194,6 +194,153 @@ def tengokuCompatible (strict fromScript : Bool) (exported native : ConstantInfo
   | .quotInfo _, .quotInfo _ => true
   | _, _ => false
 
+/-- Cross-toolchain definitional compatibility shims for Gate 2 export replay (`v4.14..v4.34 -> v4.38+`).
+Installed as `noncomputable def`s (never `instance`s, so native typeclass search is untouched) only when
+the target name is absent and its prerequisite constants exist in the imported environment; each shim is
+elaborated atomically and rolled back cleanly on any parse, elaborator, or kernel error. -/
+private def tryInstallCompatShim (target : Name) (prereqs : Array Name) (src : String) : CommandElabM Unit := do
+  let env ← getEnv
+  if env.contains target || !(prereqs.all env.contains) then return
+  let saved ← get
+  modify fun s => { s with messages := {} }
+  let wrapped := "set_option linter.all false in\n" ++ src
+  try
+    match Parser.runParserCategory env `command wrapped "<gate2_compat>" with
+    | .error _ => set saved
+    | .ok stx =>
+      elabCommand stx
+      let st ← get
+      if st.messages.hasErrors || !(st.env.contains target) then
+        set saved
+      else
+        modify fun s => { s with messages := saved.messages }
+  catch _ =>
+    set saved
+
+def gate2CompatShims : Array (Name × Array Name × String) := #[
+  -- Lean core offset-pattern matcher (`Init.Data.Nat`, removed in v4.35+) and `Monoid.toPow` (`Monoid` now extends `NPow`)
+  (`Nat.elimOffset, #[`Nat.add_right_cancel],
+    "noncomputable def _root_.Nat.elimOffset.{u} {α : Sort u} (a b k : Nat) (h : a + k = b + k) (f : a = b → α) : α := f (Nat.add_right_cancel h)"),
+  (`Monoid.toPow, #[`Monoid, `NPow, `NPow.toPow],
+    "noncomputable def _root_.Monoid.toPow.{u} {M : Type u} [self : _root_.Monoid M] : Pow M Nat := self.toNPow.toPow"),
+  -- Algebra / Analysis class-projection wrappers refactored between v4.24 and v4.38
+  (`Distrib.rightDistribClass, #[`Distrib, `RightDistribClass],
+    "theorem _root_.Distrib.rightDistribClass.{u} {R : Type u} [_root_.Distrib R] : _root_.RightDistribClass R := inferInstance"),
+  (`Distrib.leftDistribClass, #[`Distrib, `LeftDistribClass],
+    "theorem _root_.Distrib.leftDistribClass.{u} {R : Type u} [_root_.Distrib R] : _root_.LeftDistribClass R := inferInstance"),
+  (`SeminormedAddGroup.toContinuousENorm, #[`SeminormedAddGroup, `ContinuousENorm, `SeminormedAddGroup.toESeminormedAddMonoid],
+    "noncomputable def _root_.SeminormedAddGroup.toContinuousENorm.{u} {E : Type u} [_root_.SeminormedAddGroup E] : _root_.ContinuousENorm E := inferInstance"),
+  (`SeminormedGroup.toContinuousENorm, #[`SeminormedGroup, `ContinuousENorm, `SeminormedGroup.toESeminormedMonoid],
+    "noncomputable def _root_.SeminormedGroup.toContinuousENorm.{u} {E : Type u} [_root_.SeminormedGroup E] : _root_.ContinuousENorm E := inferInstance"),
+  (`NumberField.RingOfIntegers.instIsFractionRing, #[`NumberField.RingOfIntegers, `NumberField.isAlgebraic, `IsFractionRing],
+    "theorem _root_.NumberField.RingOfIntegers.instIsFractionRing.{u} {K : Type u} [_root_.Field K] [_root_.NumberField K] : _root_.IsFractionRing (_root_.NumberField.RingOfIntegers K) K := have := _root_.NumberField.isAlgebraic K; inferInstance"),
+  -- `ENNReal` `deriving instance` moved inside `namespace ENNReal` (`inst*ENNReal` -> `ENNReal.inst*`)
+  (`instAddCommMonoidWithOneENNReal, #[`ENNReal, `AddCommMonoidWithOne],
+    "noncomputable def _root_.instAddCommMonoidWithOneENNReal : _root_.AddCommMonoidWithOne _root_.ENNReal := inferInstance"),
+  (`instAddENNReal, #[`ENNReal],
+    "noncomputable def _root_.instAddENNReal : Add _root_.ENNReal := inferInstance"),
+  (`instLEENNReal, #[`ENNReal],
+    "noncomputable def _root_.instLEENNReal : LE _root_.ENNReal := inferInstance"),
+  (`instTopENNReal, #[`ENNReal, `Top],
+    "noncomputable def _root_.instTopENNReal : _root_.Top _root_.ENNReal := inferInstance"),
+  (`instPartialOrderENNReal, #[`ENNReal, `PartialOrder],
+    "noncomputable def _root_.instPartialOrderENNReal : _root_.PartialOrder _root_.ENNReal := inferInstance"),
+  (`instSemilatticeSupENNReal, #[`ENNReal, `SemilatticeSup],
+    "noncomputable def _root_.instSemilatticeSupENNReal : _root_.SemilatticeSup _root_.ENNReal := inferInstance"),
+  (`instDistribLatticeENNReal, #[`ENNReal, `DistribLattice],
+    "noncomputable def _root_.instDistribLatticeENNReal : _root_.DistribLattice _root_.ENNReal := inferInstance"),
+  (`instNontrivialENNReal, #[`ENNReal, `Nontrivial],
+    "theorem _root_.instNontrivialENNReal : _root_.Nontrivial _root_.ENNReal := inferInstance"),
+  -- Lattice-backed `∪`, `∩`, `⊆`, `⊂` instances (`Set`, `Finset`, `ZFSet` unified on `Max`/`Min`/`LE`/`LT` in Mathlib 2026-05-24)
+  (`Set.instUnion, #[`Set],
+    "noncomputable def _root_.Set.instUnion.{u} {α : Type u} : Union (_root_.Set α) := ⟨Max.max⟩"),
+  (`Set.instInter, #[`Set],
+    "noncomputable def _root_.Set.instInter.{u} {α : Type u} : Inter (_root_.Set α) := ⟨Min.min⟩"),
+  (`Set.instHasSubset, #[`Set],
+    "noncomputable def _root_.Set.instHasSubset.{u} {α : Type u} : HasSubset (_root_.Set α) := ⟨LE.le⟩"),
+  (`Set.instHasSSubset, #[`Set],
+    "noncomputable def _root_.Set.instHasSSubset.{u} {α : Type u} : HasSSubset (_root_.Set α) := ⟨LT.lt⟩"),
+  (`Finset.instUnion, #[`Finset],
+    "noncomputable def _root_.Finset.instUnion.{u} {α : Type u} [DecidableEq α] : Union (_root_.Finset α) := ⟨Max.max⟩"),
+  (`Finset.instInter, #[`Finset],
+    "noncomputable def _root_.Finset.instInter.{u} {α : Type u} [DecidableEq α] : Inter (_root_.Finset α) := ⟨Min.min⟩"),
+  (`Finset.instHasSubset, #[`Finset],
+    "noncomputable def _root_.Finset.instHasSubset.{u} {α : Type u} : HasSubset (_root_.Finset α) := ⟨LE.le⟩"),
+  (`Finset.instHasSSubset, #[`Finset],
+    "noncomputable def _root_.Finset.instHasSSubset.{u} {α : Type u} : HasSSubset (_root_.Finset α) := ⟨LT.lt⟩"),
+  (`ZFSet.instUnion, #[`ZFSet],
+    "noncomputable def _root_.ZFSet.instUnion.{u} : Union _root_.ZFSet.{u} := ⟨Max.max⟩"),
+  (`ZFSet.instInter, #[`ZFSet],
+    "noncomputable def _root_.ZFSet.instInter.{u} : Inter _root_.ZFSet.{u} := ⟨Min.min⟩"),
+  (`ZFSet.instHasSubset, #[`ZFSet],
+    "noncomputable def _root_.ZFSet.instHasSubset.{u} : HasSubset _root_.ZFSet.{u} := ⟨LE.le⟩"),
+  (`ZFSet.instHasSSubset, #[`ZFSet],
+    "noncomputable def _root_.ZFSet.instHasSSubset.{u} : HasSSubset _root_.ZFSet.{u} := ⟨LT.lt⟩"),
+  -- `Polynomial` (`structure` -> `abbrev AddMonoidAlgebra R ℕ` in Mathlib 2026-07-18)
+  (`Polynomial.semiring, #[`Polynomial, `Semiring],
+    "noncomputable def _root_.Polynomial.semiring.{u} {R : Type u} [_root_.Semiring R] : _root_.Semiring (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.commSemiring, #[`Polynomial, `CommSemiring],
+    "noncomputable def _root_.Polynomial.commSemiring.{u} {R : Type u} [_root_.CommSemiring R] : _root_.CommSemiring (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.ring, #[`Polynomial, `Ring],
+    "noncomputable def _root_.Polynomial.ring.{u} {R : Type u} [_root_.Ring R] : _root_.Ring (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.commRing, #[`Polynomial, `CommRing],
+    "noncomputable def _root_.Polynomial.commRing.{u} {R : Type u} [_root_.CommRing R] : _root_.CommRing (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instZero, #[`Polynomial, `Semiring],
+    "noncomputable def _root_.Polynomial.instZero.{u} {R : Type u} [_root_.Semiring R] : Zero (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instOne, #[`Polynomial, `Semiring],
+    "noncomputable def _root_.Polynomial.instOne.{u} {R : Type u} [_root_.Semiring R] : One (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instAdd, #[`Polynomial, `Semiring],
+    "noncomputable def _root_.Polynomial.instAdd.{u} {R : Type u} [_root_.Semiring R] : Add (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instMul, #[`Polynomial, `Semiring],
+    "noncomputable def _root_.Polynomial.instMul.{u} {R : Type u} [_root_.Semiring R] : Mul (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instNatCast, #[`Polynomial, `Semiring],
+    "noncomputable def _root_.Polynomial.instNatCast.{u} {R : Type u} [_root_.Semiring R] : NatCast (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instNeg, #[`Polynomial, `Ring],
+    "noncomputable def _root_.Polynomial.instNeg.{u} {R : Type u} [_root_.Ring R] : Neg (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instSub, #[`Polynomial, `Ring],
+    "noncomputable def _root_.Polynomial.instSub.{u} {R : Type u} [_root_.Ring R] : Sub (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.instIntCast, #[`Polynomial, `Ring],
+    "noncomputable def _root_.Polynomial.instIntCast.{u} {R : Type u} [_root_.Ring R] : IntCast (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.addCommMonoid, #[`Polynomial, `Semiring, `AddCommMonoid],
+    "noncomputable def _root_.Polynomial.addCommMonoid.{u} {R : Type u} [_root_.Semiring R] : _root_.AddCommMonoid (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.addCommGroup, #[`Polynomial, `Ring, `AddCommGroup],
+    "noncomputable def _root_.Polynomial.addCommGroup.{u} {R : Type u} [_root_.Ring R] : _root_.AddCommGroup (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.module, #[`Polynomial, `Semiring, `Module],
+    "noncomputable def _root_.Polynomial.module.{u_1, u_2} {R : Type u_1} [_root_.Semiring R] {S : Type u_2} [_root_.Semiring S] [_root_.Module S R] : _root_.Module S (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.algebraOfAlgebra, #[`Polynomial, `CommSemiring, `Semiring, `Algebra],
+    "noncomputable def _root_.Polynomial.algebraOfAlgebra.{u_1, u_2} {R : Type u_1} {A : Type u_2} [_root_.CommSemiring R] [_root_.Semiring A] [_root_.Algebra R A] : _root_.Algebra R (_root_.Polynomial A) := inferInstance"),
+  (`Polynomial.coeff, #[`Polynomial, `AddMonoidAlgebra.coeff],
+    "noncomputable def _root_.Polynomial.coeff.{u} {R : Type u} [_root_.Semiring R] (p : _root_.Polynomial R) (n : Nat) : R := _root_.AddMonoidAlgebra.coeff p n"),
+  -- `MvPolynomial` (`structure` -> `abbrev AddMonoidAlgebra R (σ →₀ ℕ)`; note `{R : Type u_1} {σ : Type u_2}` binder order in Mathlib)
+  (`MvPolynomial.commSemiring, #[`MvPolynomial, `CommSemiring],
+    "noncomputable def _root_.MvPolynomial.commSemiring.{u_1, u_2} {R : Type u_1} {σ : Type u_2} [_root_.CommSemiring R] : _root_.CommSemiring (_root_.MvPolynomial σ R) := inferInstance"),
+  (`MvPolynomial.instCommRingMvPolynomial, #[`MvPolynomial, `CommRing],
+    "noncomputable def _root_.MvPolynomial.instCommRingMvPolynomial.{u_1, u_2} {R : Type u_1} {σ : Type u_2} [_root_.CommRing R] : _root_.CommRing (_root_.MvPolynomial σ R) := inferInstance"),
+  (`MvPolynomial.addCommMonoid, #[`MvPolynomial, `CommSemiring, `AddCommMonoid],
+    "noncomputable def _root_.MvPolynomial.addCommMonoid.{u_1, u_2} {R : Type u_1} {σ : Type u_2} [_root_.CommSemiring R] : _root_.AddCommMonoid (_root_.MvPolynomial σ R) := inferInstance"),
+  (`MvPolynomial.decidableEqMvPolynomial, #[`MvPolynomial, `CommSemiring],
+    "noncomputable def _root_.MvPolynomial.decidableEqMvPolynomial.{u_1, u_2} {R : Type u_1} {σ : Type u_2} [_root_.CommSemiring R] [DecidableEq σ] [DecidableEq R] : DecidableEq (_root_.MvPolynomial σ R) := inferInstance"),
+  (`MvPolynomial.module, #[`MvPolynomial, `Semiring, `CommSemiring, `Module],
+    "noncomputable def _root_.MvPolynomial.module.{u_1, u_2, u_3} {R : Type u_1} {S₁ : Type u_2} {σ : Type u_3} [_root_.Semiring R] [_root_.CommSemiring S₁] [_root_.Module R S₁] : _root_.Module R (_root_.MvPolynomial σ S₁) := inferInstance"),
+  (`MvPolynomial.algebra, #[`MvPolynomial, `CommSemiring, `Algebra],
+    "noncomputable def _root_.MvPolynomial.algebra.{u_1, u_2, u_3} {R : Type u_1} {A : Type u_2} {σ : Type u_3} [_root_.CommSemiring R] [_root_.CommSemiring A] [_root_.Algebra R A] : _root_.Algebra R (_root_.MvPolynomial σ A) := inferInstance"),
+  (`MvPolynomial.coeff, #[`MvPolynomial, `Finsupp, `AddMonoidAlgebra.coeff],
+    "noncomputable def _root_.MvPolynomial.coeff.{u_1, u_2} {R : Type u_1} {σ : Type u_2} [_root_.CommSemiring R] (m : _root_.Finsupp σ Nat) (p : _root_.MvPolynomial σ R) : R := _root_.AddMonoidAlgebra.coeff p m"),
+  -- `PowerSeries` (`abbrev MvPowerSeries Unit R`)
+  (`PowerSeries.instSemiring, #[`PowerSeries, `Semiring],
+    "noncomputable def _root_.PowerSeries.instSemiring.{u} {R : Type u} [_root_.Semiring R] : _root_.Semiring (_root_.PowerSeries R) := inferInstance"),
+  (`PowerSeries.instCommSemiring, #[`PowerSeries, `CommSemiring],
+    "noncomputable def _root_.PowerSeries.instCommSemiring.{u} {R : Type u} [_root_.CommSemiring R] : _root_.CommSemiring (_root_.PowerSeries R) := inferInstance"),
+  (`PowerSeries.instRing, #[`PowerSeries, `Ring],
+    "noncomputable def _root_.PowerSeries.instRing.{u} {R : Type u} [_root_.Ring R] : _root_.Ring (_root_.PowerSeries R) := inferInstance"),
+  (`PowerSeries.instCommRing, #[`PowerSeries, `CommRing],
+    "noncomputable def _root_.PowerSeries.instCommRing.{u} {R : Type u} [_root_.CommRing R] : _root_.CommRing (_root_.PowerSeries R) := inferInstance")
+]
+
+elab "#gate2_install_compat" : command => do
+  for (target, prereqs, src) in gate2CompatShims do
+    tryInstallCompatShim target prereqs src
+
 elab "#tengoku_import_parse " path:str : command => do
   let contents <- IO.FS.readFile path.getString
   match TengokuImport.runImport contents with
@@ -314,6 +461,7 @@ def _build_verification_file(
     # and the candidate never elaborated at all.
     parts = [
         _HEADER,
+        "#gate2_install_compat\n",
         f'#tengoku_import_parse "{_escape_lean_string(export_path)}"\n',
         "\n-- Candidate translation, submitted verbatim:\n",
         cleaned_script.strip() + "\n",

@@ -306,6 +306,9 @@ class Builder:
                 self.status[mod] = {"state": "blocked", "behind": blocked, "errors": 0}
                 return
             h = hashlib.sha256()
+            tc = self.lib / "lean-toolchain"
+            if tc.is_file():
+                h.update(tc.read_bytes())
             h.update(src.read_bytes())
             h.update(DRIVER.read_bytes())
             for dep in self.imports[mod]:

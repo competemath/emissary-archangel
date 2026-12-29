@@ -541,7 +541,7 @@ def generate(a: argparse.Namespace) -> None:
     )
     # The helper code is compiled (Vendor.Core, Vendor.Batch: `emit-vendor`); only commands are parsed here, so no notation a
     # library imports can touch them. The kernel must answer inside each check (see the comment in gate2/server.py's header).
-    header = "import Lean\n" + ("import Mathlib\n" if uses_mathlib else "") + imports + "import Vendor.Batch\n\nset_option maxErrors 0\nset_option Elab.async false\n"
+    header = "import Lean\n" + ("import Mathlib\n" if uses_mathlib else "") + imports + "import Vendor.Batch\n\nset_option maxErrors 0\nset_option Elab.async false\n#gate2_install_compat\n"
     body = [header]
     for k, (mod, export, names) in enumerate(plan):
         body.append(f'\n-- {mod}: {len(names)} declarations\n#tengoku_import_parse "{export.resolve()}"\n')
