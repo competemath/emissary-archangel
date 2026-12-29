@@ -513,6 +513,63 @@ class TestEvolutionControllerAndParity(unittest.TestCase):
         s4 = {**s3, "independent_check_passed": True}
         self.assertEqual(controller.decide_next_action(s4)["action"], "OPEN_GRADUATION_PR")
 
+    def test_ejected_seed_pr_self_healing_state_machine_and_preflight_wiring(self) -> None:
+        base = {
+            "bump_id": "v4.38.0-rc2",
+            "evolution_branch": "evolution",
+            "evolution_branch_exists": True,
+            "evolution_needs_sync": False,
+            "evolution_branch_seeded": False,
+            "target_toolchain": "leanprover/lean4:v4.38.0-rc2",
+            "main_toolchain": "leanprover/lean4:v4.34.0-rc2",
+            "seed_pr_open": True,
+        }
+        # Healthy open seed PR waits for approval even if parity_proof_valid is false
+        self.assertEqual(
+            controller.decide_next_action({**base, "seed_pr_ejected": False, "parity_proof_valid": False})["action"],
+            "WAIT_SEED_APPROVAL",
+        )
+        # Ejected seed PR without fresh parity dispatches preflight (or waits if preflight is already running)
+        self.assertEqual(
+            controller.decide_next_action({**base, "seed_pr_ejected": True, "parity_proof_valid": False, "preflight_in_flight": False})["action"],
+            "DISPATCH_PREFLIGHT",
+        )
+        self.assertEqual(
+            controller.decide_next_action({**base, "seed_pr_ejected": True, "parity_proof_valid": False, "preflight_in_flight": True})["action"],
+            "WAIT_IN_FLIGHT",
+        )
+        # Ejected seed PR with newly verified parity and stale PR seed.json refreshes PR in place
+        self.assertEqual(
+            controller.decide_next_action({**base, "seed_pr_ejected": True, "parity_proof_valid": True, "seed_pr_needs_refresh": True})["action"],
+            "OPEN_SEED_PR",
+        )
+        # Ejected seed PR already carrying the latest verified parity proof waits for approval (no infinite push loop)
+        self.assertEqual(
+            controller.decide_next_action({**base, "seed_pr_ejected": True, "parity_proof_valid": True, "seed_pr_needs_refresh": False})["action"],
+            "WAIT_SEED_APPROVAL",
+        )
+
+        wf_dir = EVO_DIR.parents[1] / ".github" / "workflows"
+        pre_txt = (wf_dir / "evolution-preflight.yml").read_text(encoding="utf-8")
+        # Preflight must verify reseeded compilation, notices, and asset paths BEFORE uploading parity artifact for attestation,
+        # using command substitution (not process substitution `< <(...)` which swallows Python validator exit codes).
+        self.assertIn("reseed_tengoku.py", pre_txt)
+        self.assertIn("notices.py --root tengoku-seed-verify --check", pre_txt)
+        self.assertIn("restructure.verify(root)", pre_txt)
+        self.assertIn('targets_text="$(python3 - <<\'PY\'', pre_txt)
+        self.assertNotIn("< <(python3", pre_txt)
+        self.assertIn('lake build "${targets[@]}"', pre_txt)
+        self.assertLess(pre_txt.index('lake build "${targets[@]}"'), pre_txt.index("name: parity-raw-"))
+
+        ctrl_txt = (wf_dir / "evolution-controller.yml").read_text(encoding="utf-8")
+        self.assertIn("seed_pr_ejected", ctrl_txt)
+        self.assertIn("ejection_cutoff_dt", ctrl_txt)
+        self.assertIn("seed_pr_needs_refresh", ctrl_txt)
+        self.assertLess(ctrl_txt.index("ejection_cutoff_dt = None"), ctrl_txt.index("parity_valid = False"))
+        self.assertIn('--force-with-lease="refs/heads/$seed_branch:${old_seed_sha}"', ctrl_txt)
+        self.assertIn("--remove-label ejected", ctrl_txt)
+        self.assertIn("Updated existing evolution-seed PR in place", ctrl_txt)
+
     def test_evolution_controller_dispatch_inputs_match_target_workflows(self) -> None:
         import re
         import cannon_poll

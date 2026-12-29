@@ -55,6 +55,27 @@ SEED_IMPORT_LINE_RE = re.compile(
     r"^(\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?)(Tengoku\.Seed\.(?:«[^»\n]+»|[A-Za-z0-9_']+)(?:\.(?:«[^»\n]+»|[A-Za-z0-9_']+))*)(.*)$",
     re.MULTILINE,
 )
+FOLDED_DEP_SUBDIRS = (
+    "Std",
+    "Tactic/Aesop",
+    "Meta/Qq",
+    "Widgets",
+    "Testing/Random",
+    "Search/LeanSearchClient",
+    "Meta/ImportGraph",
+    "Meta/Cli",
+)
+INST_TENGOKU_RE = re.compile(r"\b(inst[A-Za-z0-9_]*?)_tengoku\b")
+FOLDED_DECL_RE = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:public|private|protected|noncomputable|meta|unsafe|partial|scoped|local)\s+)*"
+    r"(?:class(?:\s+(?:abbrev|inductive))?|structure|inductive|abbrev|def|opaque)\s+"
+    r"(?:[A-Za-z0-9_'.]+\.)?([A-Z][A-Za-z0-9_']*)\b",
+    re.MULTILINE,
+)
+SEED_MOD_PART_RE = re.compile(r"«([^»\n]+)»|([A-Za-z0-9_']+)")
+INCLUDE_STR_RE = re.compile(r'\binclude_str\s+"')
+NOTICE_SUFFIX_CLAUSE = ", instance-name suffix `_mathlib` renamed `_tengoku`"
+SEED_MODULE_RE = re.compile(r"^Tengoku\.Seed(?:\.(?:«[^»\n]+»|[A-Za-z0-9_']+))+$")
 
 MATHLIB_URL = "https://github.com/leanprover-community/mathlib4.git"
 SEED_PACKAGES = (
@@ -191,9 +212,29 @@ def apply_tier_compat_patch(
     for rel in touched:
         if not (tg / rel).is_file():
             raise FileNotFoundError(f"tier compat target missing in tengoku checkout: {rel}")
-    _run(["git", "apply", "--check", "--", str(patch_path)], cwd=tg)
-    _run(["git", "apply", "--", str(patch_path)], cwd=tg)
-    return touched
+    fwd = subprocess.run(
+        ["git", "apply", "--check", "--", str(patch_path)],
+        cwd=str(tg),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if fwd.returncode == 0:
+        _run(["git", "apply", "--", str(patch_path)], cwd=tg)
+        return touched
+    rev = subprocess.run(
+        ["git", "apply", "--reverse", "--check", "--", str(patch_path)],
+        cwd=str(tg),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if rev.returncode == 0:
+        return []
+    raise RuntimeError(
+        f"tier compat patch failed to apply cleanly and is not already applied: {patch_path}\n"
+        f"stderr: {fwd.stderr[-500:]}"
+    )
 
 
 def _format_lean_mod_part(part: str) -> str:
@@ -202,6 +243,353 @@ def _format_lean_mod_part(part: str) -> str:
     ):
         return part
     return f"«{part}»"
+
+
+def _char_literal_end(line: str, i: int) -> int | None:
+    """If `line[i]` begins a Lean `Char` literal (not a prime in an identifier like `x'`), return the index after its closing `'`."""
+    if line[i] != "'":
+        return None
+    if i > 0 and (line[i - 1].isalnum() or line[i - 1] in "_'"):
+        return None
+    n = len(line)
+    if i + 2 < n and line[i + 1] != "\\" and line[i + 1] != "'" and line[i + 2] == "'":
+        return i + 3
+    if i + 3 < n and line[i + 1] == "\\" and line[i + 3] == "'":
+        return i + 4
+    return None
+
+
+def _strip_lean_comments_line(line: str, block_depth: int) -> tuple[str, int]:
+    """Return the non-comment portion of a single Lean line and updated nested `/- ... -/` depth."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                i += 2
+            elif ch == "-" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        ch_end = _char_literal_end(line, i)
+        if ch_end is not None:
+            out.append(line[i:ch_end])
+            i = ch_end
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "-" and nxt == "-":
+            break
+        elif ch == "/" and nxt == "-":
+            block_depth += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), block_depth
+
+
+def _parse_header_seed_imports(text: str) -> list[str]:
+    """Extract `Tengoku.Seed.*` module imports from a Lean file's import header only."""
+    imports: list[str] = []
+    block_depth = 0
+    for line in text.splitlines():
+        code, block_depth = _strip_lean_comments_line(line, block_depth)
+        stripped = code.strip()
+        if not stripped or stripped in ("module", "prelude"):
+            continue
+        m = SEED_IMPORT_LINE_RE.match(code)
+        if m:
+            imports.append(m.group(2))
+            continue
+        if re.match(r"^(?:(?:public|private|meta)\s+)*import\b", stripped):
+            continue
+        break
+    return imports
+
+
+def _split_seed_mod_parts(mod: str) -> list[str] | None:
+    """Split `Tengoku.Seed.<parts>` on dots outside `«…»`, rejecting malformed or traversal segments."""
+    if not mod.startswith("Tengoku.Seed."):
+        return None
+    rest = mod[len("Tengoku.Seed.") :]
+    if not rest:
+        return None
+    parts: list[str] = []
+    idx = 0
+    n = len(rest)
+    while idx < n:
+        m = SEED_MOD_PART_RE.match(rest, idx)
+        if m is None:
+            return None
+        part = m.group(1) if m.group(1) is not None else m.group(2)
+        if not part or part in (".", "..") or "/" in part or "\\" in part:
+            return None
+        parts.append(part)
+        idx = m.end()
+        if idx < n:
+            if rest[idx] != ".":
+                return None
+            idx += 1
+            if idx == n:
+                return None
+    return parts
+
+
+def _seed_mod_to_path(seed_root: Path, mod: str) -> Path | None:
+    parts = _split_seed_mod_parts(mod)
+    if not parts:
+        return None
+    cand = seed_root.joinpath(*parts[:-1], f"{parts[-1]}.lean")
+    return cand if cand.is_file() else None
+
+
+def _seed_path_to_mod(seed_root: Path, path: Path) -> str:
+    rel_parts = list(path.relative_to(seed_root).parts)
+    if rel_parts and rel_parts[-1].endswith(".lean"):
+        rel_parts[-1] = rel_parts[-1][: -len(".lean")]
+    parts = [_format_lean_mod_part(p) for p in rel_parts]
+    return "Tengoku.Seed." + ".".join(parts)
+
+
+def _is_folded_dep_rel(rel_posix: str) -> bool:
+    return any(rel_posix == f"{sub}.lean" or rel_posix.startswith(f"{sub}/") for sub in FOLDED_DEP_SUBDIRS)
+
+
+def _stem_matches_folded_decl(stem: str, dep_decls: set[str]) -> bool:
+    """True when `stem` (from `inst<stem>_tengoku`) contains a folded dependency type/class name at a token boundary."""
+    for decl in dep_decls:
+        start = 0
+        while True:
+            pos = stem.find(decl, start)
+            if pos == -1:
+                break
+            end = pos + len(decl)
+            left_ok = pos == 0 or stem[pos - 1] in "_0123456789" or stem[pos - 1].islower()
+            right_ok = end == len(stem) or stem[end] in "_0123456789" or stem[end].isupper()
+            if left_ok and right_ok:
+                return True
+            start = pos + 1
+    return False
+
+
+def _rewrite_code_segments(line: str, block_depth: int, dep_decls: set[str]) -> tuple[str, int, bool]:
+    """Strip `_tengoku` from `inst<Stem>_tengoku` in non-comment code segments when `<Stem>` matches `dep_decls`."""
+    out: list[str] = []
+    buf: list[str] = []
+    changed = False
+
+    def _flush() -> None:
+        nonlocal changed
+        if not buf:
+            return
+        seg = "".join(buf)
+        buf.clear()
+
+        def _sub(m: re.Match[str]) -> str:
+            nonlocal changed
+            base = m.group(1)
+            stem = base[len("inst") :]
+            if _stem_matches_folded_decl(stem, dep_decls):
+                changed = True
+                return base
+            return m.group(0)
+
+        out.append(INST_TENGOKU_RE.sub(_sub, seg))
+
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                out.append("/-")
+                i += 2
+            elif ch == "-" and nxt == "/":
+                block_depth -= 1
+                out.append("-/")
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+            continue
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        ch_end = _char_literal_end(line, i)
+        if ch_end is not None:
+            _flush()
+            out.append(line[i:ch_end])
+            i = ch_end
+            continue
+        if ch == '"':
+            _flush()
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "-" and nxt == "-":
+            _flush()
+            out.append(line[i:])
+            break
+        elif ch == "/" and nxt == "-":
+            _flush()
+            block_depth += 1
+            out.append("/-")
+            i += 2
+        else:
+            buf.append(ch)
+            i += 1
+    _flush()
+    return "".join(out), block_depth, changed
+
+
+def _has_code_regex(text: str, pattern: re.Pattern[str]) -> bool:
+    block_depth = 0
+    for line in text.splitlines():
+        code, block_depth = _strip_lean_comments_line(line, block_depth)
+        if code and pattern.search(code):
+            return True
+    return False
+
+
+def reconcile_folded_instance_suffixes(tg: Path) -> list[str]:
+    """Drop spurious `_tengoku` suffixes on Mathlib instances whose class/type lives in a folded dependency package.
+
+    Lean 4's `DeclNameGen.mkBaseNameWithSuffix` only appends `_<root>` when `isProjectLocal == false`
+    (no constant in the instance type shares the current module's root). Upstream Mathlib references
+    instances of Batteries/Aesop/etc. types with `_mathlib`; once `scripts/seed.py` folds those
+    packages under root `Tengoku` too, `isProjectLocal` flips to `true` and Lean generates plain
+    `inst<Stem>` without `_tengoku`. Core Lean (`Init`/`Std`/`Lean`) instances keep `_tengoku`.
+    """
+    seed_root = tg / "Tengoku" / "Seed"
+    if not seed_root.is_dir():
+        return []
+    imp_cache: dict[Path, list[Path]] = {}
+    decl_cache: dict[Path, set[str]] = {}
+
+    def _imports_of(path: Path) -> list[Path]:
+        if path not in imp_cache:
+            txt = path.read_text(encoding="utf-8", errors="replace")
+            imp_cache[path] = [
+                p for m in _parse_header_seed_imports(txt) if (p := _seed_mod_to_path(seed_root, m)) is not None
+            ]
+        return imp_cache[path]
+
+    def _decls_of(path: Path) -> set[str]:
+        if path not in decl_cache:
+            txt = path.read_text(encoding="utf-8", errors="replace")
+            code_lines: list[str] = []
+            block_depth = 0
+            for line in txt.splitlines():
+                code, block_depth = _strip_lean_comments_line(line, block_depth)
+                code_lines.append(code)
+            stripped_txt = "\n".join(code_lines)
+            decl_cache[path] = {m.group(1) for m in FOLDED_DECL_RE.finditer(stripped_txt) if len(m.group(1)) >= 3}
+        return decl_cache[path]
+
+    def _transitive_dep_decls(start: Path) -> set[str]:
+        visited: set[Path] = set()
+        queue: list[Path] = [start]
+        decls: set[str] = set()
+        while queue:
+            cur = queue.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            rel_posix = cur.relative_to(seed_root).as_posix()
+            if cur != start and _is_folded_dep_rel(rel_posix):
+                decls.update(_decls_of(cur))
+            for nxt in _imports_of(cur):
+                if nxt not in visited:
+                    queue.append(nxt)
+        return decls
+
+    reconciled: list[str] = []
+    for path in sorted(seed_root.rglob("*.lean")):
+        rel_posix = path.relative_to(seed_root).as_posix()
+        if _is_folded_dep_rel(rel_posix):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "_tengoku" not in text or not _has_code_regex(text, INST_TENGOKU_RE):
+            continue
+        dep_decls = _transitive_dep_decls(path)
+        if not dep_decls:
+            continue
+        lines = text.splitlines(keepends=True)
+        new_lines: list[str] = []
+        block_depth = 0
+        file_changed = False
+        for raw_ln in lines:
+            nl = "\r\n" if raw_ln.endswith("\r\n") else ("\n" if raw_ln.endswith("\n") else "")
+            body = raw_ln[: len(raw_ln) - len(nl)] if nl else raw_ln
+            rewritten, block_depth, line_changed = _rewrite_code_segments(body, block_depth, dep_decls)
+            if line_changed:
+                file_changed = True
+            new_lines.append(rewritten + nl)
+        if not file_changed:
+            continue
+        updated = "".join(new_lines)
+        # Keep Apache-2.0 4(b) notice aligned with `tengoku/scripts/notices.py --check` when no `_tengoku` remains.
+        if not _has_code_regex(updated, INST_TENGOKU_RE):
+            final_lines: list[str] = []
+            for raw_ln in updated.splitlines(keepends=True):
+                if raw_ln.startswith("Changed for Tengoku:") and "import paths rewritten" in raw_ln:
+                    raw_ln = raw_ln.replace(NOTICE_SUFFIX_CLAUSE, "")
+                final_lines.append(raw_ln)
+            updated = "".join(final_lines)
+        path.write_text(updated, encoding="utf-8")
+        reconciled.append(path.relative_to(tg).as_posix())
+    return reconciled
+
+
+def collect_seed_verify_targets(tg: Path, reconciled_files: list[str] | None = None) -> list[str]:
+    """Collect Lean modules in `Tengoku/Seed/` that must compile in preflight to guard seeding rewrites."""
+    seed_root = tg / "Tengoku" / "Seed"
+    if not seed_root.is_dir():
+        return []
+    targets: set[str] = set()
+    if (seed_root / "Init.lean").is_file():
+        targets.add("Tengoku.Seed.Init")
+    for rel in reconciled_files or []:
+        p = tg / rel
+        if p.is_file() and p.is_relative_to(seed_root):
+            targets.add(_seed_path_to_mod(seed_root, p))
+    for path in sorted(seed_root.rglob("*.lean")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if ("_tengoku" in text and _has_code_regex(text, INST_TENGOKU_RE)) or (
+            "include_str" in text and _has_code_regex(text, INCLUDE_STR_RE)
+        ):
+            targets.add(_seed_path_to_mod(seed_root, path))
+    return sorted(t for t in targets if SEED_MODULE_RE.fullmatch(t))
 
 
 def remap_preserved_seed_imports(tg: Path) -> int:
@@ -482,9 +870,12 @@ def reseed_tengoku(
         filter_all_lean(orig_all_lean, removed_ns), encoding="utf-8"
     )
 
-    # 9. Apply any reviewed tier-library compatibility patch for this bump, then remap moved Tengoku.Seed.* imports.
+    # 9. Reconcile folded-package `_tengoku` instance suffixes (e.g. Batteries classes folded into Tengoku),
+    #    apply any reviewed tier-library compatibility patch, then remap moved Tengoku.Seed.* imports.
+    reconciled_suffix_files = reconcile_folded_instance_suffixes(tg)
     tier_compat_files = apply_tier_compat_patch(tg, bump_id, compat_dir=compat_dir)
     remapped_seed_imports = remap_preserved_seed_imports(tg)
+    seed_verify_targets = collect_seed_verify_targets(tg, reconciled_files=reconciled_suffix_files)
 
     # 10. Write data/evolution/<bump_id>/seed.json.
     dst_seed = tg / "data" / "evolution" / bump_id / "seed.json"
@@ -497,8 +888,10 @@ def reseed_tengoku(
         "preserved_lean_exe": bool(exe_tail),
         "removed_widget": removed_widget,
         "cleared_intake_libraries": cleared_intake,
+        "reconciled_instance_suffix_files": reconciled_suffix_files,
         "tier_compat_files": tier_compat_files,
         "remapped_seed_imports": remapped_seed_imports,
+        "seed_verify_targets": seed_verify_targets,
         "seed_json": str(dst_seed.relative_to(tg)),
     }
 

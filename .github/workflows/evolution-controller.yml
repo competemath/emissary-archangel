@@ -233,7 +233,60 @@ jobs:
                       idx += 1
               return rows
 
-          # 1. Verify evolution-preflight.yml run bound to live/current factory main commit, target Tengoku commit, run_id, and SLSA attestation
+          # 1. Inspect open sync / seed / graduation PRs first (same-repo head only; forks cannot spoof) so an ejected
+          #    evolution-seed PR establishes `ejection_cutoff_dt` before evaluating `evolution-preflight.yml` runs.
+          sync_pr_open = False
+          seed_pr_open = False
+          seed_pr_ejected = False
+          seed_pr_needs_refresh = False
+          seed_pr_head_sha = ""
+          seed_pr_number = 0
+          ejection_cutoff_dt = None
+          promote_pr_open = False
+          open_prs = gh_api_pages(f"repos/{tg_repo}/pulls?state=open&per_page=100")
+          for pr in open_prs:
+              base_r = str((pr.get("base") or {}).get("ref") or "")
+              head_obj = pr.get("head") or {}
+              head_r = str(head_obj.get("ref") or "")
+              head_repo = str(((head_obj.get("repo") or {}).get("full_name")) or "").lower()
+              if head_repo != tg_repo.lower():
+                  continue
+              labels = {str(lb.get("name") or "") for lb in (pr.get("labels") or [])}
+              if base_r == evo_branch and ("evolution-sync" in labels or head_r in (f"evolution-sync/{bump_id}", f"evolution/sync-{bump_id}") or head_r.startswith(("evolution-sync/", "evolution/sync-"))):
+                  sync_pr_open = True
+              if base_r == evo_branch and ("evolution-seed" in labels or head_r in (f"evolution-seed/{bump_id}", f"evolution/seed-{bump_id}") or f"seed-{bump_id}" in head_r):
+                  seed_pr_open = True
+                  if head_r == f"evolution-seed/{bump_id}" and "ejected" in labels:
+                      seed_pr_ejected = True
+                      seed_pr_head_sha = str(head_obj.get("sha") or "").strip()
+                      pr_num = pr.get("number")
+                      if isinstance(pr_num, int) and pr_num > 0:
+                          seed_pr_number = pr_num
+              if base_r == "main" and ("evolution-promote" in labels or head_r in (evo_branch, f"evolution-promote/{bump_id}", f"evolution/promote-{bump_id}")):
+                  promote_pr_open = True
+
+          if seed_pr_ejected:
+              # Require a fresh preflight created AFTER the ejection event (or after the ejected PR head commit as fallback),
+              # so the pre-ejection seed proof never masks recovery even when emissary-archangel/main has not changed.
+              if seed_pr_number > 0:
+                  for ev in gh_api_pages(f"repos/{tg_repo}/issues/{seed_pr_number}/events?per_page=100", allow_404=True):
+                      if not isinstance(ev, dict):
+                          continue
+                      ev_type = str(ev.get("event") or "")
+                      lbl_name = str(((ev.get("label") or {}).get("name")) or "")
+                      if ev_type == "removed_from_merge_queue" or (ev_type == "labeled" and lbl_name == "ejected"):
+                          ev_dt = parse_iso_dt(ev.get("created_at"))
+                          if ev_dt is not None and (ejection_cutoff_dt is None or ev_dt > ejection_cutoff_dt):
+                              ejection_cutoff_dt = ev_dt
+              if ejection_cutoff_dt is None and parity_proof.SHA_RE.fullmatch(seed_pr_head_sha):
+                  r_hc = subprocess.run(
+                      ["gh", "api", f"repos/{tg_repo}/git/commits/{seed_pr_head_sha}", "--jq", ".committer.date"],
+                      capture_output=True, text=True, check=False,
+                  )
+                  if r_hc.returncode == 0:
+                      ejection_cutoff_dt = parse_iso_dt(r_hc.stdout.strip())
+
+          # 2. Verify evolution-preflight.yml run bound to live/current factory main commit, target Tengoku commit, run_id, and SLSA attestation
           factory_sha = os.environ.get("GITHUB_SHA", "").strip()
           live_main_r = subprocess.run(
               ["gh", "api", "repos/competemath/emissary-archangel/git/ref/heads/main", "--jq", ".object.sha"],
@@ -288,6 +341,8 @@ jobs:
               run_created_dt = parse_iso_dt(row.get("created_at"))
               if target_commit_dt is not None and run_created_dt is not None and run_created_dt < target_commit_dt:
                   continue
+              if ejection_cutoff_dt is not None and (run_created_dt is None or run_created_dt <= ejection_cutoff_dt):
+                  continue
               if row.get("status") in ACTIVE_RUN_STATUSES:
                   preflight_in_flight = True
                   continue
@@ -332,25 +387,28 @@ jobs:
                           Path("evo-out/verified-parity.json").write_bytes(raw_bytes)
                           break
 
-          # 2. Check open sync / seed / graduation PRs (same-repo head only; forks cannot spoof) and validated override.json
-          sync_pr_open = False
-          seed_pr_open = False
-          promote_pr_open = False
-          open_prs = gh_api_pages(f"repos/{tg_repo}/pulls?state=open&per_page=100")
-          for pr in open_prs:
-              base_r = str((pr.get("base") or {}).get("ref") or "")
-              head_obj = pr.get("head") or {}
-              head_r = str(head_obj.get("ref") or "")
-              head_repo = str(((head_obj.get("repo") or {}).get("full_name")) or "").lower()
-              if head_repo != tg_repo.lower():
-                  continue
-              labels = {str(lb.get("name") or "") for lb in (pr.get("labels") or [])}
-              if base_r == evo_branch and ("evolution-sync" in labels or head_r in (f"evolution-sync/{bump_id}", f"evolution/sync-{bump_id}") or head_r.startswith(("evolution-sync/", "evolution/sync-"))):
-                  sync_pr_open = True
-              if base_r == evo_branch and ("evolution-seed" in labels or head_r in (f"evolution-seed/{bump_id}", f"evolution/seed-{bump_id}") or f"seed-{bump_id}" in head_r):
-                  seed_pr_open = True
-              if base_r == "main" and ("evolution-promote" in labels or head_r in (evo_branch, f"evolution-promote/{bump_id}", f"evolution/promote-{bump_id}")):
-                  promote_pr_open = True
+          if seed_pr_ejected and parity_valid:
+              import base64
+              seed_pr_needs_refresh = True
+              if parity_proof.SHA_RE.fullmatch(seed_pr_head_sha):
+                  verified_doc = json.loads(Path("evo-out/verified-parity.json").read_text(encoding="utf-8"))
+                  r_seed = subprocess.run(
+                      ["gh", "api", f"repos/{tg_repo}/contents/data/evolution/{bump_id}/seed.json?ref={seed_pr_head_sha}"],
+                      capture_output=True, text=True, check=False,
+                  )
+                  if r_seed.returncode == 0 and r_seed.stdout.strip():
+                      try:
+                          blob = json.loads(r_seed.stdout)
+                          pr_seed = json.loads(base64.b64decode(blob.get("content") or "").decode("utf-8"))
+                          fpp = pr_seed.get("feature_parity_proof") if isinstance(pr_seed, dict) else None
+                          if (
+                              isinstance(fpp, dict)
+                              and fpp.get("run_id") == verified_doc.get("run_id")
+                              and fpp.get("head_sha") == verified_doc.get("emissary_commit")
+                          ):
+                              seed_pr_needs_refresh = False
+                      except (ValueError, KeyError, TypeError):
+                          seed_pr_needs_refresh = True
 
           has_override = False
           seed_since_dt = None
@@ -484,6 +542,8 @@ jobs:
               "preflight_in_flight": preflight_in_flight,
               "evolution_branch_seeded": seeded,
               "seed_pr_open": seed_pr_open,
+              "seed_pr_ejected": seed_pr_ejected,
+              "seed_pr_needs_refresh": seed_pr_needs_refresh,
               "active_runner_jobs": active_runner_jobs,
               "in_flight_libraries": sorted(in_flight_libs),
               "ready_to_open_libraries": sorted(ready_to_open - in_flight_libs),
@@ -577,11 +637,20 @@ jobs:
               --seed-manifest evo-out/seed.json
             git -C tengoku-seed -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" add -A
             git -C tengoku-seed -c user.name="emissary-evolution[bot]" -c user.email="emissary-evolution[bot]@users.noreply.github.com" commit -q -s -m "evolution-seed: $BUMP_ID ($TARGET_TOOLCHAIN)"
+            old_seed_sha=$(git -C tengoku-seed ls-remote origin "refs/heads/$seed_branch" | awk '{print $1}')
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
-              git -C tengoku-seed push -q --force-with-lease origin "$seed_branch"
-            GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base "$EVO_BRANCH" --head "$seed_branch" \
-              --title "evolution-seed: $BUMP_ID ($TARGET_TOOLCHAIN)" \
-              --body "Automated evolution-seed PR for $BUMP_ID ($TARGET_TOOLCHAIN): reseeds Tengoku/Seed from Mathlib $BUMP_ID, clears prior-toolchain intake bundles recorded in baseline_intake_counts, preserves [[lean_exe]] targets, and attaches the SLSA-verified 10-tool feature parity proof."
+              git -C tengoku-seed push -q --force-with-lease="refs/heads/$seed_branch:${old_seed_sha}" origin "$seed_branch"
+            existing_pr_info=$(GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr list -R "$TENGOKU_REPO" --state open --base "$EVO_BRANCH" --head "$seed_branch" --json number,url -q 'if length > 0 then "\(.[0].number) \(.[0].url)" else "" end')
+            if [ -n "$existing_pr_info" ]; then
+              existing_pr_num="${existing_pr_info%% *}"
+              existing_pr_url="${existing_pr_info#* }"
+              GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr edit "$existing_pr_num" -R "$TENGOKU_REPO" --remove-label ejected >/dev/null 2>&1 || true
+              echo "Updated existing evolution-seed PR in place: $existing_pr_url"
+            else
+              GH_TOKEN="$TENGOKU_DISPATCH_TOKEN" gh pr create -R "$TENGOKU_REPO" --base "$EVO_BRANCH" --head "$seed_branch" \
+                --title "evolution-seed: $BUMP_ID ($TARGET_TOOLCHAIN)" \
+                --body "Automated evolution-seed PR for $BUMP_ID ($TARGET_TOOLCHAIN): reseeds Tengoku/Seed from Mathlib $BUMP_ID, clears prior-toolchain intake bundles recorded in baseline_intake_counts, preserves [[lean_exe]] targets, and attaches the SLSA-verified 10-tool feature parity proof."
+            fi
           elif [ "$action" = "DISPATCH_BUMPS" ]; then
             python3 - <<'PY'
           import json, os, subprocess

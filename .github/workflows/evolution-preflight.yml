@@ -89,6 +89,72 @@ jobs:
             --tengoku-commit "$TENGOKU_COMMIT" \
             --run-id "$GITHUB_RUN_ID" \
             --out "parity-out/feature-parity-${BUMP_ID}.json"
+      - name: Verify reseeded Tengoku/Seed compilation, notices, and asset paths
+        run: |
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-seed-verify
+          git -C tengoku-seed-verify sparse-checkout set --no-cone \
+            /scripts/ /lean-toolchain /lakefile.toml /lake-manifest.json \
+            /Tengoku.lean /Tengoku/All.lean /Tengoku/EquationalTheories.lean \
+            /Tengoku/EquationalTheories/ /SEED.md /widget/ \
+            /data/intake/ /data/trusted/ /data/staging/ /data/tentative/
+          git -C tengoku-seed-verify fetch -q --no-tags --depth=1 origin "$TENGOKU_COMMIT"
+          git -C tengoku-seed-verify checkout -q FETCH_HEAD
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          intake_dir = Path("tengoku-seed-verify/data/intake")
+          baseline = {
+              p.parent.name: 1
+              for p in sorted(intake_dir.glob("*/manifest.jsonl"))
+          } if intake_dir.is_dir() else {}
+          Path("seed-verify-manifest.json").write_text(
+              json.dumps({"schema": 1, "bump_id": os.environ["BUMP_ID"], "baseline_intake_counts": baseline}) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          python3 emissary/scripts/evolution/reseed_tengoku.py \
+            --bump-id "$BUMP_ID" \
+            --target-toolchain "$TOOLCHAIN" \
+            --tengoku-dir tengoku-seed-verify \
+            --seed-manifest seed-verify-manifest.json \
+            | tee seed-verify-summary.json
+          if [ -f tengoku-seed-verify/scripts/notices.py ]; then
+            python3 tengoku-seed-verify/scripts/notices.py --root tengoku-seed-verify --check
+          fi
+          if [ -f tengoku-seed-verify/scripts/restructure.py ]; then
+            python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          root = Path("tengoku-seed-verify").resolve()
+          sys.path.insert(0, str(root / "scripts"))
+          import restructure
+          errs = restructure.verify(root)
+          if errs:
+              for e in errs[:50]:
+                  print("restructure.verify:", e, file=sys.stderr)
+              raise SystemExit(f"restructure.verify reported {len(errs)} error(s)")
+          print("restructure.verify: 0 errors")
+          PY
+          fi
+          targets_text="$(python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          mod_re = re.compile(r"^Tengoku\.Seed(?:\.(?:«[^»\n]+»|[A-Za-z0-9_']+))+$")
+          doc = json.loads(Path("seed-verify-summary.json").read_text(encoding="utf-8"))
+          targets = doc.get("seed_verify_targets") or []
+          if not targets:
+              raise SystemExit("reseed_tengoku returned empty seed_verify_targets")
+          for t in targets:
+              if not isinstance(t, str) or not mod_re.fullmatch(t):
+                  raise SystemExit(f"invalid seed verify target: {t!r}")
+              print(t)
+          PY
+          )"
+          [ -n "$targets_text" ] || { echo "::error::seed target validator produced empty output"; exit 1; }
+          mapfile -t targets <<< "$targets_text"
+          [ "${#targets[@]}" -gt 0 ] && [ -n "${targets[0]}" ] || { echo "::error::empty targets array"; exit 1; }
+          echo "Compiling ${#targets[@]} seed verification target(s): ${targets[*]}"
+          (cd tengoku-seed-verify && lake build "${targets[@]}")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: parity-raw-${{ inputs.bump_id }}
