@@ -922,19 +922,19 @@ jobs:
         run: |
           # shellcheck disable=SC2086  # the list is meant to be split into arguments
           python3 emissary/scripts/bump/canonicalise_bundle.py $(for d in bundle bundle-proposed bundle-wide; do [ -d "$d" ] && printf -- "--bundle %s " "$d"; done)
+      - name: Stage whole-tree evolution bundles
+        if: inputs.key == '__evolution_tree__'
+        run: |
+          cp evo-composed/bundles/bundle-*-proposed.tar .
+          tar -C evo-composed/tagged-overlay -czf tagged-overlay.tar.gz .
+          cp evo-composed/corpus-evolution-summary.json .
+          sha256sum bundle-*-proposed.tar | tee bundle.sha256
+          cat corpus-evolution-summary.json
       - name: Pack and attest
+        if: inputs.key != '__evolution_tree__'
         env:
           GH_TOKEN: ${{ github.token }}  # this call reads a public repository: the token is there only because GitHub rate-limits an unauthenticated call on a shared runner
         run: |
-          if [ "$KEY" = "__evolution_tree__" ]; then
-            unset GH_TOKEN
-            cp evo-composed/bundles/bundle-*-proposed.tar .
-            tar -C evo-composed/tagged-overlay -czf tagged-overlay.tar.gz .
-            cp evo-composed/corpus-evolution-summary.json .
-            sha256sum bundle-*-proposed.tar | tee bundle.sha256
-            cat corpus-evolution-summary.json
-            exit 0
-          fi
           case "${TENGOKU_REPO:-competemath/tengoku}" in
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
