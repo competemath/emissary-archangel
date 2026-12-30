@@ -46,7 +46,7 @@ def meta(key: str) -> None:
 
 # Packages a library requires for its own development (blueprint checks, docs, export tools): no module imports them,
 # and each pins its own Lean version, so a retargeted build drops them.
-DEV_ONLY = ("checkdecls", "doc-gen4", "lean4export", "Comparator")
+DEV_ONLY = ("checkdecls", "doc-gen4", "lean4export", "Comparator", "LeanArchitect", "Dress", "Paperproof", "Looper", "SubVerso", "Verso")
 
 
 def mathlib_last(toml_text: str) -> str:
@@ -83,6 +83,34 @@ def retarget(lib: str, mathlib: str, toolchain: str) -> None:
     root = Path(lib)
     (root / "lean-toolchain").write_text(toolchain + "\n")
     toml, lean = root / "lakefile.toml", root / "lakefile.lean"
+    if os.environ.get("SHARD", "").strip() != "":
+        # bump-shard.yml never runs vendor_deps.py and `lake exe cache get` only fetches Mathlib's
+        # precompiled cache; writing a clean Mathlib-only lakefile.toml prevents unbuilt third-party
+        # requires/hooks (e.g. transitive doc-gen4 / LeanArchitect `Lake.ToText`) from breaking `lake update`.
+        raw_roots = [r.strip() for r in os.environ.get("ROOTS", "").split(",") if r.strip()]
+        if not raw_roots and os.environ.get("KEY", "").strip():
+            try:
+                raw_roots = [str(x) for x in (load_setup(os.environ["KEY"].strip()).get("roots") or []) if str(x).strip()]
+            except (OSError, ValueError):
+                raw_roots = []
+        lib_names = [r for r in raw_roots if re.fullmatch(r"[A-Za-z0-9_«»'.-]+", r)] or ["ShardLib"]
+        lines_toml = [
+            'name = "shardlib"',
+            "",
+            "[[require]]",
+            'name = "mathlib"',
+            f'git = "{MATHLIB_URL}"',
+            f'rev = "{mathlib}"',
+        ]
+        for r in lib_names:
+            esc_r = r.replace("\\", "\\\\").replace('"', '\\"')
+            lines_toml.extend(["", "[[lean_lib]]", f'name = "{esc_r}"'])
+        if lean.exists():
+            lean.unlink()
+        toml.write_text("\n".join(lines_toml) + "\n")
+        for stale in ("lake-manifest.json",):
+            (root / stale).unlink(missing_ok=True)
+        return
     if toml.exists():
         out, block, lines = [], [], toml.read_text().splitlines()
 
