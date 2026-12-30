@@ -396,7 +396,21 @@ def gate2CompatShims : Array (Name × Array Name × String) := #[
   (`Gate2Compat.Set_Icc_instZero, #[`Set.Icc, `Semiring, `PartialOrder, `IsOrderedRing],
     "noncomputable abbrev _root_.Gate2Compat.Set_Icc_instZero.{u} {R : Type u} [_root_.Semiring R] [_root_.PartialOrder R] [_root_.IsOrderedRing R] : Zero (_root_.Set.Icc (0 : R) (1 : R)) := inferInstance"),
   (`Gate2Compat.Set_Icc_instOne, #[`Set.Icc, `Semiring, `PartialOrder, `IsOrderedRing],
-    "noncomputable abbrev _root_.Gate2Compat.Set_Icc_instOne.{u} {R : Type u} [_root_.Semiring R] [_root_.PartialOrder R] [_root_.IsOrderedRing R] : One (_root_.Set.Icc (0 : R) (1 : R)) := inferInstance")
+    "noncomputable abbrev _root_.Gate2Compat.Set_Icc_instOne.{u} {R : Type u} [_root_.Semiring R] [_root_.PartialOrder R] [_root_.IsOrderedRing R] : One (_root_.Set.Icc (0 : R) (1 : R)) := inferInstance"),
+  (`Gate2Compat.Monoid_mk, #[`Monoid.mk, `Semigroup, `NPow],
+    "abbrev _root_.Gate2Compat.Monoid_mk.{u} {M : Type u} [toSemigroup : _root_.Semigroup M] [toOne : One M] (one_mul : ∀ a : M, 1 * a = a) (mul_one : ∀ a : M, a * 1 = a) [toNPow : _root_.NPow M] (npow_zero : ∀ x : M, x ^ 0 = 1) (npow_succ : ∀ (n : Nat) (x : M), x ^ (n + 1) = x ^ n * x) : _root_.Monoid M := @_root_.Monoid.mk M toOne toSemigroup.toMul toSemigroup.mul_assoc one_mul mul_one toNPow npow_zero npow_succ"),
+  (`Gate2Compat.AddMonoid_mk, #[`AddMonoid.mk, `AddSemigroup, `NSMul],
+    "abbrev _root_.Gate2Compat.AddMonoid_mk.{u} {M : Type u} [toAddSemigroup : _root_.AddSemigroup M] [toZero : Zero M] (zero_add : ∀ a : M, 0 + a = a) (add_zero : ∀ a : M, a + 0 = a) [toNSMul : _root_.NSMul M] (nsmul_zero : ∀ x : M, 0 • x = 0) (nsmul_succ : ∀ (n : Nat) (x : M), (n + 1) • x = n • x + x) : _root_.AddMonoid M := @_root_.AddMonoid.mk M toZero toAddSemigroup.toAdd toAddSemigroup.add_assoc zero_add add_zero toNSMul nsmul_zero nsmul_succ"),
+  (`Gate2Compat.AlgEquiv_instFunLike, #[`AlgEquiv.instFunLike, `CommSemiring, `Semiring, `Algebra, `FunLike],
+    "abbrev _root_.Gate2Compat.AlgEquiv_instFunLike.{u_1, u_2, u_3} {R : Type u_1} {A₁ : Type u_2} {A₂ : Type u_3} [_root_.CommSemiring R] [_root_.Semiring A₁] [_root_.Semiring A₂] [_root_.Algebra R A₁] [_root_.Algebra R A₂] : _root_.FunLike (A₁ ≃ₐ[R] A₂) A₁ A₂ := _root_.AlgEquiv.instFunLike"),
+  (`Gate2Compat.AlgEquiv_instEquivLike, #[`AlgEquiv.instEquivLike, `CommSemiring, `Semiring, `Algebra, `EquivLike],
+    "abbrev _root_.Gate2Compat.AlgEquiv_instEquivLike.{u_1, u_2, u_3} {R : Type u_1} {A₁ : Type u_2} {A₂ : Type u_3} [_root_.CommSemiring R] [_root_.Semiring A₁] [_root_.Semiring A₂] [_root_.Algebra R A₁] [_root_.Algebra R A₂] : _root_.EquivLike (A₁ ≃ₐ[R] A₂) A₁ A₂ := _root_.AlgEquiv.instEquivLike"),
+  (`Gate2Compat.AlgEquiv_instAlgEquivClass, #[`AlgEquiv.instAlgEquivClass, `CommSemiring, `Semiring, `Algebra, `AlgEquivClass],
+    "abbrev _root_.Gate2Compat.AlgEquiv_instAlgEquivClass.{u_1, u_2, u_3} {R : Type u_1} {A₁ : Type u_2} {A₂ : Type u_3} [_root_.CommSemiring R] [_root_.Semiring A₁] [_root_.Semiring A₂] [_root_.Algebra R A₁] [_root_.Algebra R A₂] : _root_.AlgEquivClass (A₁ ≃ₐ[R] A₂) R A₁ A₂ := _root_.AlgEquiv.instAlgEquivClass"),
+  (`Gate2Compat.AlgEquiv_applyMulSemiringAction, #[`AlgEquiv.applyMulSemiringAction, `CommSemiring, `Semiring, `Algebra, `MulSemiringAction],
+    "abbrev _root_.Gate2Compat.AlgEquiv_applyMulSemiringAction.{u_1, u_2} {R : Type u_1} {A₁ : Type u_2} [_root_.CommSemiring R] [_root_.Semiring A₁] [_root_.Algebra R A₁] : _root_.MulSemiringAction (A₁ ≃ₐ[R] A₁) A₁ := _root_.AlgEquiv.applyMulSemiringAction"),
+  (`Gate2Compat.instSMulZeroClass, #[`instSMulZeroClass, `Group, `GroupWithZero, `MulDistribMulAction, `SMulZeroClass],
+    "abbrev _root_.Gate2Compat.instSMulZeroClass.{u_1, u_2} {α : Type u_1} {β : Type u_2} [_root_.Group α] [_root_.GroupWithZero β] [_root_.MulDistribMulAction α β] : _root_.SMulZeroClass α β := _root_.instSMulZeroClass")
 ]
 
 elab "#gate2_install_compat" : command => do

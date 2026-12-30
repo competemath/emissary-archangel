@@ -89,10 +89,11 @@ def gate2bRenameCi (own : NameSet) (ci : ConstantInfo) : ConstantInfo :=
   | .opaqueInfo i => .opaqueInfo { i with name := rn i.name, type := ren i.type, value := ren i.value, all := i.all.map rn }
   | other => other
 
-def gate2bBuildCopies (env : Environment) (all closure : Std.HashMap Name ConstantInfo) : NameSet × Std.HashMap Name ConstantInfo := Id.run do
+def gate2bBuildCopies (env : Environment) (verifiedSame : NameSet) (keepOwn : Option Name) (all closure : Std.HashMap Name ConstantInfo) : NameSet × Std.HashMap Name ConstantInfo := Id.run do
   let mut own : NameSet := {}
   for (n, ci) in closure.toList do
-    if gate2bRenamable ci then own := own.insert n
+    if gate2bRenamable ci && (keepOwn == some n || !verifiedSame.contains n) then
+      own := own.insert n
   let mut copies : Std.HashMap Name ConstantInfo := {}
   for (n, ci) in closure.toList do
     if own.contains n then
@@ -127,11 +128,16 @@ def gate2bSameDefCore (all : Std.HashMap Name ConstantInfo) (oldC c : Name) : Co
     | _, _ => false
   if (inst oldCi.type).eqv (canonPrivate (stripMData newCi.type)) && sameValue then return (true, "identical")
   let closure := statementReach all [oldC]
-  let (own, copies) := gate2bBuildCopies env all closure
+  let memo ← gate2bDefMemo.get
+  let mut verifiedSame : NameSet := {}
+  for (k, (ok, _)) in memo.toList do
+    if ok && k != oldC && (env.find? k).isSome then verifiedSame := verifiedSame.insert k
+  let (own, copies) := gate2bBuildCopies env verifiedSame (some oldC) all closure
   withoutModifyingEnv do
     try
       liftCoreM (TengokuImport.replayIntoCoreEnv copies)
-      let oldTy := gate2bRename own (oldCi.type.instantiateLevelParams oldCi.levelParams lvls)
+      let oldTyRaw := gate2bRename own (oldCi.type.instantiateLevelParams oldCi.levelParams lvls)
+      let oldTy ← liftCoreM (TengokuImport.adaptCrossToolchainExpr oldTyRaw)
       let r ← liftTermElabM <| observing do
         let u ← Meta.getLevel oldTy
         Lean.addDecl (Declaration.thmDecl {
@@ -145,7 +151,17 @@ def gate2bSameDefCore (all : Std.HashMap Name ConstantInfo) (oldC c : Name) : Co
       | .error e => return (false, s!"not definitionally equal: {(← e.toMessageData.toString).take 300}")
     catch e => return (false, s!"replay failed: {(← e.toMessageData.toString).take 300}")
 
-def gate2bSameDef (all : Std.HashMap Name ConstantInfo) (c : Name) : CommandElabM (Bool × String) := do
+partial def gate2bSameDef (all : Std.HashMap Name ConstantInfo) (c : Name) (visiting : NameSet := {}) : CommandElabM (Bool × String) := do
+  if let some r := (← gate2bDefMemo.get)[c]? then return r
+  if !visiting.contains c then
+    let env ← getEnv
+    let vis' := visiting.insert c
+    let closure := statementReach all [c]
+    for (dep, ci) in closure.toList do
+      if dep != c && !vis'.contains dep && gate2bIsDef ci then
+        if let some nci := env.find? dep then
+          if gate2bIsDef nci && (← gate2bDefMemo.get)[dep]?.isNone then
+            let _ ← gate2bSameDef all dep vis'
   if let some r := (← gate2bDefMemo.get)[c]? then return r
   let r ← gate2bSameDefCore all c c
   gate2bDefMemo.modify (·.insert c r)
@@ -188,7 +204,11 @@ def gate2bSameInductCore (all : Std.HashMap Name ConstantInfo) (c : Name) : Comm
       | _, _ => return (false, s!"missing constructor {ctor}")
   if allEqv then return (true, "identical")
   let closure := statementReach all seeds
-  let (own, copies) := gate2bBuildCopies env all closure
+  let memo ← gate2bDefMemo.get
+  let mut verifiedSame : NameSet := {}
+  for (k, (ok, _)) in memo.toList do
+    if ok && (env.find? k).isSome then verifiedSame := verifiedSame.insert k
+  let (own, copies) := gate2bBuildCopies env verifiedSame none all closure
   withoutModifyingEnv do
     try
       liftCoreM (TengokuImport.replayIntoCoreEnv copies)
@@ -207,13 +227,13 @@ def gate2bSameInductCore (all : Std.HashMap Name ConstantInfo) (c : Name) : Comm
       for mem in oldIv0.all do
         let some (.inductInfo oldIv) := all[mem]? | return (false, s!"missing mutual member {mem}")
         let some (.inductInfo newIv) := env.find? mem | return (false, s!"missing native mutual member {mem}")
-        let oldIndTy := gate2bRename own (oldIv.type.instantiateLevelParams oldIv.levelParams lvls)
+        let oldIndTy ← liftCoreM (TengokuImport.adaptCrossToolchainExpr (gate2bRename own (oldIv.type.instantiateLevelParams oldIv.levelParams lvls)))
         if let some err ← checkTypeEq (Name.mkStr mem "_gate2b_ind_tyeq") oldIndTy newIv.type then
           return (false, s!"inductive {mem} type not defeq: {err}")
         for ctor in oldIv.ctors do
           let some (.ctorInfo oc) := all[ctor]? | return (false, s!"missing old ctor {ctor}")
           let some (.ctorInfo nc) := env.find? ctor | return (false, s!"missing new ctor {ctor}")
-          let oldCtorTy := gate2bRename own (oc.type.instantiateLevelParams oc.levelParams lvls)
+          let oldCtorTy ← liftCoreM (TengokuImport.adaptCrossToolchainExpr (gate2bRename own (oc.type.instantiateLevelParams oc.levelParams lvls)))
           if let some err ← checkTypeEq (Name.mkStr ctor "_gate2b_ctor_tyeq") oldCtorTy nc.type then
             return (false, s!"constructor {ctor} type not defeq: {err}")
       return (true, "defeq")
@@ -357,7 +377,8 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
           | .error e => logInfo m!"GATE2B_FAIL old={oldN} new={newN} reason=parse_error msg={e}"
           | .ok stx =>
             let sharedLevels := newCi.levelParams.map Level.param
-            let oldType := oldCi.type.instantiateLevelParams oldCi.levelParams sharedLevels
+            let oldTypeRaw := oldCi.type.instantiateLevelParams oldCi.levelParams sharedLevels
+            let oldType ← liftCoreM (TengokuImport.adaptCrossToolchainExpr oldTypeRaw)
             let result ← liftTermElabM <| Term.withoutErrToSorry <| observing do
               peelSharedBinders newCi.type oldType #[] fun fvars newBody oldBody => do
                 let goalType := Expr.forallE `h newBody oldBody BinderInfo.default

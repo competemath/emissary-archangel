@@ -143,6 +143,6 @@ jobs:
               --body "Whole-library raze of \`$lib\` on \`$BASE_BRANCH\` so it re-intakes cleanly from the current frozen factory commit with full theorem preservation and tool-equivalent SLSA provenance.")
             echo "OPENED $lib: $pr_url"
             opened=$((opened + 1))
-          done < <(python3 -c 'import json; d=json.load(open("raze-plan.json")); print("\n".join(f"{c[\"library\"]}\t{c[\"namespace\"]}\t{c[\"branch\"]}\t{c[\"marker_path\"]}\t{c[\"title\"]}" for c in d["candidates"]))')
+          done < <(python3 scripts/evolution/raze_open.py emit-tsv --plan raze-plan.json)
 
           echo "Total raze PRs processed in this wave: $opened"

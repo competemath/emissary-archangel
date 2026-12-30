@@ -28,7 +28,9 @@ def renameTable : Std.HashMap Name Name :=
     (`List.Sublist.below.cons₂, `List.Sublist.below.cons_cons),
     (`instAddCommGroupFreeAbelianGroup, `instAddCommGroupFreeAddCommGroup),
     (`Submodule.orthogonalProjection, `Submodule.orthogonalProjectionOnto),
-    (`UniformContinuousConstSMul.to_continuousConstSMul, `UniformContinuousConstSMul.instContinuousConstSMul)
+    (`UniformContinuousConstSMul.to_continuousConstSMul, `UniformContinuousConstSMul.instContinuousConstSMul),
+    (`DomMulAct.instMulOneClassOfMulOpposite, `DomMulAct.instMulOneClass),
+    (`DomAddAct.instAddZeroClassOfAddOpposite, `DomAddAct.instAddZeroClass)
   ]
 
 def applyRename (n : Name) : Name :=
@@ -46,6 +48,13 @@ def constRenameTable : Std.HashMap Name Name :=
     (`AlgEquiv.symm, `Gate2Compat.AlgEquiv_symm),
     (`AlgEquiv.toRingEquiv, `Gate2Compat.AlgEquiv_toRingEquiv),
     (`AlgEquiv.toLinearMap, `Gate2Compat.AlgEquiv_toLinearMap),
+    (`AlgEquiv.instFunLike, `Gate2Compat.AlgEquiv_instFunLike),
+    (`AlgEquiv.instEquivLike, `Gate2Compat.AlgEquiv_instEquivLike),
+    (`AlgEquiv.instAlgEquivClass, `Gate2Compat.AlgEquiv_instAlgEquivClass),
+    (`AlgEquiv.applyMulSemiringAction, `Gate2Compat.AlgEquiv_applyMulSemiringAction),
+    (`Monoid.mk, `Gate2Compat.Monoid_mk),
+    (`AddMonoid.mk, `Gate2Compat.AddMonoid_mk),
+    (`instSMulZeroClass, `Gate2Compat.instSMulZeroClass),
     (`Subgroup.instMulAction, `Gate2Compat.Subgroup_instMulAction),
     (`Semiring.mk, `Gate2Compat.Semiring_mk),
     (`NonUnitalNonAssocRing.mk, `Gate2Compat.NonUnitalNonAssocRing_mk),

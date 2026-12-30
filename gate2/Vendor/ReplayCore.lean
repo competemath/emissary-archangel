@@ -15,6 +15,72 @@ namespace TengokuImport
 
 open Lean
 
+private def isWittFamilyConst (c : Name) : Bool :=
+  c == `WittVector || c == `TruncatedWittVector || c.getPrefix == `WittVector || c.getPrefix == `TruncatedWittVector
+
+private def exprHasWittConst (e : Expr) : Bool :=
+  (e.find? fun
+    | .const c _ => isWittFamilyConst c
+    | _ => false).isSome
+
+private def tryAdaptInstArgs (fn : Expr) (c : Name) (us : List Level) (args : Array Expr) : MetaM (Option Expr) := do
+  if !isWittFamilyConst c then return none
+  let some ci := (← getEnv).find? c | return none
+  if ci.levelParams.length != us.length then return none
+  let mut ty := ci.instantiateTypeLevelParams us
+  let mut idx := 0
+  let mut outArgs : Array Expr := #[]
+  let mut inserted := false
+  while idx < args.size || ty.isForall do
+    ty ← Meta.whnfD ty
+    match ty with
+    | .forallE _ bty body binfo =>
+      let matchesArg ← if h : idx < args.size then
+        Meta.withNewMCtxDepth do
+          try
+            let aty ← Meta.inferType args[idx]
+            Meta.isDefEq aty bty
+          catch _ => pure false
+      else
+        pure false
+      if matchesArg then
+        let a := args[idx]!
+        outArgs := outArgs.push a
+        ty := body.instantiate1 a
+        idx := idx + 1
+      else if binfo == .instImplicit then
+        match (← try Meta.synthInstance? bty catch _ => pure none) with
+        | some instVal =>
+          outArgs := outArgs.push instVal
+          ty := body.instantiate1 instVal
+          inserted := true
+        | none =>
+          if idx == args.size then break else return none
+      else
+        if idx == args.size then break else return none
+    | _ => break
+  if inserted && idx == args.size then
+    return some (mkAppN fn outArgs)
+  return none
+
+/-- Adapt cross-toolchain `Expr`s where `WittVector` / `TruncatedWittVector` gained `[Fact (Nat.Prime p)]`
+and `[CommRing R]` `.instImplicit` parameters in Mathlib v4.38, synthesizing only missing instance arguments
+from the enclosing binder `LocalContext` before handing the resulting term to Lean's kernel (`Lean.addDecl`). -/
+def adaptCrossToolchainExpr (e : Expr) : CoreM Expr := do
+  if !exprHasWittConst e then return e
+  try
+    Meta.MetaM.run' do
+      Meta.transform e (post := fun sub => do
+        sub.withApp fun fn args => do
+          match fn with
+          | .const c us =>
+            match (← tryAdaptInstArgs fn c us args) with
+            | some e' => return .done e'
+            | none => return .done sub
+          | _ => return .done sub)
+  catch _ =>
+    return e
+
 local syntax (name := replayIfConst) "replay_if_const " ident " then " command " else " command : command
 @[command_elab replayIfConst] private def elabReplayIfConst : Elab.Command.CommandElab
   | `(replay_if_const $c:ident then $t:command else $e:command) => do
@@ -81,7 +147,9 @@ partial def replayConstant (name : Name) : ReplayM Unit := do
     if (← get).pending.contains name then
       match ci with
       | .defnInfo info =>
-        Lean.addDecl (Declaration.defnDecl info)
+        let ty' ← adaptCrossToolchainExpr info.type
+        let val' ← adaptCrossToolchainExpr info.value
+        Lean.addDecl (Declaration.defnDecl { info with type := ty', value := val' })
       | .thmInfo info =>
         let env ← getEnv
         let mut skip := false
@@ -90,11 +158,16 @@ partial def replayConstant (name : Name) : ReplayM Unit := do
              info.levelParams == info'.levelParams && info.all == info'.all then
             skip := true
         if !skip then
-          Lean.addDecl (Declaration.thmDecl info)
+          let ty' ← adaptCrossToolchainExpr info.type
+          let val' ← adaptCrossToolchainExpr info.value
+          Lean.addDecl (Declaration.thmDecl { info with type := ty', value := val' })
       | .axiomInfo info =>
-        Lean.addDecl (Declaration.axiomDecl info)
+        let ty' ← adaptCrossToolchainExpr info.type
+        Lean.addDecl (Declaration.axiomDecl { info with type := ty' })
       | .opaqueInfo info =>
-        Lean.addDecl (Declaration.opaqueDecl info)
+        let ty' ← adaptCrossToolchainExpr info.type
+        let val' ← adaptCrossToolchainExpr info.value
+        Lean.addDecl (Declaration.opaqueDecl { info with type := ty', value := val' })
       | .inductInfo info =>
         let lparams := info.levelParams
         let nparams := info.numParams
@@ -112,8 +185,13 @@ partial def replayConstant (name : Name) : ReplayM Unit := do
         for (_, ctors) in ctorInfo do
           for ctor in ctors do
             replayConstants ctor.getUsedConstantsAsSet
-        let types : List InductiveType := ctorInfo.map fun (ci, ctors) =>
-          mkInductiveType ci ctors
+        let types ← ctorInfo.mapM fun (ci, ctors) => do
+          let ciTy ← adaptCrossToolchainExpr ci.type
+          let ctors' ← ctors.mapM fun c => do
+            let cTy ← adaptCrossToolchainExpr c.type
+            pure (match c with | .ctorInfo cv => .ctorInfo { cv with type := cTy } | other => other)
+          let ci' := match ci with | .inductInfo iv => .inductInfo { iv with type := ciTy } | other => other
+          pure (mkInductiveType ci' ctors')
         Lean.addDecl (Declaration.inductDecl lparams nparams types false)
       | .ctorInfo info =>
         modify fun s => { s with postponedConstructors := s.postponedConstructors.insert info.name }

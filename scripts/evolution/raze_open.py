@@ -202,6 +202,9 @@ def main(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--plan", required=True)
     p_apply.add_argument("--library", required=True)
 
+    p_tsv = sub.add_parser("emit-tsv")
+    p_tsv.add_argument("--plan", required=True)
+
     args = ap.parse_args(argv)
     if args.cmd == "plan":
         keys = [k for k in re.split(r"[\s,]+", args.keys.strip()) if k] if args.keys.strip() else None
@@ -211,6 +214,13 @@ def main(argv: list[str] | None = None) -> int:
             f"planned {len(doc['candidates'])} raze candidate(s) on {args.base_branch} "
             f"(present={doc['present_count']}, blocked_by_importers={len(doc['blocked_by_importers'])})"
         )
+        return 0
+
+    if args.cmd == "emit-tsv":
+        plan_doc = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        validate_evolution_branch(plan_doc.get("base_branch", ""))
+        for c in plan_doc.get("candidates", []):
+            print(f"{c['library']}\t{c['namespace']}\t{c['branch']}\t{c['marker_path']}\t{c['title']}")
         return 0
 
     plan_doc = json.loads(Path(args.plan).read_text(encoding="utf-8"))
