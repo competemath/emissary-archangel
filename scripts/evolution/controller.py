@@ -127,6 +127,10 @@ def read_intake_manifests_from_git(repo_dir: Path, rev: str) -> dict[str, dict[s
             if not isinstance(nm, str) or not nm:
                 raise RuntimeError(f"{raw_path.strip()}:{lineno} at {rev}: missing valid theorem 'name'")
             names.add(nm)
+            bnm = rec.get("base_name")
+            bst = rec.get("base_statement")
+            if isinstance(bst, str) and bst.strip():
+                names.add(bnm if isinstance(bnm, str) and bnm.strip() else nm)
             sp = rec.get("source_path")
             if isinstance(sp, str) and sp:
                 name_to_path[nm] = sp
@@ -218,11 +222,14 @@ def compute_preservation_and_residuals(
     preserved = 0
     residuals: list[dict[str, Any]] = []
     completed_libraries: list[str] = []
+    present_on_target_libraries: list[str] = []
 
     for lib in sorted(base_manifests):
         evo_rec = evo_manifests.get(lib) or {}
         evo_tcs = set(evo_rec.get("toolchains") or ())
         tc_matches = target_toolchain is None or evo_tcs == {target_toolchain}
+        if tc_matches and evo_rec.get("names"):
+            present_on_target_libraries.append(lib)
         if lib in excluded:
             if tc_matches and evo_rec.get("names"):
                 completed_libraries.append(lib)
@@ -264,6 +271,7 @@ def compute_preservation_and_residuals(
         "missing_theorems": missing_total,
         "excluded_upstream_libraries": sorted(excluded),
         "completed_libraries": completed_libraries,
+        "present_on_target_libraries": present_on_target_libraries,
         "floor_bps": floor_bps,
         "actual_bps_floor": exact_bps,
         "meets_floor": meets_floor,

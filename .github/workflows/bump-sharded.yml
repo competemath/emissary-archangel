@@ -56,7 +56,11 @@ jobs:
       - name: This repository (scripts, the library's setup) and tengoku's entries for it
         run: |
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
-          git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json"
+          else
+            git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
+          fi
           git -C emissary checkout -q "$GITHUB_SHA"
           target_repo=$(python3 emissary/scripts/bump/plan_inputs.py heavy "$HEAVY" | awk -F= '$1=="target_repo"{print $2}')
           target_repo="${target_repo:-competemath/tengoku}"
@@ -64,6 +68,20 @@ jobs:
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid target_repo: $target_repo"; exit 1 ;;
           esac
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            evo_branch="evolution"
+            if [ -n "${TENGOKU_REF:-}" ] && { [ "$TENGOKU_REF" = "evolution" ] || [[ "$TENGOKU_REF" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]]; }; then
+              evo_branch="$TENGOKU_REF"
+            fi
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$target_repo" main-tree
+            git -C main-tree sparse-checkout set --no-cone "/lean-toolchain" "/data/intake/" "/Tengoku/" "!/Tengoku/Seed/"
+            git -C main-tree checkout -q main
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$target_repo" evo-tree
+            git -C evo-tree sparse-checkout set --no-cone "/lean-toolchain" "/data/intake/" "/Tengoku/" "!/Tengoku/Seed/"
+            git -C evo-tree fetch -q origin "$evo_branch"
+            git -C evo-tree checkout -q "origin/$evo_branch"
+            exit 0
+          fi
           git clone -q --filter=blob:none --no-checkout "https://github.com/$target_repo" tengoku
           git -C tengoku sparse-checkout set --no-cone $(python3 emissary/scripts/bump/tentative_files.py sparse emissary/sources.json "$KEY") "/data/intake/$KEY/manifest.jsonl"
           if [ -n "${TENGOKU_REF:-}" ] && [ "$TENGOKU_REF" != "main" ]; then
@@ -77,6 +95,7 @@ jobs:
         working-directory: emissary
         env: { FROM_TREE: "${{ inputs.from_tree }}", PARTS: "${{ inputs.parts }}" }
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then exit 0; fi
           ref=main
           case "${TENGOKU_REF:-}" in evolution|evolution/*) ref="origin/$TENGOKU_REF" ;; esac
           git -C ../tengoku ls-tree -r --name-only "$ref" -- "data/intake/$KEY" | python3 scripts/bump/in_tree.py --key "$KEY" --from-tree "$FROM_TREE" --parts "$PARTS"
@@ -89,8 +108,26 @@ jobs:
       - name: The library, its import graph, the plan
         id: p
         working-directory: emissary
-        env: { ONLY_MODULES: "${{ steps.heavy.outputs.only_modules }}", STAGE_TENGOKU_REPO: "${{ steps.heavy.outputs.target_repo || 'competemath/tengoku' }}" }
+        env: { ONLY_MODULES: "${{ steps.heavy.outputs.only_modules }}", STAGE_TENGOKU_REPO: "${{ steps.heavy.outputs.target_repo || 'competemath/tengoku' }}", TARGET_MATHLIB: "${{ inputs.mathlib }}", GH_TOKEN: "${{ github.token }}" }
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            mkdir -p ../plan
+            if [[ "$TARGET_MATHLIB" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$TARGET_MATHLIB" != "v4.34.0-rc2" ]; then
+              python3 scripts/bump/mine_moves.py v4.34.0-rc2 "$TARGET_MATHLIB" --out ../plan/moves.json || echo '{"moves":{}}' > ../plan/moves.json
+            else
+              echo '{"moves":{}}' > ../plan/moves.json
+            fi
+            python3 scripts/evolution/in_tree_bump.py plan \
+              --main-tree ../main-tree \
+              --evo-tree ../evo-tree \
+              --shards "${SHARDS:-0}" \
+              --max-targets "${MAX_TARGETS:-0}" \
+              --only-keys "${ONLY_MODULES:-}" \
+              --out ../plan
+            shards=$(python3 -c 'import json; p = json.load(open("../plan/plan.json")); print(json.dumps([s["shard"] for s in p["shards"] if s["targets"]]))')
+            echo "shards=$shards" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           read -r repo commit _ roots < <(python3 scripts/trial-library-build.py meta "$KEY")
           clone_ok=0
           clone_err=""
@@ -198,7 +235,7 @@ jobs:
         env: { MATHLIB: "${{ inputs.mathlib }}", TOOLCHAIN: "${{ inputs.toolchain }}", IMPORTS: "${{ inputs.imports }}", TENGOKU_REF: "${{ inputs.tengoku_ref }}", SWAP_GB: "${{ steps.heavy.outputs.swap_gb }}", BUILD_TIMEOUT_MIN: "${{ steps.heavy.outputs.build_timeout_min }}" }
         run: python3 scripts/bump/plan_inputs.py ../plan/inputs.json
       - name: Moved Mathlib modules for faithful-import repairs
-        if: ${{ inputs.imports == 'faithful' }}
+        if: ${{ inputs.imports == 'faithful' && inputs.key != '__evolution_tree__' }}
         working-directory: emissary
         env: { GH_TOKEN: "${{ github.token }}", TARGET_MATHLIB: "${{ inputs.mathlib }}" }
         run: |
@@ -277,7 +314,11 @@ jobs:
       - name: This repository (scripts, the library's setup)
         run: |
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
-          git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json"
+          else
+            git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
+          fi
           git -C emissary checkout -q "$GITHUB_SHA"
       - name: Resolve target repository and branch (including recut_from when plan is skipped)
         id: target_cfg
@@ -327,7 +368,10 @@ jobs:
       - name: The run this one recuts built this library
         if: ${{ inputs.recut_from != '' }}
         env: { GH_TOKEN: "${{ github.token }}", RECUT_FROM: "${{ inputs.recut_from }}" }
-        run: python3 emissary/scripts/bump/fill_from.py --repo "$GITHUB_REPOSITORY" --key "$KEY" --check-library "$RECUT_FROM" --library-from emissary
+        run: |
+          if [ "$KEY" != "__evolution_tree__" ]; then
+            python3 emissary/scripts/bump/fill_from.py --repo "$GITHUB_REPOSITORY" --key "$KEY" --check-library "$RECUT_FROM" --library-from emissary
+          fi
       # this run's plan: its own, or (a recut that fills in from another run has no plan job) the plan of the run it recuts
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: ${{ inputs.fill_from != '' }}
@@ -337,7 +381,12 @@ jobs:
       - name: Fill in the shards of the earlier runs (each planned the same shards, built with the same settings)
         if: ${{ inputs.fill_from != '' }}
         env: { GH_TOKEN: "${{ github.token }}", FILL_FROM: "${{ inputs.fill_from }}", UNRECORDED: "${{ inputs.fill_unrecorded }}" }
-        run: python3 emissary/scripts/bump/fill_from.py --repo "$GITHUB_REPOSITORY" --key "$KEY" --runs "$FILL_FROM" --shards shards --work fill-work --plan-new plan-new --unrecorded "$UNRECORDED" --library-from emissary
+        run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            python3 emissary/scripts/bump/fill_from.py --repo "$GITHUB_REPOSITORY" --key "$KEY" --runs "$FILL_FROM" --shards shards --work fill-work --plan-new plan-new --unrecorded "$UNRECORDED"
+          else
+            python3 emissary/scripts/bump/fill_from.py --repo "$GITHUB_REPOSITORY" --key "$KEY" --runs "$FILL_FROM" --shards shards --work fill-work --plan-new plan-new --unrecorded "$UNRECORDED" --library-from emissary
+          fi
       - name: Every shard of the plan has its result (a shard whose job died must not read as a library without it)
         # a plain recut has no plan and merges what an earlier run left; a recut that fills in from another run (fill_from) has the plan of the run it recuts, checked above
         if: ${{ inputs.recut_from == '' || inputs.fill_from != '' }}
@@ -353,6 +402,14 @@ jobs:
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
           esac
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" main-tree
+            git -C main-tree sparse-checkout set --no-cone "/lean-toolchain" "/data/intake/"
+            git -C main-tree checkout -q main
+            : > tree-names.txt
+            : > tree-decls.txt
+            exit 0
+          fi
           git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku
           git -C tengoku sparse-checkout set --no-cone "/data/trusted/" "/data/intake/" "/Tengoku/" "!/Tengoku/Seed/"
           git -C tengoku checkout -q "$TARGET_BRANCH"
@@ -360,6 +417,18 @@ jobs:
       - name: Merge the shards and cut the bundle
         working-directory: emissary
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            python3 scripts/evolution/in_tree_bump.py compose-all \
+              --main-tree ../main-tree \
+              --shards-dir ../shards \
+              --toolchain "$TOOLCHAIN" \
+              --include-oleans \
+              --out-dir ../evo-composed
+            rm -rf ../bundle-proposed ../lake-oleans
+            mv ../evo-composed/bundle-proposed ../bundle-proposed
+            if [ -d ../evo-composed/lake-oleans ]; then mv ../evo-composed/lake-oleans ../lake-oleans; fi
+            exit 0
+          fi
           mkdir -p ../merged ../logs
           python3 scripts/bump/shard_pack.py merge --shards ../shards --out ../merged --logs ../logs
           cat ../logs/gate2-results.json
@@ -375,6 +444,7 @@ jobs:
       # the same edit from the same shards, so what finish ships is still what verify built.
       - name: Make the registrations that leak into other libraries local (RECUT), and move the root declarations to Tengoku.<Library> (every cut)
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then exit 0; fi
           python3 emissary/scripts/bump/root_lines.py --merged merged --out roots.scope
           if [ -n "$SCOPE" ] || [ -s roots.scope ]; then
             python3 emissary/scripts/bump/scope_rewrite.py --bundle bundle --bundle bundle-proposed --bundle bundle-wide --reexport --leaks "$SCOPE" --roots-file roots.scope --qualify-roots
@@ -395,6 +465,7 @@ jobs:
           echo "modes=$modes" >> "$GITHUB_OUTPUT"
           echo "verifying in the tree: $modes"
           mkdir -p draft && { mv draft-*.tar draft/ 2>/dev/null || true; } && cp tree-names.txt tree-decls.txt draft/
+          if [ "$KEY" = "__evolution_tree__" ] && [ -d lake-oleans ]; then tar -C lake-oleans -cf draft/oleans-proposed.tar .; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: "draft-${{ inputs.key }}", path: draft, retention-days: 14, if-no-files-found: error }
   # verify: the merge queue's own build, ahead of time, on the whole draft. A checkout of the tree seeded from its attested cache (as the queue seeds it), the draft's new
@@ -422,7 +493,9 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { name: "draft-${{ inputs.key }}", path: draft }
       - name: The draft
-        run: mkdir bundle && tar --no-same-owner -xf "draft/draft-$MODE.tar" -C bundle
+        run: |
+          mkdir bundle && tar --no-same-owner -xf "draft/draft-$MODE.tar" -C bundle
+          if [ -f "draft/oleans-$MODE.tar" ]; then mkdir lake-oleans && tar --no-same-owner -xf "draft/oleans-$MODE.tar" -C lake-oleans; fi
       # the tree's cache is several GB packed and about ten times that unpacked (queue-gate.yml, "Free disk"). The runner has 145 GB, 34 GB of it used before anything runs: the tree's build
       # directory now takes most of the rest, and a runner whose disk fills is LOST, with no log and no error (2026-10-13: the tauceti verify job, the queue's last step for lean-pool part 10 and
       # both nightly cache builds died that way within 12 hours). So: free what the build does not use, and measure (out/disk.log is uploaded with the verdict).
@@ -742,7 +815,11 @@ jobs:
       - name: This repository (scripts, the library's setup)
         run: |
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
-          git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json"
+          else
+            git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
+          fi
           git -C emissary checkout -q "$GITHUB_SHA"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { pattern: "shard-${{ inputs.key }}-*", path: shards, run-id: "${{ inputs.recut_from || github.run_id }}", github-token: "${{ github.token }}" }
@@ -790,6 +867,25 @@ jobs:
       - name: Merge the shards and cut the bundle
         working-directory: emissary
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            case "${TENGOKU_REPO:-competemath/tengoku}" in
+              competemath/tengoku|competemath/tengoku-sandbox) ;;
+              *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
+            esac
+            rm -rf ../main-tree
+            git clone -q --filter=blob:none --no-checkout "https://github.com/${TENGOKU_REPO:-competemath/tengoku}" ../main-tree
+            git -C ../main-tree sparse-checkout set --no-cone "/lean-toolchain" "/data/intake/"
+            git -C ../main-tree checkout -q main
+            python3 scripts/evolution/in_tree_bump.py compose-all \
+              --main-tree ../main-tree \
+              --shards-dir ../shards \
+              --toolchain "$TOOLCHAIN" \
+              --excluded-modules ../tree-failures.txt \
+              --out-dir ../evo-composed
+            rm -rf ../bundle-proposed
+            mv ../evo-composed/bundle-proposed ../bundle-proposed
+            exit 0
+          fi
           mkdir -p ../merged ../logs
           python3 scripts/bump/shard_pack.py merge --shards ../shards --out ../merged --logs ../logs
           cat ../logs/gate2-results.json
@@ -804,6 +900,7 @@ jobs:
       # the same edit from the same shards, so what finish ships is still what verify built.
       - name: Make the registrations that leak into other libraries local (RECUT), and move the root declarations to Tengoku.<Library> (every cut)
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then exit 0; fi
           python3 emissary/scripts/bump/root_lines.py --merged merged --out roots.scope
           if [ -n "$SCOPE" ] || [ -s roots.scope ]; then
             python3 emissary/scripts/bump/scope_rewrite.py --bundle bundle --bundle bundle-proposed --bundle bundle-wide --reexport --leaks "$SCOPE" --roots-file roots.scope --qualify-roots
@@ -829,6 +926,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}  # this call reads a public repository: the token is there only because GitHub rate-limits an unauthenticated call on a shared runner
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            unset GH_TOKEN
+            cp evo-composed/bundles/bundle-*-proposed.tar .
+            tar -C evo-composed/tagged-overlay -czf tagged-overlay.tar.gz .
+            cp evo-composed/corpus-evolution-summary.json .
+            sha256sum bundle-*-proposed.tar | tee bundle.sha256
+            cat corpus-evolution-summary.json
+            exit 0
+          fi
           case "${TENGOKU_REPO:-competemath/tengoku}" in
             competemath/tengoku|competemath/tengoku-sandbox) ;;
             *) echo "::error::invalid TENGOKU_REPO: $TENGOKU_REPO"; exit 1 ;;
@@ -881,7 +987,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         timeout-minutes: 5  # an attestation takes seconds; a stalled try must leave the job time for the next one
         continue-on-error: true
-        with: { subject-path: "bundle-${{ inputs.key }}-*.tar" }
+        with: { subject-path: "bundle-*.tar" }
       - name: The transparency log refused the attestation; trying again in 5 minutes
         if: steps.attest_1.outcome == 'failure'
         run: sleep 300
@@ -890,7 +996,7 @@ jobs:
         timeout-minutes: 5  # an attestation takes seconds; a stalled try must leave the job time for the next one
         if: steps.attest_1.outcome == 'failure'
         continue-on-error: true
-        with: { subject-path: "bundle-${{ inputs.key }}-*.tar" }
+        with: { subject-path: "bundle-*.tar" }
       - name: The transparency log refused the attestation twice; trying a last time in 15 minutes
         if: steps.attest_2.outcome == 'failure'
         run: sleep 900
@@ -898,13 +1004,15 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         timeout-minutes: 5  # an attestation takes seconds; a stalled try must leave the job time for the next one
         if: steps.attest_2.outcome == 'failure'
-        with: { subject-path: "bundle-${{ inputs.key }}-*.tar" }
+        with: { subject-path: "bundle-*.tar" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bump-${{ inputs.key }}
           path: |
             bundle-*.tar
             bundle-*.tar.gz
+            tagged-overlay.tar.gz
+            corpus-evolution-summary.json
             parts-*.json
             deficient-plan.json
             bundle.sha256

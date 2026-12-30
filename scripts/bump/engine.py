@@ -520,16 +520,17 @@ def repair(a: argparse.Namespace) -> None:
         summary["decl_options_added"] = no
         if nofiles:
             summary["files_changed"].append(f"({nofiles} files by fix_declaration_options)")
-    # 1. a replacement that a later build found insufficient (the file now has unknown names) becomes `import Mathlib`
+    # 1. a replacement that a later build found insufficient (the file now has unknown names) becomes `import Mathlib` (or `import Tengoku` in the tree)
+    umbrella = "Tengoku" if (lib / "Tengoku.lean").is_file() and not (lib / "Mathlib.lean").is_file() else "Mathlib"
     files_with_unknown = {m.group(1) for m in UNKNOWN.finditer(log)}
     for f, repl in list(state["replaced"].items()):
         if not any(f.endswith(u) or u.endswith(f) for u in files_with_unknown):
             continue
         fallback = {}
         for old, targets in repl.items():
-            if targets != ["Mathlib"]:
-                fallback.update({t: ["Mathlib"] for t in targets})
-                repl[old] = ["Mathlib"]
+            if targets != [umbrella]:
+                fallback.update({t: [umbrella] for t in targets})
+                repl[old] = [umbrella]
         p = lib / f
         if fallback and p.exists():
             rewrite_imports(p, fallback)
@@ -537,17 +538,20 @@ def repair(a: argparse.Namespace) -> None:
             summary["files_changed"].append(f)
 
     # 2. imports of modules that no longer exist
-    mine_set = set()
-    for r in roots:
-        mine_set.add(r)
+    mine_set = {r.replace("/", ".") for r in roots} | set(roots)
+    dot_prefixes = tuple(m + "." for m in sorted(mine_set))
     per_file: dict[str, dict[str, list[str]]] = {}
     for f, mod in BAD_IMPORT.findall(log):
-        if mod == "Mathlib" or mod.startswith(tuple(r + "." for r in roots)) or mod in mine_set or own_file(lib, mod):
+        if mod in ("Mathlib", "Tengoku") or mod.startswith(dot_prefixes) or mod in mine_set or own_file(lib, mod):
             # the library's own module (under the roots, or in another package of the library: flt-anthropic's P2M.Util and P2M.Sol.*,
             # imported by its Theorems): not built yet or blocked behind a failure, nothing to repair here. Replacing such an import with
             # `import Mathlib` took away P2M.Util's tactics and P2M.Sol's proofs from 828 imports of one shard (flt bump, 5 Nov).
             continue
-        per_file.setdefault(f, {})[mod] = moves.get(mod) or ["Mathlib"]
+        mapped_targets = moves.get(mod)
+        if umbrella == "Tengoku" and mapped_targets:
+            # Never insert a bare `Mathlib.*` import inside `Tengoku/`
+            mapped_targets = [t for t in mapped_targets if t.startswith("Tengoku")] or None
+        per_file.setdefault(f, {})[mod] = mapped_targets or [umbrella]
     for f, repl in per_file.items():
         p = lib / f
         if not p.exists():

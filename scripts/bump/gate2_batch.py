@@ -413,6 +413,50 @@ elab "#gate2_batch " names:str : command => do
 /-- A control: the original statement of `oldS` against the native declaration `newS` (unrelated: must fail). -/
 elab "#gate2_cross " oldS:str newS:str : command => do
   gate2bCheck (parseDottedName oldS.getString) (parseDottedName newS.getString)
+
+partial def gate2bMapExprNames (rn : Name → Name) (e : Expr) : Expr :=
+  e.replace fun sub =>
+    match sub with
+    | .const c ls =>
+      let c' := rn c
+      if c' == c then none else some (.const c' ls)
+    | .proj tn i s =>
+      let tn' := rn tn
+      if tn' == tn then none else some (.proj tn' i (gate2bMapExprNames rn s))
+    | _ => none
+
+def gate2bMapCiNames (rn : Name → Name) (ci : ConstantInfo) : ConstantInfo :=
+  let me := gate2bMapExprNames rn
+  match ci with
+  | .axiomInfo i => .axiomInfo { i with name := rn i.name, type := me i.type }
+  | .defnInfo i => .defnInfo { i with name := rn i.name, type := me i.type, value := me i.value, all := i.all.map rn }
+  | .thmInfo i => .thmInfo { i with name := rn i.name, type := me i.type, value := me i.value, all := i.all.map rn }
+  | .opaqueInfo i => .opaqueInfo { i with name := rn i.name, type := me i.type, value := me i.value, all := i.all.map rn }
+  | .quotInfo i => .quotInfo { i with name := rn i.name, type := me i.type }
+  | .inductInfo i => .inductInfo { i with name := rn i.name, type := me i.type, all := i.all.map rn, ctors := i.ctors.map rn }
+  | .ctorInfo i => .ctorInfo { i with name := rn i.name, type := me i.type, induct := rn i.induct }
+  | .recInfo i => .recInfo { i with name := rn i.name, type := me i.type, all := i.all.map rn, rules := i.rules.map fun r => { r with ctor := rn r.ctor, rhs := me r.rhs } }
+
+/-- Align exported root-namespace declarations `c` that `roots_tree.py` moved to `pfx ++ c` in `Tengoku.<Ns>`. -/
+elab "#gate2_qualify_roots " pfxsStr:str : command => do
+  let pfxs := (pfxsStr.getString.splitOn ",").filter (· != "") |>.map parseDottedName
+  if pfxs.isEmpty then return
+  let all ← importedConstantsRef.get
+  let env ← getEnv
+  let mut renamed : Std.HashMap Name Name := {}
+  for (c, _) in all.toList do
+    if (env.find? c).isNone then
+      for pfx in pfxs do
+        let cand := pfx ++ c
+        if (env.find? cand).isSome then
+          renamed := renamed.insert c cand
+          break
+  if !renamed.isEmpty then
+    let rn (n : Name) : Name := renamed.getD n n
+    let mut updated : Std.HashMap Name ConstantInfo := {}
+    for (c, ci) in all.toList do
+      updated := updated.insert (rn c) (gate2bMapCiNames rn ci)
+    importedConstantsRef.set updated
 '''
 
 
@@ -625,16 +669,31 @@ def built_modules(lib: Path, roots: list[str]) -> set[str]:
 def generate(a: argparse.Namespace) -> None:
     lib, exports = Path(a.lib), Path(a.exports)
     roots = [r for r in a.roots.split(",") if r]
-    entries = ledger_latest(Path(a.ledger)) if Path(a.ledger).exists() else {}
-    if a.tentative:
-        tent = tentative_entries([f for pat in a.tentative.split(",") if pat for f in sorted(glob.glob(pat))])
-        for n, r in tent.items():
-            entries.setdefault(n, r)  # the ledger's row (with the pipeline's outcome) wins
-    entries = qualify(entries, exports, lib)
-    built = built_modules(lib, roots)
-    by_module: dict[str, list[str]] = defaultdict(list)
-    for r in entries.values():
-        by_module[module_of(r["sourcePath"])].append(r["name"])
+    in_tree_manifest = getattr(a, "in_tree_manifest", "") or ""
+    in_tree_pfxs_by_mod: dict[str, str] = {}
+    if in_tree_manifest and Path(in_tree_manifest).is_file():
+        by_module: dict[str, list[str]] = defaultdict(list)
+        for ln in Path(in_tree_manifest).read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            mod_name = r["module"]
+            by_module[mod_name].append(r["name"])
+            parts = mod_name.split(".")
+            if len(parts) >= 2 and parts[0] == "Tengoku":
+                in_tree_pfxs_by_mod[mod_name] = f"Tengoku.{parts[1]},Tengoku.{parts[1]}Fork"
+        built = built_modules(lib, roots)
+    else:
+        entries = ledger_latest(Path(a.ledger)) if Path(a.ledger).exists() else {}
+        if a.tentative:
+            tent = tentative_entries([f for pat in a.tentative.split(",") if pat for f in sorted(glob.glob(pat))])
+            for n, r in tent.items():
+                entries.setdefault(n, r)  # the ledger's row (with the pipeline's outcome) wins
+        entries = qualify(entries, exports, lib)
+        built = built_modules(lib, roots)
+        by_module = defaultdict(list)
+        for r in entries.values():
+            by_module[module_of(r["sourcePath"])].append(r["name"])
     plan, skipped = [], Counter()
     excluded = {m for m in a.exclude.split(",") if m}
     only = {m for m in a.only.split(",") if m}
@@ -675,27 +734,37 @@ def generate(a: argparse.Namespace) -> None:
             skipped["no_export_for_module"] += len(names)
             continue
         have = set(json.loads(namesf.read_text()).get("names", []))
-        present = [n for n in names if n in have]
+        if in_tree_manifest and mod in in_tree_pfxs_by_mod:
+            pfxs = [p + "." for p in in_tree_pfxs_by_mod[mod].split(",") if p]
+            present = [n for n in names if n in have or any(n.startswith(pfx) and n[len(pfx):] in have for pfx in pfxs)]
+        else:
+            present = [n for n in names if n in have]
         skipped["name_not_in_export_closure"] += len(names) - len(present)
         if present:
             plan.append((mod, export, present))
     # what was NOT judged and why, on stderr: a counter nobody printed hid that 5,544 of foundation's 5,565 entries were never judged (short names, 2026-11-06)
     print(f"gate2 generate: {sum(len(n) for _, _, n in plan)} declarations in {len(plan)} modules to judge; not judged: {dict(skipped)}", file=sys.stderr)
     imports = "".join(f"import {mod}\n" for mod, _, _ in plan)
-    # A library that never imports Mathlib (lean4-analysis-tao: "tactic shims that replace the bits of Mathlib") is checked
-    # without it: Gate 2's logic needs only Lean, and the library may declare names (a notation `≃`) Mathlib also declares,
-    # which would make the two unimportable together.
-    uses_mathlib = any(
-        re.match(r"\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(?:Mathlib|Batteries|Aesop|Qq|ProofWidgets|Plausible)\b", ln)
-        for f in lib.rglob("*.lean") if f.is_file() and ".lake" not in f.parts and f.name not in ("gate2-check.lean", "records-deps.lean")
-        for ln in f.read_text(errors="replace").splitlines()[:80]
-    )
+    if in_tree_manifest:
+        seed_import = "import Tengoku\n"
+    else:
+        # A library that never imports Mathlib (lean4-analysis-tao: "tactic shims that replace the bits of Mathlib") is checked
+        # without it: Gate 2's logic needs only Lean, and the library may declare names (a notation `≃`) Mathlib also declares,
+        # which would make the two unimportable together.
+        uses_mathlib = any(
+            re.match(r"\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(?:Mathlib|Batteries|Aesop|Qq|ProofWidgets|Plausible)\b", ln)
+            for f in lib.rglob("*.lean") if f.is_file() and ".lake" not in f.parts and f.name not in ("gate2-check.lean", "records-deps.lean")
+            for ln in f.read_text(errors="replace").splitlines()[:80]
+        )
+        seed_import = "import Mathlib\n" if uses_mathlib else ""
     # The helper code is compiled (Vendor.Core, Vendor.Batch: `emit-vendor`); only commands are parsed here, so no notation a
     # library imports can touch them. The kernel must answer inside each check (see the comment in gate2/server.py's header).
-    header = "import Lean\n" + ("import Mathlib\n" if uses_mathlib else "") + imports + "import Vendor.Batch\n\nset_option maxErrors 0\nset_option Elab.async false\n#gate2_install_compat\n"
+    header = "import Lean\n" + seed_import + imports + "import Vendor.Batch\n\nset_option maxErrors 0\nset_option Elab.async false\n#gate2_install_compat\n"
     body = [header]
     for k, (mod, export, names) in enumerate(plan):
         body.append(f'\n-- {mod}: {len(names)} declarations\n#tengoku_import_parse "{export.resolve()}"\n')
+        if in_tree_manifest and mod in in_tree_pfxs_by_mod:
+            body.append(f'#gate2_qualify_roots "{in_tree_pfxs_by_mod[mod]}"\n')
         for i in range(0, len(names), 40):  # several per command line is fine; 40 keeps each message block small
             body.append(f'#gate2_batch "{",".join(names[i:i + 40])}"\n')
         if k < 3:  # same type, different value: the kernel must refuse (a few, with a small budget: asking it to prove two big unequal definitions equal is slow)
@@ -710,6 +779,8 @@ def generate(a: argparse.Namespace) -> None:
             mod, export, names = mods[k % len(mods)]
             x, y = rng.sample(names, 2)
             body.append(f'\n-- control {k}: the original statement of {x} against the new {y}\n#tengoku_import_parse "{export.resolve()}"\n')
+            if in_tree_manifest and mod in in_tree_pfxs_by_mod:
+                body.append(f'#gate2_qualify_roots "{in_tree_pfxs_by_mod[mod]}"\n')
             body.append(f'#gate2_cross "{x}" "{y}"\n')
     Path(a.out).write_text("".join(body))
     meta = {"modules_checked": len(plan), "declarations": sum(len(n) for _, _, n in plan), "skipped": dict(skipped), "controls": a.controls, "excluded_modules": clashed,
@@ -781,12 +852,21 @@ def parse(a: argparse.Namespace) -> None:
     for m in LINE.finditer(text):
         kind, old, new, via, reason = m.groups()
         verdicts[(old, new)] = (kind, via or reason or "")
-    entries = ledger_latest(Path(a.ledger)) if Path(a.ledger).exists() else {}
-    if a.tentative:
-        for n, r in tentative_entries([f for pat in a.tentative.split(",") if pat for f in sorted(glob.glob(pat))]).items():
-            entries.setdefault(n, r)
-    if a.exports:  # the names Gate 2 judged are the qualified ones (generate): the entries are looked up under them
-        entries = qualify(entries, Path(a.exports), Path(a.lib) if a.lib else None)
+    in_tree_manifest = getattr(a, "in_tree_manifest", "") or ""
+    if in_tree_manifest and Path(in_tree_manifest).is_file():
+        entries = {}
+        for ln in Path(in_tree_manifest).read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            entries[r["name"]] = {"name": r["name"], "sourcePath": r["module"].replace(".", "/") + ".lean", "outcome": "in_tree"}
+    else:
+        entries = ledger_latest(Path(a.ledger)) if Path(a.ledger).exists() else {}
+        if a.tentative:
+            for n, r in tentative_entries([f for pat in a.tentative.split(",") if pat for f in sorted(glob.glob(pat))]).items():
+                entries.setdefault(n, r)
+        if a.exports:  # the names Gate 2 judged are the qualified ones (generate): the entries are looked up under them
+            entries = qualify(entries, Path(a.exports), Path(a.lib) if a.lib else None)
     own = {k: v for k, v in verdicts.items() if k[0] == k[1]}
     cross = {k: v for k, v in verdicts.items() if k[0] != k[1]}
     by_outcome: dict[str, Counter] = defaultdict(Counter)
@@ -852,6 +932,7 @@ if __name__ == "__main__":
     g.add_argument("--tentative", default="", help="comma list of globs of tengoku tentative records: the entries the ledger does not know")
     g.add_argument("--exclude", default="", help="modules whose import failed: they and their importers are left out (comma list)")
     g.add_argument("--only", default="", help="check only these modules (comma list): a pass for what an earlier pass had to leave out")
+    g.add_argument("--in-tree-manifest", default="", help="in-tree baseline manifest.jsonl rows (module = Tengoku.<Ns>.<SubMod>)")
     v = sub.add_parser("emit-vendor")
     v.add_argument("--out", required=True, help="the Vendor project directory (holds Vendor.lean and Vendor/)")
     q = sub.add_parser("parse")
@@ -862,5 +943,6 @@ if __name__ == "__main__":
     q.add_argument("--lib", default="", help="the library's sources (what its modules import), for the same qualification as generate")
     q.add_argument("--killed", default="", help="gate2-killed.json (gate2_driver.py): targets with no verdict (skipped, or killed Lean); they are not judged for --only")
     q.add_argument("--only", default="", help="the modules Gate 2 judged (generate's --only, a comma list): a pass is credited only to one of them (attribute())")
+    q.add_argument("--in-tree-manifest", default="", help="in-tree baseline manifest.jsonl rows (module = Tengoku.<Ns>.<SubMod>)")
     args = ap.parse_args()
     {"generate": generate, "parse": parse, "emit-vendor": emit_vendor}[args.cmd](args)

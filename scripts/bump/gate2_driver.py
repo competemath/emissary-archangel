@@ -149,6 +149,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--log", default="gate2.log")
     ap.add_argument("--killed", default="gate2-killed.json")
     ap.add_argument("--plan", default="plan.json")
+    ap.add_argument("--in-tree-manifest", default="", help="optional baseline manifest.jsonl for in-tree Tengoku.<Ns>.<SubMod> modules")
     a = ap.parse_args(argv)
     lib = Path(a.lib)
     check = lib / "gate2-check.lean"
@@ -156,7 +157,7 @@ def main(argv: list[str]) -> int:
 
     def gen(only: list[str], exclude: list[str], controls: int) -> dict:
         ns = argparse.Namespace(key=a.key, lib=str(lib), exports=a.exports, ledger=a.ledger, roots=a.roots, out=str(check), controls=controls,
-                                tentative=a.tentative, exclude=",".join(exclude), only=",".join(only))
+                                tentative=a.tentative, exclude=",".join(exclude), only=",".join(only), in_tree_manifest=a.in_tree_manifest)
         import contextlib
         import io
 

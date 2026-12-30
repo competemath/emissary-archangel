@@ -221,12 +221,50 @@ def main() -> None:
         if kind == "repair":
             bounded([py, str(HERE / "engine.py"), "repair", "--lib", a.lib, "--log", f"build-{last}.log", "--roots", a.roots, "--moves", "moves.json", "--state", "state.json",
                      "--round", str(n), "--out", f"repair-{n}.json", "--deprecations"])
-            return bool(json.loads(Path(f"repair-{n}.json").read_text())["changed"])
+            changed = bool(json.loads(Path(f"repair-{n}.json").read_text())["changed"])
+            if a.key == "__evolution_tree__":
+                import contextlib
+                import io
+
+                evo_dir = str(HERE.parent / "evolution")
+                if evo_dir not in sys.path:
+                    sys.path.insert(0, evo_dir)
+                import in_tree_bump as _itb
+
+                _buf = io.StringIO()
+                with contextlib.redirect_stdout(_buf):
+                    _itb.cmd_repair_glue(argparse.Namespace(evo_tree=a.lib, log=f"build-{last}.log", modules=a.own or a.modules))
+                changed = changed or bool(json.loads(_buf.getvalue()).get("repaired_lines"))
+            return changed
         bounded([py, str(HERE / "portfolio.py"), "apply", "--lib", a.lib, "--log", f"build-{last}.log", "--out", f"portfolio-{n}.json"])
         d = json.loads(Path(f"portfolio-{n}.json").read_text())
         return d["theorems_rewritten"] + d.get("superfluous_tactics_deleted", 0) != 0
 
     res = run_rounds(build, edit, lambda: save(lib, paths, extra, snap), lambda: put_back(lib, snap), a.repair_rounds, a.portfolio_rounds, deadline=rounds_deadline)
+    if a.key == "__evolution_tree__":
+        shard_id = os.environ.get("SHARD", "")
+        shard_meta_p = Path(f"../plan/tree-shard-{shard_id}.json")
+        in_tree_mf_p = Path("../in-tree-manifest.jsonl")
+        if shard_id != "" and shard_meta_p.is_file() and in_tree_mf_p.is_file():
+            evo_dir = str(HERE.parent / "evolution")
+            if evo_dir not in sys.path:
+                sys.path.insert(0, evo_dir)
+            import in_tree_bump as _itb
+
+            qmods_p = Path("qualified-roots-modules.txt")
+            _itb.cmd_qualify_roots(
+                argparse.Namespace(
+                    evo_tree=a.lib,
+                    shard_meta=str(shard_meta_p),
+                    in_tree_manifest=str(in_tree_mf_p),
+                    out_modules=str(qmods_p),
+                )
+            )
+            if qmods_p.is_file() and qmods_p.read_text(encoding="utf-8").strip():
+                rc_qr = build("qroots", deadline_override=a.deadline)
+                if rc_qr == 0:
+                    res["last"] = "qroots"
+                    res["qualified_roots_rebuilt"] = True
     if a.colab_patch:
         import hashlib as _hashlib
         import re as _re

@@ -78,6 +78,27 @@ jobs:
         with: { name: "plan-${{ inputs.key }}", path: plan }
       - name: This shard's modules, and only the exports and entries it needs
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            case "$TENGOKU_REPO" in
+              competemath/tengoku|competemath/tengoku-sandbox) ;;
+              *) echo "::error::invalid tengoku_repo: $TENGOKU_REPO"; exit 1 ;;
+            esac
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
+            git -C emissary sparse-checkout set --no-cone "/scripts/" "/gate2/" "/sources.json"
+            git -C emissary checkout -q "$GITHUB_SHA"
+            python3 emissary/scripts/evolution/in_tree_bump.py shard-setup --shard-meta "plan/tree-shard-$SHARD.json" --out-dir shard-cfg
+            git -C emissary sparse-checkout set --no-cone --stdin < shard-cfg/emissary-sparse.txt
+            cp shard-cfg/targets.txt targets.txt
+            cp shard-cfg/build.txt build.txt
+            cp shard-cfg/own.txt own.txt
+            : > closure.txt
+            : > restore.txt
+            echo "ROOTS=$(tr -d '\n' < shard-cfg/roots.txt)" >> "$GITHUB_ENV"
+            git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" main-tree
+            git -C main-tree sparse-checkout set --no-cone --stdin < shard-cfg/main-sparse.txt
+            git -C main-tree checkout -q main
+            exit 0
+          fi
           python3 - <<'PY'
           import json, os
           p = json.load(open("plan/plan.json"))["shards"][int(os.environ["SHARD"])]
@@ -114,7 +135,15 @@ jobs:
           du -sh emissary/data/exports/"$KEY" | cut -f1
       - name: The old exports of this shard's targets (a library set up across runners keeps them in a release, not in git); first, so that a failed download costs minutes and not the shard's hours of build
         working-directory: emissary
-        run: node scripts/fetch-exports.mjs "$KEY" --modules ../targets.txt --names ../build.txt   # targets.txt is in the workspace root at this point (the build step copies it into emissary/ later)
+        run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            while IFS=$'\t' read -r elib tf bf; do
+              [ -n "$elib" ] || continue
+              node scripts/fetch-exports.mjs "$elib" --modules "$tf" --names "$bf"
+            done < ../shard-cfg/fetch-exports.tsv
+            exit 0
+          fi
+          node scripts/fetch-exports.mjs "$KEY" --modules ../targets.txt --names ../build.txt   # targets.txt is in the workspace root at this point (the build step copies it into emissary/ later)
       # REGATE: the shard's pack as the last job left it, and the targets its Gate 2 gave no verdict. Gate 2 judges only those (the targets file), on the shard's own build
       # restored with the earlier jobs' (restore.txt gets the shard itself, closure.txt every module of the build): nothing is built. flt-anthropic's job 43 (run
       # 43146942669, 12 Nov 2026) built for 3 h 02 min, so its Gate 2 had 139 minutes and left 114 target modules without a verdict.
@@ -158,7 +187,49 @@ jobs:
       - name: Swap (swap_gb), for modules that do not fit in a runner's RAM (sized from the free space, 40 GB kept for the library's build)
         if: inputs.swap_gb != '0'
         run: sh emissary/scripts/add-swap.sh "$SWAP_GB" 40
+      - name: The evolution tree seeded from its attested cache (whole-tree evolution mode; no library code runs here)
+        if: inputs.key == '__evolution_tree__' && inputs.regate != 'true'
+        env: { GH_TOKEN: "${{ github.token }}", TENGOKU_VERIFY: require, TENGOKU_TOPUPS: "1" }
+        run: |
+          evo_branch="evolution"
+          if [ "$TENGOKU_REF" = "evolution" ] || [[ "$TENGOKU_REF" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            evo_branch="$TENGOKU_REF"
+          fi
+          git clone -q --filter=blob:none -b "$evo_branch" "https://github.com/$TENGOKU_REPO" evo-tree
+          seeded=0
+          for try in 1 2 3; do
+            if (cd evo-tree && timeout -k 30 12m env TENGOKU_BRANCH_REF="$evo_branch" TENGOKU_CACHE_SOURCE="$TENGOKU_REPO" scripts/cache.sh get > ../evo-seed.log 2>&1); then
+              seeded=1; tail -3 evo-seed.log; break
+            fi
+            echo "::warning::cache.sh get failed on try $try of 3: $(tail -2 evo-seed.log | tr '\n' ' ')"
+            [ "$try" = 3 ] || sleep $((try * 20))
+          done
+          [ "$seeded" = 1 ] || { tail -10 evo-seed.log; echo "::error::failed to seed evolution tree from published cache"; exit 1; }
+      - name: Stage whole-tree evolution shard modules and exports
+        if: inputs.key == '__evolution_tree__' && inputs.regate != 'true'
+        working-directory: emissary
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if elan toolchain install "$TOOLCHAIN" > /dev/null 2>&1; then break; fi
+            if [ "$attempt" = 5 ]; then echo "::error::the toolchain $TOOLCHAIN did not download in 5 attempts"; exit 1; fi
+            sleep $((attempt * 20))
+          done
+          rm -rf ../dead-drop
+          GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "https://github.com/competemath/dead-drop" ../dead-drop 2>/dev/null || mkdir -p ../dead-drop
+          python3 scripts/evolution/in_tree_bump.py stage-shard \
+            --main-tree ../main-tree \
+            --evo-tree ../evo-tree \
+            --emissary . \
+            --shard-meta "../plan/tree-shard-$SHARD.json" \
+            --moves ../plan/moves.json \
+            --dead-drop-dir ../dead-drop \
+            --bump-id "$MATHLIB" \
+            --exports-out ../tree-exports \
+            --manifest-out ../in-tree-manifest.jsonl
+          : > ../empty-ledger.jsonl
+          rm -rf lib && ln -s ../evo-tree lib
       - name: The library at its pinned commit, on the tree's Mathlib
+        if: inputs.key != '__evolution_tree__'
         working-directory: emissary
         run: |
           read -r repo commit _ roots < <(python3 scripts/trial-library-build.py meta "$KEY")
@@ -275,16 +346,24 @@ jobs:
         run: |
           W="$PWD"  # `lib` is a symlink for a library with a `subdir`: a ../ after `cd lib` is the target's parent, not this directory
           LP="$(cd lib && lake env printenv LEAN_PATH):$GITHUB_WORKSPACE/vendorproj/.lake/build/lib/lean"
-          TENT="$(python3 scripts/bump/tentative_files.py globs sources.json "$KEY" ../tengoku)"
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            TENT=""
+            G2_EXP="../tree-exports"
+            G2_LED="../empty-ledger.jsonl"
+          else
+            TENT="$(python3 scripts/bump/tentative_files.py globs sources.json "$KEY" ../tengoku)"
+            G2_EXP="data/exports/$KEY"
+            G2_LED="data/translate/$KEY.jsonl"
+          fi
           mine=$(paste -sd, targets.txt)
           # Gate 2's budget, but never past the job's end less 15 minutes for the keep step and the pack (they took at most 3 on 63 real jobs): chunks it has no time for are recorded as killed
           budget=$(( (JOB_T0 + JOB_MIN * 60 - $(date +%s)) / 60 - 15 )); [ "$budget" -le "$GATE2_BUDGET_MIN" ] || budget="$GATE2_BUDGET_MIN"; [ "$budget" -ge 1 ] || budget=1
           echo "Gate 2 budget: $budget minutes"
           # Gate 2 in chunks, each Lean process under a memory limit (scripts/bump/gate2_driver.py): one process over every declaration of a shard was killed by the
           # kernel, or took the runner down, on navier-stokes-euler. A module that kills Lean alone gets no verdict and is listed in gate2-killed.json.
-          python3 scripts/bump/gate2_driver.py --key "$KEY" --lib lib --exports "data/exports/$KEY" --ledger "data/translate/$KEY.jsonl" \
-            --roots "$ROOTS" --controls "$CONTROLS" --tentative "$TENT" --only "$mine" --lean-path "$LP" --budget-min "$budget" --rss-share "$GATE2_RSS_SHARE" --skip "$GATE2_SKIP" $([ "$SWAP_GB" != 0 ] && echo --count-swap)
-          python3 scripts/bump/gate2_batch.py parse --log gate2.log --ledger "data/translate/$KEY.jsonl" --out gate2-results.json --exports "data/exports/$KEY" --lib lib --tentative "$TENT" --only "$mine" --killed gate2-killed.json
+          python3 scripts/bump/gate2_driver.py --key "$KEY" --lib lib --exports "$G2_EXP" --ledger "$G2_LED" \
+            --roots "$ROOTS" --controls "$CONTROLS" --tentative "$TENT" --only "$mine" --lean-path "$LP" --budget-min "$budget" --rss-share "$GATE2_RSS_SHARE" --skip "$GATE2_SKIP" $([ "$SWAP_GB" != 0 ] && echo --count-swap) $([ "$KEY" = "__evolution_tree__" ] && echo "--in-tree-manifest ../in-tree-manifest.jsonl")
+          python3 scripts/bump/gate2_batch.py parse --log gate2.log --ledger "$G2_LED" --out gate2-results.json --exports "$G2_EXP" --lib lib --tentative "$TENT" --only "$mine" --killed gate2-killed.json $([ "$KEY" = "__evolution_tree__" ] && echo "--in-tree-manifest ../in-tree-manifest.jsonl")
       - name: What the passed theorems are made of
         working-directory: emissary
         run: |
@@ -302,7 +381,11 @@ jobs:
           for attempt in $(seq 1 25); do
             left=$(( deadline - $(date +%s) ))
             if [ "$left" -le 60 ]; then echo "::warning::the keep step's 120 minutes are spent after $((attempt - 1)) tries; compose reads the last log"; break; fi
-            python3 scripts/bump/bundle.py keep-input --lib lib --passed passed.json --roots "$ROOTS" --drop "$drop" --out lib/bundle-keep.json
+            if [ "$KEY" = "__evolution_tree__" ]; then
+              python3 scripts/evolution/in_tree_bump.py keep-input --evo-tree ../evo-tree --shard-meta "../plan/tree-shard-$SHARD.json" --passed passed.json --drop "$drop" --out lib/bundle-keep.json
+            else
+              python3 scripts/bump/bundle.py keep-input --lib lib --passed passed.json --roots "$ROOTS" --drop "$drop" --out lib/bundle-keep.json
+            fi
             (cd lib && timeout "${left}s" lake env lean --run "$W/scripts/bump/BundleKeep.lean" bundle-keep.json > "$W/bundle-deps.log" 2>&1 || true)
             bad=$(sed -nE 's/.*import (.+) failed, environment already contains .*/\1/p' bundle-deps.log | head -1 || true)
             [ -z "$bad" ] && break
@@ -314,6 +397,57 @@ jobs:
         if: inputs.regate != 'true'
         working-directory: emissary
         run: |
+          if [ "$KEY" = "__evolution_tree__" ]; then
+            W="$PWD"
+            python3 scripts/evolution/in_tree_bump.py pack-shard \
+              --main-tree ../main-tree \
+              --evo-tree ../evo-tree \
+              --shard-meta "../plan/tree-shard-$SHARD.json" \
+              --in-tree-manifest ../in-tree-manifest.jsonl \
+              --tb-report tb-final.json \
+              --passed passed.json \
+              --gate2-log gate2.log \
+              --gate2-killed gate2-killed.json \
+              --keep-log bundle-deps.log \
+              --keep-drops keep-drops.txt \
+              --toolchain "$TOOLCHAIN" \
+              --out ../shard-pack
+            cp gate2-killed.json ../shard-pack/gate2-killed.json
+            fin_args=()
+            if [ -s ../shard-pack/surviving-modules.txt ]; then
+              if [ -s ../shard-pack/pruned-modules.txt ]; then
+                python3 -c 'import subprocess, sys; subprocess.run([sys.executable, "scripts/bump/tolerant_build.py", "--lib", "../evo-tree", "--roots", sys.argv[1], "--modules", "../shard-pack/surviving-modules.txt", "--jobs", "4", "--cache", "../evo-tree/.bump-cache", "--report", "tb-postprune.json", "--log", "postprune.log"], check=True)' "$ROOTS"
+                fin_args+=(--clean-tb-report tb-postprune.json)
+              fi
+              (cd "$W/../evo-tree" && timeout -k 30 20m lake env lean --run "$W/scripts/bump/ModuleAxioms.lean" "$W/../shard-pack/surviving-modules.txt" > "$W/axioms.log" 2>&1)
+              fin_args+=(--axioms-log axioms.log)
+              (
+                cd "$W/../evo-tree"
+                lake build tengoku-isnad 2>&1 | tail -2
+                batch=()
+                while IFS= read -r mod; do
+                  [ -n "$mod" ] || continue
+                  batch+=(--module "$mod")
+                  if [ "${#batch[@]}" -ge 800 ]; then
+                    python3 scripts/isnad.py tag "${batch[@]}" --write 2>&1 | tail -3
+                    python3 scripts/isnad.py check-tags "${batch[@]}" 2>&1 | tail -3
+                    batch=()
+                  fi
+                done < "$W/../shard-pack/surviving-modules.txt"
+                if [ "${#batch[@]}" -gt 0 ]; then
+                  python3 scripts/isnad.py tag "${batch[@]}" --write 2>&1 | tail -3
+                  python3 scripts/isnad.py check-tags "${batch[@]}" 2>&1 | tail -3
+                fi
+              )
+            fi
+            python3 scripts/evolution/in_tree_bump.py finalize-shard \
+              --evo-tree ../evo-tree \
+              --pack-dir ../shard-pack \
+              --pack-oleans \
+              "${fin_args[@]}"
+            du -sh ../shard-pack | cut -f1
+            exit 0
+          fi
           python3 scripts/bump/shard_pack.py pack --lib lib --roots "$ROOTS" --modules "$([ "$BUILD_ONCE" = true ] && echo own.txt || echo build.txt)" --out ../shard-pack --gate2 gate2.log --errors build-final.log \
             --passed passed.json --keep bundle-deps.log --results gate2-results.json --keep-drops keep-drops.txt
           du -sh ../shard-pack | cut -f1

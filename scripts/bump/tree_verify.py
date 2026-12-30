@@ -93,10 +93,11 @@ def imports_of(roots: set[str], graph: dict[str, list[str]]) -> set[str]:
 
 def failures_from_log(log: str, ns: str) -> set[str]:
     """The modules (as Lean spells them) the build refused: an error in them, a `sorry` (the queue treats it as an error), or a failing target the build lists."""
-    prefix = f"Tengoku/{ns}/"
+    prefix = "Tengoku/" if ns == "*" else f"Tengoku/{ns}/"
+    mod_prefix = "Tengoku." if ns == "*" else f"Tengoku.{ns}."
     out = {bl.module_name(m.group("path")) for m in ERROR.finditer(log) if m.group("path").startswith(prefix)}
     out |= {bl.module_name(m.group("path")) for m in SORRY.finditer(log) if m.group("path").startswith(prefix)}
-    out |= {m.group("mod") for m in FAILED_TARGET.finditer(log) if m.group("mod").startswith(f"Tengoku.{ns}.")}
+    out |= {m.group("mod") for m in FAILED_TARGET.finditer(log) if m.group("mod").startswith(mod_prefix)}
     return out
 
 
@@ -202,11 +203,51 @@ def cmd_union_next(a: argparse.Namespace) -> None:
 
 def library_module(module: str, ns: str) -> str:
     """`Tengoku.LeanPool.LeanPool.Foo` -> `LeanPool.Foo`: the library's own name, which `compose --tree-failures` takes."""
-    return module.removeprefix(f"Tengoku.{ns}.")
+    return module if ns == "*" else module.removeprefix(f"Tengoku.{ns}.")
+
+
+def _multi_own_modules(files: dict[str, bytes]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for p in sorted(files):
+        if p.startswith("Tengoku/") and p.endswith(".lean") and p.count("/") >= 2 and not p.endswith("/Deps.lean"):
+            out[bl.module_name(p)] = p
+    return out
 
 
 def cmd_apply(a: argparse.Namespace) -> None:
-    files = bl.read_bundle(Path(a.bundle))
+    bundle_dir = Path(a.bundle)
+    evo_marker = bundle_dir / "evo-tree-draft.json"
+    if evo_marker.is_file():
+        import shutil
+
+        files = bl.read_bundle(bundle_dir)
+        new = _multi_own_modules(files)
+        tree = Path(a.tree)
+        out = Path(a.out)
+        out.mkdir(parents=True, exist_ok=True)
+        for p, raw in files.items():
+            if p.startswith("Tengoku/") and p.endswith(".lean"):
+                dest = tree / p
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw)
+        oleans_src = next((c for c in (bundle_dir / "lake-oleans", bundle_dir.parent / "lake-oleans") if c.is_dir()), None)
+        precompiled = False
+        if oleans_src is not None:
+            olean_dst_root = tree / ".lake" / "build" / "lib" / "lean"
+            for src_f in oleans_src.rglob("*"):
+                if src_f.is_file() and not src_f.is_symlink():
+                    rel_f = src_f.relative_to(oleans_src)
+                    dst_f = olean_dst_root / rel_f
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+            precompiled = True
+        (out / "targets.txt").write_text("" if precompiled else "".join(m + "\n" for m in sorted(new)))
+        (out / "new.json").write_text(
+            json.dumps({"ns": "*", "modules": {m: {"path": p, "sha256": sha256(files[p])} for m, p in sorted(new.items())}}, indent=1) + "\n"
+        )
+        print(f"{len(new)} whole-tree evolution module(s) staged into {tree} (precompiled_oleans={precompiled})")
+        return
+    files = bl.read_bundle(bundle_dir)
     ns = bl.namespace(files)
     tree = Path(a.tree)
     umbrella_path = tree / "Tengoku" / f"{ns}.lean"
@@ -297,10 +338,13 @@ def cmd_collect(a: argparse.Namespace) -> None:
 
 def cmd_check(a: argparse.Namespace) -> None:
     files = bl.read_bundle(Path(a.bundle))
-    ns = bl.namespace(files)
     new = json.loads(Path(a.new).read_text())
     ok = json.loads(Path(a.ok).read_text())
-    shipped = bl.own_modules(files, ns)
+    if new["ns"] == "*":
+        shipped = _multi_own_modules(files)
+    else:
+        ns = bl.namespace(files)
+        shipped = bl.own_modules(files, ns)
     problems = []
     for m, spec in sorted(new["modules"].items()):
         if m not in shipped:

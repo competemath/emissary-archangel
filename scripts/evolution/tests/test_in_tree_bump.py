@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Unit tests for the Whole-Tree Parallel Batch Evolution Engine (`in_tree_bump.py` + `batch_wave_open.py`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+EVO_DIR = HERE.parent
+BUMP_DIR = EVO_DIR.parent / "bump"
+for _p in (str(EVO_DIR), str(BUMP_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import batch_wave_open as bwo
+import in_tree_bump as itb
+import isnad_tag
+import tree_verify as tv
+
+
+class TestWholeTreeBatchEvolution(unittest.TestCase):
+    def _build_fixture_trees(self, root: Path) -> tuple[Path, Path, Path]:
+        main_tree = root / "main-tree"
+        evo_tree = root / "evo-tree"
+        emissary = root / "emissary"
+
+        (main_tree / "lean-toolchain").parent.mkdir(parents=True, exist_ok=True)
+        (main_tree / "lean-toolchain").write_text("leanprover/lean4:v4.34.0-rc2\n", encoding="utf-8")
+        (evo_tree / "lean-toolchain").parent.mkdir(parents=True, exist_ok=True)
+        (evo_tree / "lean-toolchain").write_text("leanprover/lean4:v4.38.0-rc2\n", encoding="utf-8")
+        (evo_tree / "Tengoku" / "Seed" / "Algebra").mkdir(parents=True, exist_ok=True)
+        (evo_tree / "Tengoku" / "Seed" / "Algebra" / "NewBasic.lean").write_text("-- seed\n", encoding="utf-8")
+        (evo_tree / "Tengoku.lean").write_text("-- umbrella\n", encoding="utf-8")
+        (evo_tree / "Tengoku" / "All.lean").write_text(
+            "import Tengoku\nimport Tengoku.EquationalTheories\n",
+            encoding="utf-8",
+        )
+
+        # Library 1: alpha-lib (has a moved Seed import + 1-component root theorem `root_thm` + tagged docstring)
+        (main_tree / "Tengoku" / "AlphaLib").mkdir(parents=True, exist_ok=True)
+        isnad_doc = "/--\n@isnad1 id=lt.1h1v.s4.e631271cce5e from=translated src=- shape=35bd48ee vocab=4aa3b9a0\n-/\n"
+        (main_tree / "Tengoku" / "AlphaLib" / "Basic.lean").write_text(
+            "import Tengoku.Seed.Algebra.OldBasic\n\n"
+            f"{isnad_doc}theorem root_thm : 1 + 1 = 2 := rfl\n",
+            encoding="utf-8",
+        )
+        (main_tree / "data" / "intake" / "alpha-lib").mkdir(parents=True, exist_ok=True)
+        (main_tree / "data" / "intake" / "alpha-lib" / "manifest.jsonl").write_text(
+            json.dumps(
+                {
+                    "name": "root_thm",
+                    "statement": "theorem root_thm : 1 + 1 = 2",
+                    "module": "Tengoku.AlphaLib.Basic",
+                    "library": "alpha-lib",
+                    "toolchain": "leanprover/lean4:v4.34.0-rc2",
+                    "via": "equal",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Library 2: beta-lib (imports Tengoku.AlphaLib.Basic + has broken glue `open OldMissingNs` + an unverified broken theorem to prune)
+        (main_tree / "Tengoku" / "BetaLib").mkdir(parents=True, exist_ok=True)
+        (main_tree / "Tengoku" / "BetaLib" / "Use.lean").write_text(
+            "import Tengoku.AlphaLib.Basic\nopen OldMissingNs\nnamespace Beta\ntheorem use_alpha : 2 = 2 := rfl\n\ntheorem broken_aux : False := by exact nope\nend Beta\n",
+            encoding="utf-8",
+        )
+        (main_tree / "data" / "intake" / "beta-lib").mkdir(parents=True, exist_ok=True)
+        (main_tree / "data" / "intake" / "beta-lib" / "manifest.jsonl").write_text(
+            json.dumps(
+                {
+                    "name": "Beta.use_alpha",
+                    "statement": "theorem Beta.use_alpha : 2 = 2",
+                    "module": "Tengoku.BetaLib.Use",
+                    "library": "beta-lib",
+                    "toolchain": "leanprover/lean4:v4.34.0-rc2",
+                    "via": "equal",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Exports in emissary
+        for lib, sub, names in (("alpha-lib", "Basic", ["root_thm"]), ("beta-lib", "Use", ["Beta.use_alpha"])):
+            edir = emissary / "data" / "exports" / lib
+            edir.mkdir(parents=True, exist_ok=True)
+            (edir / "setup.ci.json").write_text('{"roots": ["Basic"]}\n', encoding="utf-8")
+            (edir / f"{sub}.ndjson").write_text('{"name":"x"}\n', encoding="utf-8")
+            (edir / f"{sub}.names.json").write_text(json.dumps(names) + "\n", encoding="utf-8")
+
+        return main_tree, evo_tree, emissary
+
+    def test_end_to_end_plan_stage_qualify_pack_finalize_compose_verify_and_wave_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main_tree, evo_tree, emissary = self._build_fixture_trees(root)
+            plan_dir = root / "plan"
+            moves_path = plan_dir / "moves.json"
+            plan_dir.mkdir(parents=True, exist_ok=True)
+            moves_path.write_text(
+                json.dumps({"moves": {"Mathlib.Algebra.OldBasic": ["Mathlib.Algebra.NewBasic"]}}),
+                encoding="utf-8",
+            )
+
+            # 1. Plan shards across the whole tree
+            self.assertEqual(
+                itb.main(["plan", "--main-tree", str(main_tree), "--evo-tree", str(evo_tree), "--shards", "1", "--out", str(plan_dir)]),
+                0,
+            )
+            shard_meta = plan_dir / "tree-shard-0.json"
+            self.assertTrue(shard_meta.is_file())
+
+            # 2. Shard setup & staging (strips old @isnad1 tag, remaps moved Tengoku.Seed.* import, links exports)
+            cfg_dir = root / "shard-cfg"
+            self.assertEqual(itb.main(["shard-setup", "--shard-meta", str(shard_meta), "--out-dir", str(cfg_dir)]), 0)
+            self.assertIn("Tengoku/AlphaLib", (cfg_dir / "roots.txt").read_text(encoding="utf-8"))
+
+            exports_out = root / "tree-exports"
+            in_tree_mf = root / "in-tree-manifest.jsonl"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "stage-shard",
+                        "--main-tree",
+                        str(main_tree),
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--emissary",
+                        str(emissary),
+                        "--shard-meta",
+                        str(shard_meta),
+                        "--moves",
+                        str(moves_path),
+                        "--exports-out",
+                        str(exports_out),
+                        "--manifest-out",
+                        str(in_tree_mf),
+                    ]
+                ),
+                0,
+            )
+            staged_alpha = (evo_tree / "Tengoku" / "AlphaLib" / "Basic.lean").read_text(encoding="utf-8")
+            self.assertIn("import Tengoku.Seed.Algebra.NewBasic", staged_alpha)
+            self.assertNotIn("@isnad1", staged_alpha)
+            self.assertTrue((exports_out / "Tengoku.AlphaLib.Basic.ndjson").is_file())
+
+            # 3. Glue repair comments out broken `open OldMissingNs` without touching `theorem` lines
+            glue_log = root / "glue.log"
+            glue_log.write_text(
+                "error: Tengoku/BetaLib/Use.lean:2:0: unknown namespace 'OldMissingNs'\n"
+                "error: Tengoku/BetaLib/Use.lean:4:0: should never comment out theorem\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                itb.main(["repair-glue", "--evo-tree", str(evo_tree), "--log", str(glue_log), "--modules", str(cfg_dir / "build.txt")]),
+                0,
+            )
+            beta_txt = (evo_tree / "Tengoku" / "BetaLib" / "Use.lean").read_text(encoding="utf-8")
+            self.assertIn("-- tengoku-evo-glue-repair: open OldMissingNs", beta_txt)
+            self.assertIn("\ntheorem use_alpha : 2 = 2 := rfl\n", beta_txt)
+
+            # 4. Simulate compiled `.olean` + `.olean.ranges.json` and run `qualify-roots` on 1-component `root_thm`
+            alpha_olean_dir = evo_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "AlphaLib"
+            beta_olean_dir = evo_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "BetaLib"
+            alpha_olean_dir.mkdir(parents=True, exist_ok=True)
+            beta_olean_dir.mkdir(parents=True, exist_ok=True)
+            (alpha_olean_dir / "Basic.olean").write_bytes(b"olean-alpha")
+            (alpha_olean_dir / "Basic.olean.ranges.json").write_text('[["root_thm", 3, 3]]\n', encoding="utf-8")
+            (beta_olean_dir / "Use.olean").write_bytes(b"olean-beta")
+            (beta_olean_dir / "Use.olean.ranges.json").write_text('[["Beta.use_alpha", 4, 4]]\n', encoding="utf-8")
+
+            qmods = root / "qmods.txt"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "qualify-roots",
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--shard-meta",
+                        str(shard_meta),
+                        "--in-tree-manifest",
+                        str(in_tree_mf),
+                        "--out-modules",
+                        str(qmods),
+                    ]
+                ),
+                0,
+            )
+            self.assertIn("Tengoku.AlphaLib.Basic", qmods.read_text(encoding="utf-8"))
+            # Update ranges after simulated rebuild of qualified root
+            (alpha_olean_dir / "Basic.olean.ranges.json").write_text('[["Tengoku.AlphaLib.root_thm", 3, 3]]\n', encoding="utf-8")
+
+            # 5. keep-input, pack-shard (recording `base_name` + `base_statement` for renamed root_thm!), and negative-control fail-closed guard
+            passed_path = root / "passed.json"
+            passed_path.write_text(
+                json.dumps(
+                    {
+                        "Tengoku.AlphaLib.Basic": ["Tengoku.AlphaLib.root_thm"],
+                        "Tengoku.BetaLib.Use": ["Beta.use_alpha"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            keep_json = root / "bundle-keep.json"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "keep-input",
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--shard-meta",
+                        str(shard_meta),
+                        "--passed",
+                        str(passed_path),
+                        "--out",
+                        str(keep_json),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(json.loads(keep_json.read_text(encoding="utf-8"))["imports"][0], "Tengoku")
+
+            tb_rep = root / "tb-final.json"
+            tb_rep.write_text(
+                json.dumps(
+                    {
+                        "status": {
+                            "Tengoku.AlphaLib.Basic": {"state": "clean"},
+                            "Tengoku.BetaLib.Use": {"state": "errors"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            g2_log = root / "gate2.log"
+            g2_killed = root / "gate2-killed.json"
+            g2_killed.write_text("[]\n", encoding="utf-8")
+
+            # Negative control WRONGLY_PASSED MUST fail closed
+            g2_log.write_text("GATE2B_PASS old=A new=B via=equal\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                itb.main(
+                    [
+                        "pack-shard",
+                        "--main-tree",
+                        str(main_tree),
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--shard-meta",
+                        str(shard_meta),
+                        "--in-tree-manifest",
+                        str(in_tree_mf),
+                        "--tb-report",
+                        str(tb_rep),
+                        "--passed",
+                        str(passed_path),
+                        "--gate2-log",
+                        str(g2_log),
+                        "--gate2-killed",
+                        str(g2_killed),
+                        "--toolchain",
+                        "leanprover/lean4:v4.38.0-rc2",
+                        "--out",
+                        str(root / "bad-pack"),
+                    ]
+                )
+
+            g2_log.write_text(
+                "GATE2B_PASS old=Tengoku.AlphaLib.root_thm new=Tengoku.AlphaLib.root_thm via=equal\n"
+                "GATE2B_PASS old=Beta.use_alpha new=Beta.use_alpha via=entails\n"
+                "GATE2B_FAIL old=Tengoku.AlphaLib.root_thm new=Beta.use_alpha reason=rejected\n",
+                encoding="utf-8",
+            )
+            shards_root = root / "shards" / "shard-__evolution_tree__-0"
+            pack_dir = shards_root / "shard-pack"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "pack-shard",
+                        "--main-tree",
+                        str(main_tree),
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--shard-meta",
+                        str(shard_meta),
+                        "--in-tree-manifest",
+                        str(in_tree_mf),
+                        "--tb-report",
+                        str(tb_rep),
+                        "--passed",
+                        str(passed_path),
+                        "--gate2-log",
+                        str(g2_log),
+                        "--gate2-killed",
+                        str(g2_killed),
+                        "--toolchain",
+                        "leanprover/lean4:v4.38.0-rc2",
+                        "--out",
+                        str(pack_dir),
+                    ]
+                ),
+                0,
+            )
+
+            # Simulate @isnad1 tagging in evo_tree + clean ModuleAxioms log, then finalize-shard
+            isnad_doc = "/--\n@isnad1 id=lt.1h1v.s4.e631271cce5e from=translated src=- shape=35bd48ee vocab=4aa3b9a0\n-/\n"
+            alpha_p = evo_tree / "Tengoku" / "AlphaLib" / "Basic.lean"
+            alpha_p.write_text(
+                alpha_p.read_text(encoding="utf-8").replace(
+                    "theorem _root_.Tengoku.AlphaLib.root_thm",
+                    f"{isnad_doc}theorem _root_.Tengoku.AlphaLib.root_thm",
+                ),
+                encoding="utf-8",
+            )
+            axioms_log = root / "axioms.log"
+            axioms_log.write_text("axioms: 2 declarations checked, 0 with non-standard axioms\n", encoding="utf-8")
+            self.assertEqual(
+                itb.main(
+                    [
+                        "finalize-shard",
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--pack-dir",
+                        str(pack_dir),
+                        "--axioms-log",
+                        str(axioms_log),
+                        "--pack-oleans",
+                    ]
+                ),
+                0,
+            )
+            self.assertTrue((pack_dir / "src").is_dir())
+            self.assertTrue((pack_dir / "oleans" / "Tengoku" / "AlphaLib" / "Basic.olean").is_file())
+
+            # 6. Compose-all + tree_verify multi-library apply/collect/check
+            composed = root / "composed"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "compose-all",
+                        "--main-tree",
+                        str(main_tree),
+                        "--shards-dir",
+                        str(root / "shards"),
+                        "--toolchain",
+                        "leanprover/lean4:v4.38.0-rc2",
+                        "--include-oleans",
+                        "--out-dir",
+                        str(composed),
+                    ]
+                ),
+                0,
+            )
+            summary = json.loads((composed / "corpus-evolution-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["bundles_written"], 2)
+            self.assertEqual(summary["preserved_in_run"], 2)
+            self.assertEqual(summary["missing_in_run"], 0)
+
+            verify_tree = root / "verify-tree"
+            verify_out = root / "verify-out"
+            verify_tree.mkdir()
+            tv.main(["apply", "--bundle", str(composed / "bundle-proposed"), "--tree", str(verify_tree), "--out", str(verify_out)])
+            self.assertEqual((verify_out / "targets.txt").read_text(encoding="utf-8"), "")
+            self.assertTrue((verify_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "AlphaLib" / "Basic.olean").is_file())
+            build_log = verify_out / "build.log"
+            build_log.write_text("Build completed successfully\n", encoding="utf-8")
+            clashes_log = verify_out / "clashes.txt"
+            clashes_log.write_text("clashes: 0 module pair(s), 0 name(s)\n", encoding="utf-8")
+            tv.main(
+                [
+                    "collect",
+                    "--new",
+                    str(verify_out / "new.json"),
+                    "--log",
+                    str(build_log),
+                    "--clashes",
+                    str(clashes_log),
+                    "--axioms",
+                    str(axioms_log),
+                    "--out",
+                    str(verify_out),
+                    "--bundle",
+                    str(composed / "bundle-proposed"),
+                ]
+            )
+            tv.main(
+                [
+                    "check",
+                    "--bundle",
+                    str(composed / "bundle-proposed"),
+                    "--new",
+                    str(verify_out / "new.json"),
+                    "--ok",
+                    str(verify_out / "ok.json"),
+                ]
+            )
+
+            # 7. batch_wave_open refuses `main`, orders alpha-lib before beta-lib, and verifies canonical_text(tagged) == tar bytes
+            with self.assertRaises(ValueError):
+                bwo.plan_waves(
+                    bundles_dir=composed / "bundles",
+                    evo_tree=evo_tree,
+                    base_branch="main",
+                    run_id=999,
+                )
+            wave_plan_p = root / "wave-plan.json"
+            self.assertEqual(
+                bwo.main(
+                    [
+                        "plan",
+                        "--bundles-dir",
+                        str(composed / "bundles"),
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--base-branch",
+                        "evolution",
+                        "--run-id",
+                        "12345",
+                        "--out",
+                        str(wave_plan_p),
+                    ]
+                ),
+                0,
+            )
+            wp = json.loads(wave_plan_p.read_text(encoding="utf-8"))
+            self.assertEqual(wp["waves"][0]["libraries"], ["alpha-lib", "beta-lib"])
+
+            stage_tree = root / "stage-tree"
+            stage_tree.mkdir()
+            (stage_tree / "Tengoku").mkdir()
+            (stage_tree / "Tengoku" / "All.lean").write_text("import Tengoku\n", encoding="utf-8")
+            self.assertEqual(
+                bwo.main(
+                    [
+                        "apply",
+                        "--plan",
+                        str(wave_plan_p),
+                        "--wave",
+                        "1",
+                        "--tagged-dir",
+                        str(composed / "tagged-overlay"),
+                        "--tree",
+                        str(stage_tree),
+                    ]
+                ),
+                0,
+            )
+            staged_tagged = (stage_tree / "Tengoku" / "AlphaLib" / "Basic.lean").read_text(encoding="utf-8")
+            self.assertIn("@isnad1", staged_tagged)
+            self.assertEqual(
+                isnad_tag.canonical_text(staged_tagged).encode("utf-8"),
+                bwo._safe_tar_members(composed / "bundles" / "bundle-alpha-lib-proposed.tar")["Tengoku/AlphaLib/Basic.lean"],
+            )
+            alpha_mf_row = json.loads((stage_tree / "data" / "intake" / "alpha-lib" / "manifest.jsonl").read_text(encoding="utf-8").strip())
+            self.assertEqual(alpha_mf_row["name"], "Tengoku.AlphaLib.root_thm")
+            self.assertEqual(alpha_mf_row["base_name"], "root_thm")
+            self.assertEqual(alpha_mf_row["base_statement"], "theorem root_thm : 1 + 1 = 2")
+            beta_pruned = (stage_tree / "Tengoku" / "BetaLib" / "Use.lean").read_text(encoding="utf-8")
+            self.assertIn("theorem use_alpha", beta_pruned)
+            self.assertNotIn("broken_aux", beta_pruned)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,240 @@
+name: evolution-wave-open
+run-name: evolution-wave-open ${{ inputs.base_branch }} run=${{ inputs.run_id }}
+# Opens attested multi-library batch evolution intake wave PRs onto protected `evolution`
+# (or `evolution/v4.XX.Y(-rcN)`) as the `tengoku-intake` GitHub App, verifying every single
+# library's Sigstore SLSA v1 build provenance (`--source-ref refs/heads/main`,
+# `--deny-self-hosted-runners`), `@isnad1` canonical round-trip invariant, Tengoku's `main`
+# gate scripts (`classify.py`, `intake_check.py --tar-dir`, `born_tagged.py`, `credits.py`, `dco.py`),
+# and conflict-free `Tengoku/All.lean` 3-way merge placement before pushing or arming auto-merge.
+# Strictly refuses `main` and every non-evolution branch.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Completed bump-sharded.yml run ID on main carrying bump-__evolution_tree__"
+        required: true
+        type: string
+      target:
+        description: "Target repository (competemath/tengoku or competemath/tengoku-sandbox)"
+        required: true
+        default: "competemath/tengoku"
+        type: choice
+        options: ["competemath/tengoku", "competemath/tengoku-sandbox"]
+      base_branch:
+        description: "Protected evolution branch (evolution or evolution/v4.XX.Y(-rcN); main is strictly refused)"
+        required: true
+        default: "evolution"
+        type: string
+      max_wave_modules:
+        description: "Maximum Lean modules per wave PR (1..15000)"
+        required: false
+        default: "5500"
+        type: string
+      max_wave_libs:
+        description: "Maximum libraries per wave PR (1..300)"
+        required: false
+        default: "65"
+        type: string
+      wave:
+        description: "Specific wave number to open (0 = all currently concurrent-ready waves)"
+        required: false
+        default: "0"
+        type: string
+      keys:
+        description: "Optional comma/space-separated subset of library keys to consider"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Verify attestations, staging, and Tengoku gates without pushing or opening PRs"
+        required: true
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+
+permissions: {}
+
+concurrency:
+  group: evolution-wave-open-${{ inputs.target }}-${{ inputs.base_branch }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  open-waves:
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      TARGET: ${{ inputs.target }}
+      BASE_BRANCH: ${{ inputs.base_branch }}
+      MAX_WAVE_MODULES: ${{ inputs.max_wave_modules || '5500' }}
+      MAX_WAVE_LIBS: ${{ inputs.max_wave_libs || '65' }}
+      ONLY_WAVE: ${{ inputs.wave || '0' }}
+      KEYS: ${{ inputs.keys || '' }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Validate evolution-only target and inputs
+        run: |
+          case "$TARGET" in
+            competemath/tengoku|competemath/tengoku-sandbox) echo "REPO_NAME=${TARGET#*/}" >> "$GITHUB_ENV" ;;
+            *) echo "::error::invalid target: $TARGET"; exit 1 ;;
+          esac
+          if [ "$BASE_BRANCH" != "evolution" ]; then
+            [[ "$BASE_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::evolution-wave-open refuses non-evolution base_branch: $BASE_BRANCH"; exit 1; }
+          fi
+          [[ "$RUN_ID" =~ ^[1-9][0-9]{0,14}$ ]] || { echo "::error::invalid run_id: $RUN_ID"; exit 1; }
+          [[ "$MAX_WAVE_MODULES" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$MAX_WAVE_MODULES" -le 15000 ] || { echo "::error::max_wave_modules must be 1..15000"; exit 1; }
+          [[ "$MAX_WAVE_LIBS" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$MAX_WAVE_LIBS" -le 300 ] || { echo "::error::max_wave_libs must be 1..300"; exit 1; }
+          [[ "$ONLY_WAVE" =~ ^[0-9]{1,3}$ ]] || { echo "::error::invalid wave: $ONLY_WAVE"; exit 1; }
+          [ -z "$KEYS" ] || [[ "$KEYS" =~ ^[a-z0-9_,\ -]+$ ]] || { echo "::error::invalid keys: $KEYS"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            scripts/evolution
+            scripts/bump
+          persist-credentials: false
+      - name: Verify factory run metadata and download attested bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '{status, conclusion, head_branch, path, repo: .head_repository.full_name}')
+          echo "$meta"
+          python3 -c '
+          import json, sys
+          m = json.loads(sys.argv[1])
+          assert m["status"] == "completed" and m["conclusion"] == "success", f"run not completed/success: {m}"
+          assert m["head_branch"] == "main" and m["repo"] == "competemath/emissary-archangel", f"untrusted run origin: {m}"
+          assert m["path"] == ".github/workflows/bump-sharded.yml", f"unexpected workflow path: {m}"
+          ' "$meta"
+          mkdir -p factory-art tagged-overlay
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "bump-__evolution_tree__" -D factory-art
+          if [ -f factory-art/tagged-overlay.tar.gz ]; then
+            tar --no-same-owner -xzf factory-art/tagged-overlay.tar.gz -C tagged-overlay
+          fi
+          shopt -s nullglob
+          tars=(factory-art/bundle-*-proposed.tar)
+          if [ "${#tars[@]}" -eq 0 ]; then
+            echo "::error::no bundle-*-proposed.tar found in bump-__evolution_tree__ of run $RUN_ID"
+            exit 1
+          fi
+          echo "Verifying Sigstore SLSA provenance on ${#tars[@]} bundle archive(s)..."
+          printf '%s\0' "${tars[@]}" | xargs -0 -n 1 -P 8 bash -c '
+            t="$1"
+            gh attestation verify "$t" \
+              --repo competemath/emissary-archangel \
+              --signer-workflow competemath/emissary-archangel/.github/workflows/bump-sharded.yml \
+              --source-ref refs/heads/main \
+              --deny-self-hosted-runners >/dev/null
+          ' _
+          echo "All ${#tars[@]} bundle archive(s) passed SLSA provenance verification."
+      - id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.INTAKE_APP_ID }}
+          private-key: ${{ secrets.INTAKE_APP_KEY }}
+          owner: competemath
+          repositories: ${{ env.REPO_NAME }}
+      - name: Plan, preflight against Tengoku main gates + cumulative 3-way merge, and open evolution wave PRs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          bot_id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          export GIT_AUTHOR_NAME="${APP_SLUG}[bot]"
+          export GIT_AUTHOR_EMAIL="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+
+          git clone -q --filter=blob:none --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/$TARGET" tengoku
+          git -C tengoku sparse-checkout set --no-cone "/lean-toolchain" "/scripts/" "/schemas/" "/Tengoku/" "!/Tengoku/Seed/" "/data/intake/" "/data/trusted/"
+          git -C tengoku fetch -q origin "$BASE_BRANCH" "+refs/heads/main:refs/remotes/origin/main-gates"
+          git -C tengoku checkout -q "origin/$BASE_BRANCH"
+          base_sha=$(git -C tengoku rev-parse HEAD)
+
+          # Extract main's current gate scripts & schemas into a separate read-only directory so git working tree stays clean
+          mkdir -p main-gates
+          git -C tengoku archive origin/main-gates scripts schemas | tar -xf - -C main-gates
+
+          python3 scripts/evolution/batch_wave_open.py plan \
+            --bundles-dir factory-art \
+            --evo-tree tengoku \
+            --base-branch "$BASE_BRANCH" \
+            --run-id "$RUN_ID" \
+            --max-wave-modules "$MAX_WAVE_MODULES" \
+            --max-wave-libs "$MAX_WAVE_LIBS" \
+            --keys "$KEYS" \
+            --out wave-plan.json
+
+          running_sha="$base_sha"
+          opened=0
+          tsv_args=(--plan wave-plan.json)
+          if [ "$ONLY_WAVE" != "0" ]; then
+            tsv_args+=(--wave "$ONLY_WAVE")
+          else
+            tsv_args+=(--concurrent-only)
+          fi
+
+          while IFS=$'\t' read -r wnum branch wmods wthms libs_csv title; do
+            [ -n "$wnum" ] || continue
+            git -C tengoku checkout -q -B "$branch" "$base_sha"
+            git -C tengoku clean -fdq -- Tengoku data/intake
+            python3 scripts/evolution/batch_wave_open.py apply \
+              --plan wave-plan.json \
+              --wave "$wnum" \
+              --tagged-dir tagged-overlay \
+              --tree tengoku
+            git -C tengoku add --sparse Tengoku data/intake
+            git -C tengoku commit -q -s -m "$title"
+            head_sha=$(git -C tengoku rev-parse HEAD)
+
+            if ! merged_tree=$(git -C tengoku merge-tree --write-tree "$running_sha" "$head_sha" 2>/dev/null); then
+              echo "DEFER wave $wnum ($branch) to next round (adjacent Tengoku/All.lean 3-way merge hunk)"
+              continue
+            fi
+            merged_tree=$(printf '%s\n' "$merged_tree" | head -n 1)
+
+            reb_dir="${RUNNER_TEMP:-/tmp}/rebuilt-wave-$wnum"
+            rm -rf "$reb_dir" && mkdir -p "$reb_dir"
+            TENGOKU_CI_ROOT="$PWD/tengoku" PR_BASE_REF="$BASE_BRANCH" PR_ACTOR="${APP_SLUG}[bot]" \
+              python3 main-gates/scripts/ci/classify.py "$base_sha" "$head_sha" >/dev/null
+            TENGOKU_CI_ROOT="$PWD/tengoku" PR_BASE_REF="$BASE_BRANCH" TENGOKU_ISNAD_REQUIRED=1 \
+              python3 main-gates/scripts/ci/intake_check.py "$base_sha" "$head_sha" --lint proposed --tar-dir "$reb_dir" >/dev/null
+            TENGOKU_CI_ROOT="$PWD/tengoku" PR_BASE_REF="$BASE_BRANCH" TENGOKU_ISNAD_REQUIRED=1 \
+              python3 main-gates/scripts/ci/born_tagged.py "$base_sha" "$head_sha" >/dev/null
+            TENGOKU_CI_ROOT="$PWD/tengoku" \
+              python3 main-gates/scripts/ci/credits.py "$base_sha" "$head_sha" --intake >/dev/null
+            TENGOKU_CI_ROOT="$PWD/tengoku" \
+              python3 main-gates/scripts/ci/dco.py "$base_sha" "$head_sha" >/dev/null
+
+            sim_merge=$(git -C tengoku commit-tree "$merged_tree" -p "$running_sha" -p "$head_sha" -m "sim merge wave $wnum")
+            running_sha="$sim_merge"
+
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "DRY-VERIFIED wave $wnum ($branch @ ${head_sha:0:10}): $wmods modules, $wthms theorems"
+              opened=$((opened + 1))
+              continue
+            fi
+
+            git -C tengoku push -q -f origin "$head_sha:refs/heads/$branch"
+            existing_pr=$(gh pr list -R "$TARGET" --base "$BASE_BRANCH" --head "$branch" --state open --json number --jq '.[0].number // empty')
+            body="Attested multi-library evolution intake wave $wnum from \`competemath/emissary-archangel\` \`bump-sharded.yml\` run \`$RUN_ID\` (\`$wmods\` pre-tagged modules, \`$wthms\` Gate-2 verified theorems)."
+            if [ -n "$existing_pr" ]; then
+              pr_url="https://github.com/$TARGET/pull/$existing_pr"
+              echo "UPDATED wave $wnum: $pr_url"
+            else
+              pr_url=$(gh pr create -R "$TARGET" --base "$BASE_BRANCH" --head "$branch" --title "$title" --body "$body")
+              echo "OPENED wave $wnum: $pr_url"
+            fi
+            gh pr merge "$pr_url" -R "$TARGET" --auto --squash || echo "::warning::could not arm auto-merge on $pr_url"
+            opened=$((opened + 1))
+          done < <(python3 scripts/evolution/batch_wave_open.py emit-tsv "${tsv_args[@]}")
+
+          echo "Total evolution wave PRs processed: $opened"

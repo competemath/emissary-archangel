@@ -505,15 +505,32 @@ jobs:
               title_to_src[f"bump-sharded {src} [{run_tag}]"] = src
               title_to_src[f"bump-sharded {src} (from tree) [{run_tag}]"] = src
           completed_set = set(pres.get("completed_libraries") or [])
+          attempted_libs.update(pres.get("present_on_target_libraries") or [])
+          tree_batch_titles = {
+              f"bump-sharded __evolution_tree__ [{run_tag}]",
+              f"bump-sharded __evolution_tree__ (from tree) [{run_tag}]",
+          }
           for wf_name in ("bump-library.yml", "bump-sharded.yml"):
               for row in gh_api_pages(f"repos/competemath/emissary-archangel/actions/workflows/{wf_name}/runs?branch=main&per_page=100"):
                   st = row.get("status")
                   title = str(row.get("display_title") or "")
-                  matched_src = title_to_src.get(title)
-                  if not matched_src:
-                      continue
                   created_dt = parse_iso_dt(row.get("created_at"))
                   if seed_since_dt is not None and created_dt is not None and created_dt < seed_since_dt:
+                      continue
+                  if title in tree_batch_titles:
+                      if st in ACTIVE_RUN_STATUSES:
+                          in_flight_libs.update(plan_sources - completed_set)
+                          jobs_r = subprocess.run(
+                              ["gh", "api", f"repos/competemath/emissary-archangel/actions/runs/{row['id']}/jobs?per_page=100",
+                               "--jq", "[.jobs[] | select(.status == \"in_progress\" or .status == \"queued\")] | length"],
+                              capture_output=True, text=True, check=False,
+                          )
+                          active_runner_jobs += int((jobs_r.stdout or "1").strip() or "1")
+                      elif st == "completed":
+                          attempted_libs.update(plan_sources)
+                      continue
+                  matched_src = title_to_src.get(title)
+                  if not matched_src:
                       continue
                   if st in ACTIVE_RUN_STATUSES:
                       in_flight_libs.add(matched_src)
