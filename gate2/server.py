@@ -166,12 +166,12 @@ def canonPrivate (e : Expr) : Expr :=
     | _ => none
 
 def tengokuCompatible (strict fromScript : Bool) (exported native : ConstantInfo) : Bool :=
-  if exported.levelParams.length != native.levelParams.length then false else
   let usedProofOnly := match exported, native with
     | .thmInfo _, .thmInfo _ => true
     | .axiomInfo _, .axiomInfo _ => true
     | _, _ => false
   if usedProofOnly && !strict then true else
+  if exported.levelParams.length != native.levelParams.length then false else
   let inst (e : Expr) : Expr := canonPrivate (stripMData (e.instantiateLevelParams exported.levelParams (native.levelParams.map Level.param)))
   if !((inst exported.type).eqv (canonPrivate (stripMData native.type))) then false else
   match exported, native with
@@ -368,7 +368,35 @@ def gate2CompatShims : Array (Name × Array Name × String) := #[
   (`NumberField.InfinitePlace.Completion.instNormedField, #[`NumberField.InfinitePlace.Completion, `NormedField],
     "noncomputable abbrev _root_.NumberField.InfinitePlace.Completion.instNormedField.{u} {K : Type u} [_root_.Field K] (v : _root_.NumberField.InfinitePlace K) : _root_.NormedField (_root_.NumberField.InfinitePlace.Completion v) := inferInstance"),
   (`Polynomial.instIsDomainOfIsCancelAdd, #[`Polynomial, `IsCancelAdd, `IsDomain],
-    "theorem _root_.Polynomial.instIsDomainOfIsCancelAdd.{u} {R : Type u} [_root_.Semiring R] [_root_.IsCancelAdd R] [_root_.IsDomain R] : _root_.IsDomain (_root_.Polynomial R) := inferInstance")
+    "theorem _root_.Polynomial.instIsDomainOfIsCancelAdd.{u} {R : Type u} [_root_.Semiring R] [_root_.IsCancelAdd R] [_root_.IsDomain R] : _root_.IsDomain (_root_.Polynomial R) := inferInstance"),
+  (`PreLp, #[`WithLp, `ENNReal],
+    "abbrev _root_.PreLp.{u} (p : _root_.ENNReal) (α : Type u) : Type u := _root_.WithLp p α"),
+  (`Polynomial.instDecidableEq, #[`Polynomial, `Semiring],
+    "noncomputable abbrev _root_.Polynomial.instDecidableEq.{u} {R : Type u} [_root_.Semiring R] [DecidableEq R] : DecidableEq (_root_.Polynomial R) := Classical.decEq _"),
+  (`Polynomial.smulZeroClass, #[`Polynomial, `Semiring, `SMulZeroClass],
+    "noncomputable abbrev _root_.Polynomial.smulZeroClass.{u_1, u_2} {R : Type u_1} [_root_.Semiring R] {S : Type u_2} [_root_.SMulZeroClass S R] : _root_.SMulZeroClass S (_root_.Polynomial R) := inferInstance"),
+  (`Polynomial.distribSMul, #[`Polynomial, `Semiring, `AddZeroClass, `DistribSMul],
+    "noncomputable abbrev _root_.Polynomial.distribSMul.{u_1, u_2} {R : Type u_1} [_root_.Semiring R] {S : Type u_2} [_root_.AddZeroClass S] [_root_.DistribSMul S R] : _root_.DistribSMul S (_root_.Polynomial R) := inferInstance"),
+  (`Gate2Compat.Subgroup_instMulAction, #[`Subgroup, `MulAction, `Group],
+    "noncomputable abbrev _root_.Gate2Compat.Subgroup_instMulAction.{u_1, u_2} {G : Type u_1} {α : Type u_2} [_root_.Group G] [_root_.MulAction G α] (H : _root_.Subgroup G) : _root_.MulAction H α := inferInstance"),
+  (`Gate2Compat.AlgEquiv_aut, #[`AlgEquiv.aut, `CommSemiring, `Semiring, `Algebra, `Group],
+    "noncomputable abbrev _root_.Gate2Compat.AlgEquiv_aut.{u_1, u_2} {R : Type u_1} {A₁ : Type u_2} [_root_.CommSemiring R] [_root_.Semiring A₁] [_root_.Algebra R A₁] : _root_.Group (A₁ ≃ₐ[R] A₁) := _root_.AlgEquiv.aut"),
+  (`Gate2Compat.AlgEquiv_symm, #[`AlgEquiv.symm, `CommSemiring, `Semiring, `Algebra],
+    "abbrev _root_.Gate2Compat.AlgEquiv_symm.{u_1, u_2, u_3} {R : Type u_1} {A₁ : Type u_2} {A₂ : Type u_3} [_root_.CommSemiring R] [_root_.Semiring A₁] [_root_.Semiring A₂] [_root_.Algebra R A₁] [_root_.Algebra R A₂] (e : A₁ ≃ₐ[R] A₂) : A₂ ≃ₐ[R] A₁ := _root_.AlgEquiv.symm e"),
+  (`Gate2Compat.AlgEquiv_toRingEquiv, #[`AlgEquiv.toRingEquiv, `CommSemiring, `Semiring, `Algebra],
+    "abbrev _root_.Gate2Compat.AlgEquiv_toRingEquiv.{u_1, u_2, u_3} {R : Type u_1} {A : Type u_2} {B : Type u_3} [_root_.CommSemiring R] [_root_.Semiring A] [_root_.Semiring B] [_root_.Algebra R A] [_root_.Algebra R B] (e : A ≃ₐ[R] B) : A ≃+* B := _root_.AlgEquiv.toRingEquiv e"),
+  (`Gate2Compat.AlgEquiv_toLinearMap, #[`AlgEquiv.toLinearMap, `CommSemiring, `Semiring, `Algebra, `LinearMap],
+    "abbrev _root_.Gate2Compat.AlgEquiv_toLinearMap.{u_1, u_2, u_3} {R : Type u_1} {A₁ : Type u_2} {A₂ : Type u_3} [_root_.CommSemiring R] [_root_.Semiring A₁] [_root_.Semiring A₂] [_root_.Algebra R A₁] [_root_.Algebra R A₂] (e : A₁ ≃ₐ[R] A₂) : A₁ →ₗ[R] A₂ := _root_.AlgEquiv.toLinearMap e"),
+  (`Gate2Compat.Semiring_mk, #[`Semiring.mk, `AddCommMonoid, `Monoid],
+    "abbrev _root_.Gate2Compat.Semiring_mk.{u} {α : Type u} [toAddCommMonoid : _root_.AddCommMonoid α] [toMonoid : _root_.Monoid α] (left_distrib : ∀ a b c : α, a * (b + c) = a * b + a * c) (right_distrib : ∀ a b c : α, (a + b) * c = a * c + b * c) (zero_mul : ∀ a : α, 0 * a = 0) (mul_zero : ∀ a : α, a * 0 = 0) [toNatCast : NatCast α] (natCast_zero : (Nat.cast 0 : α) = 0) (natCast_succ : ∀ n : Nat, (Nat.cast (n + 1) : α) = (Nat.cast n : α) + 1) : _root_.Semiring α := @Semiring.mk α toAddCommMonoid toMonoid zero_mul mul_zero ⟨left_distrib⟩ ⟨right_distrib⟩ toNatCast natCast_zero natCast_succ"),
+  (`Gate2Compat.NonUnitalNonAssocRing_mk, #[`NonUnitalNonAssocRing.mk, `AddCommGroup],
+    "abbrev _root_.Gate2Compat.NonUnitalNonAssocRing_mk.{u} {α : Type u} [toAddCommGroup : _root_.AddCommGroup α] [toMul : Mul α] (left_distrib : ∀ a b c : α, a * (b + c) = a * b + a * c) (right_distrib : ∀ a b c : α, (a + b) * c = a * c + b * c) (zero_mul : ∀ a : α, 0 * a = 0) (mul_zero : ∀ a : α, a * 0 = 0) : _root_.NonUnitalNonAssocRing α := @NonUnitalNonAssocRing.mk α toAddCommGroup toMul ⟨left_distrib⟩ ⟨right_distrib⟩ zero_mul mul_zero"),
+  (`Gate2Compat.RingEquiv_mapMatrix, #[`RingEquiv.mapMatrix, `Fintype, `NonAssocSemiring, `Matrix],
+    "abbrev _root_.Gate2Compat.RingEquiv_mapMatrix.{u_1, u_2, u_3} {m : Type u_1} {α : Type u_2} {β : Type u_3} [_root_.Fintype m] [DecidableEq m] [_root_.NonAssocSemiring α] [_root_.NonAssocSemiring β] (f : α ≃+* β) : _root_.Matrix m m α ≃+* _root_.Matrix m m β := _root_.RingEquiv.mapMatrix f"),
+  (`Gate2Compat.Set_Icc_instZero, #[`Set.Icc, `Semiring, `PartialOrder, `IsOrderedRing],
+    "noncomputable abbrev _root_.Gate2Compat.Set_Icc_instZero.{u} {R : Type u} [_root_.Semiring R] [_root_.PartialOrder R] [_root_.IsOrderedRing R] : Zero (_root_.Set.Icc (0 : R) (1 : R)) := inferInstance"),
+  (`Gate2Compat.Set_Icc_instOne, #[`Set.Icc, `Semiring, `PartialOrder, `IsOrderedRing],
+    "noncomputable abbrev _root_.Gate2Compat.Set_Icc_instOne.{u} {R : Type u} [_root_.Semiring R] [_root_.PartialOrder R] [_root_.IsOrderedRing R] : One (_root_.Set.Icc (0 : R) (1 : R)) := inferInstance")
 ]
 
 elab "#gate2_install_compat" : command => do

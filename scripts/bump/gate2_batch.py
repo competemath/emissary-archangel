@@ -89,6 +89,26 @@ def gate2bRenameCi (own : NameSet) (ci : ConstantInfo) : ConstantInfo :=
   | .opaqueInfo i => .opaqueInfo { i with name := rn i.name, type := ren i.type, value := ren i.value, all := i.all.map rn }
   | other => other
 
+def gate2bBuildCopies (env : Environment) (all closure : Std.HashMap Name ConstantInfo) : NameSet × Std.HashMap Name ConstantInfo := Id.run do
+  let mut own : NameSet := {}
+  for (n, ci) in closure.toList do
+    if gate2bRenamable ci then own := own.insert n
+  let mut copies : Std.HashMap Name ConstantInfo := {}
+  for (n, ci) in closure.toList do
+    if own.contains n then
+      copies := copies.insert (gate2bCopyName n) (gate2bRenameCi own ci)
+    else if (env.find? n).isNone then
+      copies := copies.insert n (gate2bRenameCi own ci)
+      if let .inductInfo iv := ci then
+        for mem in iv.all do
+          if let some mci := all[mem]? then
+            copies := copies.insert mem (gate2bRenameCi own mci)
+            if let .inductInfo miv := mci then
+              for ctor in miv.ctors do
+                if let some cci := all[ctor]? then
+                  copies := copies.insert ctor (gate2bRenameCi own cci)
+  return (own, copies)
+
 /-- Does the library definition `c` mean in this environment what it meant in the original (`all`, the committed export)?
 Identical type and value: yes. Otherwise the KERNEL decides: the original definition and the original library definitions
 it is built from are replayed under copy names beside the native ones (the original's theorems as statement-only axioms:
@@ -107,12 +127,7 @@ def gate2bSameDefCore (all : Std.HashMap Name ConstantInfo) (oldC c : Name) : Co
     | _, _ => false
   if (inst oldCi.type).eqv (canonPrivate (stripMData newCi.type)) && sameValue then return (true, "identical")
   let closure := statementReach all [oldC]
-  let mut own : NameSet := {}
-  for (n, ci) in closure.toList do
-    if (env.find? n).isSome && gate2bRenamable ci then own := own.insert n
-  let mut copies : Std.HashMap Name ConstantInfo := {}
-  for (n, ci) in closure.toList do
-    if own.contains n then copies := copies.insert (gate2bCopyName n) (gate2bRenameCi own ci)
+  let (own, copies) := gate2bBuildCopies env all closure
   withoutModifyingEnv do
     try
       liftCoreM (TengokuImport.replayIntoCoreEnv copies)
@@ -173,12 +188,7 @@ def gate2bSameInductCore (all : Std.HashMap Name ConstantInfo) (c : Name) : Comm
       | _, _ => return (false, s!"missing constructor {ctor}")
   if allEqv then return (true, "identical")
   let closure := statementReach all seeds
-  let mut own : NameSet := {}
-  for (n, ci) in closure.toList do
-    if (env.find? n).isSome && gate2bRenamable ci then own := own.insert n
-  let mut copies : Std.HashMap Name ConstantInfo := {}
-  for (n, ci) in closure.toList do
-    if own.contains n then copies := copies.insert (gate2bCopyName n) (gate2bRenameCi own ci)
+  let (own, copies) := gate2bBuildCopies env all closure
   withoutModifyingEnv do
     try
       liftCoreM (TengokuImport.replayIntoCoreEnv copies)
@@ -265,8 +275,28 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
       if !extra.isEmpty then
         logInfo m!"GATE2B_FAIL old={oldN} new={newN} reason=nonstandard_axiom axioms={extra.toList}"
         return
-      let closure := statementReach all [oldN]
-      let delta := closure.filter (fun m _ => (env.find? m).isNone)
+      -- Stop descending into `.value` of declarations that already exist natively in `env` (`m != oldN` and `(env.find? m).isSome`):
+      -- native definitions are verified separately by `gate2bSameDef` inside their own isolated `_gate2old` closure, so dead internal
+      -- auxiliary proof lemmas (`foo._proof_2`, `_match_1`) inside an old definition's body are not spuriously dragged into `delta`.
+      let mut delta : Std.HashMap Name ConstantInfo := {}
+      let mut visited : NameSet := {oldN}
+      let mut stack : List Name := oldCi.type.getUsedConstants.toList
+      while !stack.isEmpty do
+        match stack with
+        | [] => break
+        | m :: rest =>
+          stack := rest
+          if visited.contains m then continue
+          visited := visited.insert m
+          if (env.find? m).isSome then continue
+          if let some ci := all[m]? then
+            let (ci', deps) := match ci with
+              | .thmInfo t =>
+                (ConstantInfo.axiomInfo { toConstantVal := t.toConstantVal, isUnsafe := false },
+                 t.type.getUsedConstants.toList)
+              | other => (other, other.getUsedConstantsAsSet.toList)
+            delta := delta.insert m ci'
+            stack := (deps.filter (fun d => !visited.contains d)) ++ stack
       -- the boundary: natives that a replayed declaration, or the original's own statement, mentions
       let mut boundary : NameSet := {}
       for (_, ci) in delta.toList do

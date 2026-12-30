@@ -42,6 +42,16 @@ applied only at `Expr.const` construction (`handleExpr`) so hierarchical child n
 def constRenameTable : Std.HashMap Name Name :=
   Std.HashMap.ofList [
     (`AlgEquiv, `Gate2Compat.AlgEquiv),
+    (`AlgEquiv.aut, `Gate2Compat.AlgEquiv_aut),
+    (`AlgEquiv.symm, `Gate2Compat.AlgEquiv_symm),
+    (`AlgEquiv.toRingEquiv, `Gate2Compat.AlgEquiv_toRingEquiv),
+    (`AlgEquiv.toLinearMap, `Gate2Compat.AlgEquiv_toLinearMap),
+    (`Subgroup.instMulAction, `Gate2Compat.Subgroup_instMulAction),
+    (`Semiring.mk, `Gate2Compat.Semiring_mk),
+    (`NonUnitalNonAssocRing.mk, `Gate2Compat.NonUnitalNonAssocRing_mk),
+    (`RingEquiv.mapMatrix, `Gate2Compat.RingEquiv_mapMatrix),
+    (`Set.Icc.instZero, `Gate2Compat.Set_Icc_instZero),
+    (`Set.Icc.instOne, `Gate2Compat.Set_Icc_instOne),
     (`KaehlerDifferential.map, `Gate2Compat.KaehlerDifferential_map),
     (`FractionalIdeal.spanSingleton, `Gate2Compat.FractionalIdeal_spanSingleton),
     (`Ideal.map, `Gate2Compat.Ideal_map),

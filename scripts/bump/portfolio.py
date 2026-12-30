@@ -173,13 +173,34 @@ def indent_of(s: str) -> int:
     return len(s) - len(s.lstrip())
 
 
-def local_edit(lines: list[str], line: int, col: int, msg: str, tactics: list[str]) -> bool:
+def _block_is_tactic_theorem(lines: list[str], block: tuple[int, int] | None, err_line: int) -> bool:
+    """True when `block` is a `theorem`/`lemma` whose top-level `:=` precedes `err_line` and enters tactic mode (`by`)."""
+    if block is None:
+        return True
+    s, e = block
+    text = "\n".join(lines[s - 1 : e])
+    m = re.search(r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec)[ \t]+)*(theorem|lemma)[ \t]+", text, re.M)
+    if not m:
+        return False
+    he = header_end(text, m.start())
+    if he < 0:
+        return False
+    he_line = s + text[:he].count("\n")
+    if err_line < he_line:
+        return False
+    body = text[he + 2 :].lstrip()
+    return bool(re.match(r"by(?![\w'])", body))
+
+
+def local_edit(lines: list[str], line: int, col: int, msg: str, tactics: list[str], block: tuple[int, int] | None = None) -> bool:
     """Keep what worked, replace what did not, at the place Lean reports:
       `unsolved goals` at a `by` that ends its line, or at a `·` bullet: the block ran, goals are left: close them at the block's end;
       any other proof error at a whole-line tactic: that tactic and the rest of ITS block become the portfolio.
     False when the error is anywhere else (the caller then rewrites the whole proof)."""
     i = line - 1
     if i >= len(lines):
+        return False
+    if not _block_is_tactic_theorem(lines, block, line):
         return False
     text = lines[i]
     rest = text[col:]
@@ -303,7 +324,7 @@ def apply(a: argparse.Namespace) -> None:
             trial = list(lines)
             ok = True
             for line, col, msg in sorted(es, reverse=True):
-                if not local_edit(trial, line, col, msg, tactics):
+                if not local_edit(trial, line, col, msg, tactics, block=b):
                     ok = False
                     break
             if ok:

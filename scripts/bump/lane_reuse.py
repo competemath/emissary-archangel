@@ -71,6 +71,7 @@ def earlier_of(lane: dict | None, plan_log: str) -> str:
 
 
 LANE_WORKFLOWS = {".github/workflows/bump-sharded.yml": "bump-sharded", ".github/workflows/bump-waves.yml": "bump-waves"}
+EVO_SUFFIX_RE = r"(?: \[evolution(?:/v4\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?)?\])?"
 
 
 def untrusted(info: dict, repo: str, key: str) -> str:
@@ -79,7 +80,9 @@ def untrusted(info: dict, repo: str, key: str) -> str:
     title = LANE_WORKFLOWS.get(info.get("path", ""))
     if not title:
         return f"it is not a run of {' or '.join(sorted(LANE_WORKFLOWS))} ({info.get('path')!r})"
-    if info.get("display_title") not in (f"{title} {key}", f"{title} {key} (from tree)"):
+    dtitle = str(info.get("display_title") or "")
+    title_pat = rf"^{re.escape(title)} {re.escape(key)}(?: \(from tree\))?{EVO_SUFFIX_RE}$"
+    if not re.fullmatch(title_pat, dtitle):
         return f"it is not a {title} run of {key} ({info.get('display_title')!r})"
     if info.get("head_repo") != repo:
         return f"it ran on {info.get('head_repo')!r}, not {repo}"

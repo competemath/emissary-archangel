@@ -35,7 +35,25 @@ from pathlib import Path
 # log instead of running `lake build --no-build` (which replays only warnings Lake itself built; the tolerant build is not Lake's)
 DEPRECATED_AT = re.compile(r"^warning: (?:\./)*(\S+?\.lean):(\d+):(\d+): .*?`([^`]+)` has been deprecated.*?[Uu]se `([^`]+)` instead")
 UNKNOWN_IDENT_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): .*?[Uu]nknown (?:constant|identifier) `([^`]+)`")
+INVALID_FIELD_AT = re.compile(
+    r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid field `([^`]+)`: The environment does not contain `([^`]+)`"
+)
 UNHANDLED_ZERO_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid alternative name `zero`: There are no unhandled alternatives")
+DFUNLIKE_NAMED_F_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid argument name `f` for function `DFunLike\.coe`")
+NONCOMPUTABLE_ERR_AT = re.compile(
+    r"^error: (?:\./)*(.+?\.lean):(\d+):\d+: failed to compile definition, consider marking it as 'noncomputable'"
+)
+HEARTBEAT_TIMEOUT_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):\d+: \(deterministic\) timeout at .*?maximum number of heartbeats")
+RECDEPTH_TIMEOUT_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):\d+: maximum recursion depth has been reached")
+DEFEQ_COMPAT_ERR_AT = re.compile(
+    r"^error: (?:\./)*(.+?\.lean):(\d+):\d+: (?:Application type mismatch|Type mismatch|typeclass instance problem is stuck|"
+    r"failed to synthesize|Not a definitional equality|Tactic `rewrite` failed)"
+)
+TOP_DECL_BLOCK_RE = re.compile(
+    r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec|public|scoped|local)[ \t]+)*"
+    r"(?:theorem|lemma|def|abbrev|instance)\b",
+    re.M,
+)
 BAD_IMPORT = re.compile(r"error: (\S+\.lean): bad import '([^']+)'")
 UNKNOWN = re.compile(r"error: (\S+\.lean):\d+:\d+: .*?[Uu]nknown (?:identifier|constant|namespace)")
 IMPORT_LINE = re.compile(r"^(?P<pre>\s*(?:(?:public|private|meta)\s+)*import\s+)(?P<mod>[\w.«»]+)\s*$")
@@ -125,19 +143,31 @@ def fix_expired_deprecations(lib: Path, log: str, table_path: Path = EXPIRED_DEP
     by_file: dict[Path, list[tuple[int, int, str, str]]] = {}
     for ln in log.splitlines():
         m = UNKNOWN_IDENT_AT.match(ln)
-        if not m:
+        if m:
+            safe_path = _safe_lib_file(lib, m.group(1))
+            if safe_path is None:
+                continue
+            unk = m.group(4)
+            if unk in qual:
+                old_n, new_n = unk, qual[unk]
+            elif unk in short:
+                old_n, new_n = unk, short[unk]
+            else:
+                continue
+            by_file.setdefault(safe_path, []).append((int(m.group(2)), int(m.group(3)), old_n, new_n))
             continue
-        safe_path = _safe_lib_file(lib, m.group(1))
-        if safe_path is None:
-            continue
-        unk = m.group(4)
-        if unk in qual:
-            old_n, new_n = unk, qual[unk]
-        elif unk in short:
-            old_n, new_n = unk, short[unk]
-        else:
-            continue
-        by_file.setdefault(safe_path, []).append((int(m.group(2)), int(m.group(3)), old_n, new_n))
+        mf = INVALID_FIELD_AT.match(ln)
+        if mf:
+            safe_path = _safe_lib_file(lib, mf.group(1))
+            if safe_path is None:
+                continue
+            field_short, full_n = mf.group(4), mf.group(5)
+            target_n = qual.get(full_n)
+            if target_n and "." in full_n and "." in target_n:
+                old_pfx, _ = full_n.rsplit(".", 1)
+                new_pfx, new_field = target_n.rsplit(".", 1)
+                if old_pfx == new_pfx and new_field != field_short:
+                    by_file.setdefault(safe_path, []).append((int(mf.group(2)), int(mf.group(3)), field_short, new_field))
     total = files = 0
     ident_tail = re.compile(r"[\w']")
     for path, items in sorted(by_file.items()):
@@ -241,6 +271,140 @@ def fix_unhandled_zero_alternatives(lib: Path, log: str) -> tuple[int, int]:
     return total, files
 
 
+def fix_dfunlike_named_f(lib: Path, log: str) -> tuple[int, int]:
+    """Strip `(f := ...)` -> `(...)` at exact positions where Lean >= v4.36 reports `Invalid argument name 'f' for function 'DFunLike.coe'`."""
+    by_file: dict[Path, set[tuple[int, int]]] = {}
+    for ln in log.splitlines():
+        m = DFUNLIKE_NAMED_F_AT.match(ln)
+        if m:
+            safe_path = _safe_lib_file(lib, m.group(1))
+            if safe_path is not None:
+                by_file.setdefault(safe_path, set()).add((int(m.group(2)), int(m.group(3))))
+    total = files = 0
+    named_f_re = re.compile(r"\bf[ \t]*:=[ \t]*")
+    for path, locs in sorted(by_file.items()):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        changed = False
+        for line_no, col in sorted(locs, reverse=True):
+            idx = line_no - 1
+            if idx < 0 or idx >= len(lines):
+                continue
+            txt = lines[idx]
+            win_start = max(0, col - 4)
+            m_f = named_f_re.search(txt, win_start, min(len(txt), col + 16))
+            if m_f and m_f.start() > 0 and txt[m_f.start() - 1] in "(, \t":
+                lines[idx] = txt[: m_f.start()] + txt[m_f.end() :]
+                changed = True
+                total += 1
+        if changed:
+            path.write_text("".join(lines), encoding="utf-8")
+            files += 1
+    return total, files
+
+
+def fix_declaration_options(lib: Path, log: str, include_defeq_compat: bool = False, skip_paths: set[Path] | None = None) -> tuple[int, int]:
+    """Prepend whitelisted `set_option ... in` directives to top-level declarations hitting v4.38 heartbeat or transparency regressions."""
+    import portfolio as _pf
+
+    skip = skip_paths or set()
+    hb_by_file: dict[Path, set[int]] = {}
+    rd_by_file: dict[Path, set[int]] = {}
+    nc_by_file: dict[Path, set[int]] = {}
+    de_by_file: dict[Path, set[int]] = {}
+    for ln in log.splitlines():
+        m_hb = HEARTBEAT_TIMEOUT_AT.match(ln)
+        if m_hb:
+            sp = _safe_lib_file(lib, m_hb.group(1))
+            if sp is not None and sp not in skip:
+                hb_by_file.setdefault(sp, set()).add(int(m_hb.group(2)))
+            continue
+        m_rd = RECDEPTH_TIMEOUT_AT.match(ln)
+        if m_rd:
+            sp = _safe_lib_file(lib, m_rd.group(1))
+            if sp is not None and sp not in skip:
+                rd_by_file.setdefault(sp, set()).add(int(m_rd.group(2)))
+            continue
+        m_nc = NONCOMPUTABLE_ERR_AT.match(ln)
+        if m_nc:
+            sp = _safe_lib_file(lib, m_nc.group(1))
+            if sp is not None and sp not in skip:
+                nc_by_file.setdefault(sp, set()).add(int(m_nc.group(2)))
+            continue
+        if include_defeq_compat:
+            m_de = DEFEQ_COMPAT_ERR_AT.match(ln)
+            if m_de:
+                sp = _safe_lib_file(lib, m_de.group(1))
+                if sp is not None and sp not in skip:
+                    de_by_file.setdefault(sp, set()).add(int(m_de.group(2)))
+    all_paths = sorted(set(hb_by_file) | set(rd_by_file) | set(nc_by_file) | set(de_by_file))
+    total = files = 0
+    nc_decl_kw = re.compile(
+        r"^([ \t]*(?:@\[[^\]]*\][ \t]*)*)((?:(?:private|protected|nonrec|public|scoped|local)[ \t]+)*)(def|abbrev|instance)\b",
+        re.M,
+    )
+    for path in all_paths:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        lines = raw.split("\n")
+        if lines and lines[-1] == "":
+            lines = lines[:-1]
+            had_trailing_nl = True
+        else:
+            had_trailing_nl = False
+        plain = [ln.rstrip("\r") for ln in lines]
+        bl = _pf.blocks(plain)
+        edits_by_block: dict[tuple[int, int], list[str]] = {}
+        nc_blocks: set[tuple[int, int]] = set()
+        for err_ln in hb_by_file.get(path, ()):
+            b = next((b for b in bl if b[0] <= err_ln <= b[1]), None)
+            if b is not None:
+                edits_by_block.setdefault(b, []).extend(
+                    ["set_option maxHeartbeats 1600000 in", "set_option synthInstance.maxHeartbeats 1600000 in"]
+                )
+        for err_ln in rd_by_file.get(path, ()):
+            b = next((b for b in bl if b[0] <= err_ln <= b[1]), None)
+            if b is not None:
+                edits_by_block.setdefault(b, []).append("set_option maxRecDepth 32768 in")
+        for err_ln in nc_by_file.get(path, ()):
+            b = next((b for b in bl if b[0] <= err_ln <= b[1]), None)
+            if b is not None:
+                nc_blocks.add(b)
+        for err_ln in de_by_file.get(path, ()):
+            b = next((b for b in bl if b[0] <= err_ln <= b[1]), None)
+            if b is not None:
+                edits_by_block.setdefault(b, []).append("set_option backward.isDefEq.respectTransparency false in")
+        changed = False
+        for b in sorted(set(edits_by_block) | nc_blocks, reverse=True):
+            s, e = b
+            b_txt = "\n".join(plain[s - 1 : e])
+            if not TOP_DECL_BLOCK_RE.search(b_txt):
+                continue
+            if b in nc_blocks and "noncomputable" not in b_txt:
+                for rel_i in range(s - 1, e):
+                    new_ln, cnt = nc_decl_kw.subn(r"\1noncomputable \2\3", plain[rel_i], count=1)
+                    if cnt:
+                        plain[rel_i] = new_ln
+                        changed = True
+                        total += 1
+                        break
+            if b in edits_by_block:
+                ctx_above = "\n".join(plain[max(0, s - 6) : min(len(plain), s + 3)])
+                to_add: list[str] = []
+                for opt_line in edits_by_block[b]:
+                    opt_key = opt_line.split()[1]
+                    if opt_key not in ctx_above and opt_line not in to_add:
+                        to_add.append(opt_line)
+                if to_add:
+                    plain[s - 1 : s - 1] = to_add
+                    changed = True
+                    total += len(to_add)
+        if changed:
+            out_txt = eol.join(plain) + (eol if had_trailing_nl else "")
+            path.write_text(out_txt, encoding="utf-8")
+            files += 1
+    return total, files
+
+
 UMBRELLA_ROOTS = ("Mathlib", "Batteries", "Aesop", "Qq", "ProofWidgets", "Plausible", "LeanSearchClient", "ImportGraph")
 UMBRELLA_IMPORTS = ["Mathlib", "Batteries", "Aesop", "Qq", "ProofWidgets"]
 
@@ -323,7 +487,9 @@ def repair(a: argparse.Namespace) -> None:
         "fell_back_to_all": 0,
         "deprecations_fixed": 0,
         "expired_deprecations_fixed": 0,
+        "dfunlike_named_f_fixed": 0,
         "unhandled_zero_alts_fixed": 0,
+        "decl_options_added": 0,
         "files_changed": [],
     }
 
@@ -337,10 +503,23 @@ def repair(a: argparse.Namespace) -> None:
         summary["expired_deprecations_fixed"] = ne
         if nefiles:
             summary["files_changed"].append(f"({nefiles} files by fix_expired_deprecations)")
+        nf, nffiles = fix_dfunlike_named_f(lib, log)
+        summary["dfunlike_named_f_fixed"] = nf
+        if nffiles:
+            summary["files_changed"].append(f"({nffiles} files by fix_dfunlike_named_f)")
+        zero_paths = {
+            sp
+            for ln in log.splitlines()
+            if (m := UNHANDLED_ZERO_AT.match(ln)) and (sp := _safe_lib_file(lib, m.group(1))) is not None
+        }
         nz, nzfiles = fix_unhandled_zero_alternatives(lib, log)
         summary["unhandled_zero_alts_fixed"] = nz
         if nzfiles:
             summary["files_changed"].append(f"({nzfiles} files by fix_unhandled_zero_alternatives)")
+        no, nofiles = fix_declaration_options(lib, log, include_defeq_compat=(a.round >= 2), skip_paths=zero_paths if nzfiles else set())
+        summary["decl_options_added"] = no
+        if nofiles:
+            summary["files_changed"].append(f"({nofiles} files by fix_declaration_options)")
     # 1. a replacement that a later build found insufficient (the file now has unknown names) becomes `import Mathlib`
     files_with_unknown = {m.group(1) for m in UNKNOWN.finditer(log)}
     for f, repl in list(state["replaced"].items()):
@@ -385,7 +564,9 @@ def repair(a: argparse.Namespace) -> None:
         or summary["fell_back_to_all"]
         or summary["deprecations_fixed"]
         or summary["expired_deprecations_fixed"]
+        or summary["dfunlike_named_f_fixed"]
         or summary["unhandled_zero_alts_fixed"]
+        or summary["decl_options_added"]
     )
     Path(a.out).write_text(json.dumps(summary, indent=1))
     print(json.dumps({k: v for k, v in summary.items() if k != "files_changed"}))
