@@ -1,0 +1,148 @@
+name: evolution-raze
+run-name: evolution-raze ${{ inputs.base_branch }} ${{ inputs.id_prefix }}
+# Opens verified, conflict-free whole-library `raze` PRs on `evolution` (or `evolution/v4.XX.Y(-rcN)`)
+# as the `tengoku-intake` GitHub App so stale/partial pre-upgrade bundles on `evolution` can be
+# cleanly razed (with CODEOWNER review on `/data/raze/`) and re-intaken at the current frozen factory commit.
+# Strictly refuses `main` and every non-evolution branch.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target repository (competemath/tengoku or competemath/tengoku-sandbox)"
+        required: true
+        default: "competemath/tengoku"
+        type: choice
+        options: ["competemath/tengoku", "competemath/tengoku-sandbox"]
+      base_branch:
+        description: "Protected evolution branch (evolution or evolution/v4.XX.Y(-rcN); main is strictly refused)"
+        required: true
+        default: "evolution"
+        type: string
+      keys:
+        description: "Space/comma-separated library keys to raze (empty = next conflict-free wave of present libraries)"
+        required: false
+        default: ""
+        type: string
+      id_prefix:
+        description: "Marker ID prefix under data/raze/<id_prefix>-<key>.json"
+        required: true
+        default: "evo-v4.38.0-rc2-refresh"
+        type: string
+      dry_run:
+        description: "Verify commits and local gates without pushing or opening PRs"
+        required: true
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+
+permissions: {}
+
+concurrency:
+  group: evolution-raze-${{ inputs.target }}-${{ inputs.base_branch }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  raze:
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ inputs.target }}
+      BASE_BRANCH: ${{ inputs.base_branch }}
+      KEYS: ${{ inputs.keys || '' }}
+      ID_PREFIX: ${{ inputs.id_prefix }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Validate evolution-only target and inputs
+        run: |
+          case "$TARGET" in
+            competemath/tengoku|competemath/tengoku-sandbox) echo "REPO_NAME=${TARGET#*/}" >> "$GITHUB_ENV" ;;
+            *) echo "::error::invalid target: $TARGET"; exit 1 ;;
+          esac
+          if [ "$BASE_BRANCH" != "evolution" ]; then
+            [[ "$BASE_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::evolution-raze refuses non-evolution base_branch: $BASE_BRANCH"; exit 1; }
+          fi
+          [[ "$ID_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$ ]] || { echo "::error::invalid id_prefix: $ID_PREFIX"; exit 1; }
+          [ -z "$KEYS" ] || [[ "$KEYS" =~ ^[a-z0-9_,\ -]+$ ]] || { echo "::error::invalid keys: $KEYS"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          filter: blob:none
+          sparse-checkout: scripts/evolution
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.INTAKE_APP_ID }}
+          private-key: ${{ secrets.INTAKE_APP_KEY }}
+          owner: competemath
+          repositories: ${{ env.REPO_NAME }}
+      - name: Plan, verify against Tengoku gates + cumulative 3-way merge, and open raze PR wave
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          bot_id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          export GIT_AUTHOR_NAME="${APP_SLUG}[bot]"
+          export GIT_AUTHOR_EMAIL="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+
+          git clone -q --filter=blob:none --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/$TARGET" tengoku
+          git -C tengoku sparse-checkout set --no-cone "/scripts/" "/schemas/" "/Tengoku/" "!/Tengoku/Seed/" "/data/intake/" "/data/raze/"
+          git -C tengoku fetch -q origin "$BASE_BRANCH"
+          git -C tengoku checkout -q "origin/$BASE_BRANCH"
+          base_sha=$(git -C tengoku rev-parse HEAD)
+
+          python3 scripts/evolution/raze_open.py plan \
+            --tree tengoku \
+            --base-branch "$BASE_BRANCH" \
+            --keys "$KEYS" \
+            --id-prefix "$ID_PREFIX" \
+            --out raze-plan.json
+
+          running_sha="$base_sha"
+          opened=0
+          while IFS=$'\t' read -r lib ns branch marker_path title; do
+            [ -n "$lib" ] || continue
+            git -C tengoku checkout -q -B "$branch" "$base_sha"
+            git -C tengoku rm --sparse -q -rf -- "Tengoku/${ns}.lean" "Tengoku/${ns}" "data/intake/${lib}"
+            python3 scripts/evolution/raze_open.py apply-files --tree tengoku --plan raze-plan.json --library "$lib"
+            git -C tengoku add --sparse "Tengoku/All.lean" "$marker_path"
+            git -C tengoku commit -q -s -m "$title"
+            head_sha=$(git -C tengoku rev-parse HEAD)
+
+            if ! merged_tree=$(git -C tengoku merge-tree --write-tree "$running_sha" "$head_sha" 2>/dev/null); then
+              echo "DEFER $lib to next raze wave (adjacent Tengoku/All.lean 3-way merge hunk)"
+              continue
+            fi
+            merged_tree=$(printf '%s\n' "$merged_tree" | head -n 1)
+
+            python3 tengoku/scripts/ci/classify.py "$base_sha" "$head_sha" >/dev/null
+            python3 tengoku/scripts/ci/raze_check.py "$base_sha" "$head_sha" >/dev/null
+            python3 tengoku/scripts/ci/credits.py "$base_sha" "$head_sha" --raze >/dev/null
+            python3 tengoku/scripts/ci/dco.py "$base_sha" "$head_sha" >/dev/null
+
+            sim_merge=$(git -C tengoku commit-tree "$merged_tree" -p "$running_sha" -p "$head_sha" -m "sim merge $lib")
+            python3 tengoku/scripts/ci/raze_check.py "$running_sha" "$sim_merge" >/dev/null
+            running_sha="$sim_merge"
+
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "DRY-VERIFIED $lib ($branch @ ${head_sha:0:10})"
+              opened=$((opened + 1))
+              continue
+            fi
+
+            git -C tengoku push -q -f origin "$head_sha:refs/heads/$branch"
+            pr_url=$(gh pr create -R "$TARGET" --base "$BASE_BRANCH" --head "$branch" --title "$title" \
+              --body "Whole-library raze of \`$lib\` on \`$BASE_BRANCH\` so it re-intakes cleanly from the current frozen factory commit with full theorem preservation and tool-equivalent SLSA provenance.")
+            echo "OPENED $lib: $pr_url"
+            opened=$((opened + 1))
+          done < <(python3 -c 'import json; d=json.load(open("raze-plan.json")); print("\n".join(f"{c[\"library\"]}\t{c[\"namespace\"]}\t{c[\"branch\"]}\t{c[\"marker_path\"]}\t{c[\"title\"]}" for c in d["candidates"]))')
+
+          echo "Total raze PRs processed in this wave: $opened"

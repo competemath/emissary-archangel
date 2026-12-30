@@ -267,18 +267,37 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     permissions: { contents: read, actions: read }  # actions: read = the shard artifacts of an earlier run (recut)
-    env: { KEY: "${{ inputs.key }}", TOOLCHAIN: "${{ inputs.toolchain }}", DROP: "${{ inputs.drop }}", SCOPE: "${{ inputs.scope }}", VERIFY: "${{ inputs.verify }}", VERIFY_MODES: "${{ inputs.verify_modes }}", DUPS: "${{ inputs.dups }}", TENGOKU_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}", TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}", IMPORTS: "${{ inputs.imports }}" }
+    env: { KEY: "${{ inputs.key }}", TOOLCHAIN: "${{ inputs.toolchain }}", DROP: "${{ inputs.drop }}", SCOPE: "${{ inputs.scope }}", VERIFY: "${{ inputs.verify }}", VERIFY_MODES: "${{ inputs.verify_modes }}", DUPS: "${{ inputs.dups }}", IMPORTS: "${{ inputs.imports }}" }
     outputs:
       modes: ${{ steps.draft.outputs.modes }}
       swap_gb: ${{ steps.built.outputs.swap_gb }}
-      target_repo: ${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}
-      target_branch: ${{ needs.plan.outputs.target_branch || 'main' }}
+      target_repo: ${{ steps.target_cfg.outputs.target_repo }}
+      target_branch: ${{ steps.target_cfg.outputs.target_branch }}
     steps:
       - name: This repository (scripts, the library's setup)
         run: |
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
           git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
           git -C emissary checkout -q "$GITHUB_SHA"
+      - name: Resolve target repository and branch (including recut_from when plan is skipped)
+        id: target_cfg
+        env:
+          HEAVY: "${{ inputs.heavy }}"
+          PLAN_BRANCH: "${{ needs.plan.outputs.target_branch }}"
+          PLAN_REPO: "${{ needs.plan.outputs.target_repo }}"
+          TENGOKU_REF: "${{ inputs.tengoku_ref }}"
+        run: |
+          out=$(python3 emissary/scripts/bump/plan_inputs.py heavy "$HEAVY") || { echo "$out"; exit 1; }
+          tb=$(printf '%s\n' "$out" | awk -F= '$1=="target_branch"{print $2}')
+          tr=$(printf '%s\n' "$out" | awk -F= '$1=="target_repo"{print $2}')
+          tb="${PLAN_BRANCH:-${tb:-}}"
+          if [ -z "$tb" ] && { [ "$TENGOKU_REF" = "evolution" ] || [[ "$TENGOKU_REF" == evolution/* ]]; }; then tb="$TENGOKU_REF"; fi
+          tb="${tb:-main}"
+          tr="${PLAN_REPO:-${tr:-competemath/tengoku}}"
+          echo "target_branch=$tb" >> "$GITHUB_OUTPUT"
+          echo "target_repo=$tr" >> "$GITHUB_OUTPUT"
+          echo "TENGOKU_REPO=$tr" >> "$GITHUB_ENV"
+          echo "TARGET_BRANCH=$tb" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { pattern: "shard-${{ inputs.key }}-*", path: shards, run-id: "${{ inputs.recut_from || github.run_id }}", github-token: "${{ github.token }}" }
       # a lane run that judged a shard again (bump-waves.yml regate) holds its new pack as regate-KEY-N: it takes the shard pack's place (fill_from.py promote)
@@ -907,7 +926,7 @@ jobs:
   # a rehearsal of this workflow elsewhere (the sandbox campaign) must never open pull requests in the tree.
   open:
     needs: [finish]
-    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && !contains(inputs.heavy, 'target_branch=evolution') && !contains(inputs.heavy, 'target_repo=competemath/tengoku-sandbox') && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && !contains(inputs.heavy, 'target_branch=evolution') && inputs.tengoku_ref != 'evolution' && !startsWith(inputs.tengoku_ref, 'evolution/') && !contains(inputs.heavy, 'target_repo=competemath/tengoku-sandbox') && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: { actions: write }  # workflow_dispatch of intake-open.yml, nothing else
@@ -918,15 +937,15 @@ jobs:
           gh workflow run intake-open.yml -R "$GITHUB_REPOSITORY" --ref main -f target=competemath/tengoku -f dry_run=false
           echo "::notice::the opener was started (intake-open.yml, every library with a finished bundle): this run's pull requests open in a few minutes"
   open-evolution:
-    needs: [plan, finish]
-    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && ((needs.plan.outputs.target_branch != '' && needs.plan.outputs.target_branch != 'main') || (needs.plan.outputs.target_repo != '' && needs.plan.outputs.target_repo != 'competemath/tengoku')) && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
+    needs: [compose, finish]
+    if: ${{ !cancelled() && needs.finish.result == 'success' && inputs.parts != '' && inputs.parts != '0' && ((needs.compose.outputs.target_branch != '' && needs.compose.outputs.target_branch != 'main') || (needs.compose.outputs.target_repo != '' && needs.compose.outputs.target_repo != 'competemath/tengoku')) && github.ref == 'refs/heads/main' && github.repository == 'competemath/emissary-archangel' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: { actions: write }
     env:
       GH_TOKEN: "${{ github.token }}"
-      TARGET_BRANCH: "${{ needs.plan.outputs.target_branch || 'main' }}"
-      TARGET_REPO: "${{ needs.plan.outputs.target_repo || 'competemath/tengoku' }}"
+      TARGET_BRANCH: "${{ needs.compose.outputs.target_branch || 'main' }}"
+      TARGET_REPO: "${{ needs.compose.outputs.target_repo || 'competemath/tengoku' }}"
     steps:
       - name: Start the opener for the evolution branch
         run: |
