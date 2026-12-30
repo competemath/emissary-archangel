@@ -23,6 +23,21 @@ open Lean
 
 namespace BundleKeep
 
+/-- Split a module name (`Tengoku.Lib.«2d»` or `Lib.«1102.4662».A`) at dots outside guillemets into string components,
+so non-identifier/digit components never collapse to `Name.anonymous` under `String.toName`. -/
+def listModuleName (s : String) : Name := Id.run do
+  let mut n : Name := Name.anonymous
+  let mut part : String := ""
+  let mut quoted := false
+  for c in s.toList do
+    if c == '«' then quoted := true
+    else if c == '»' then quoted := false
+    else if c == '.' && !quoted then
+      n := Name.mkStr n part
+      part := ""
+    else part := part.push c
+  return Name.mkStr n part
+
 /-- The module a constant is in. `moduleNames` is `env.header.moduleNames`, taken once by the caller: reading `env.header` inside a loop is what made a run of this kind
 take minutes instead of seconds. -/
 def modOf (env : Environment) (moduleNames : Array Name) (n : Name) : Option Name :=
@@ -50,7 +65,7 @@ partial def tainted (env : Environment) (isOwn : Name → Bool) (memo : IO.Ref (
 def keep (env : Environment) (names libs : Array String) : CoreM (Json × Json) := do
   let hdr := env.header
   let moduleNames := hdr.moduleNames
-  let libMods : NameSet := libs.foldl (fun s x => if x == "" then s else s.insert x.toName) {}
+  let libMods : NameSet := libs.foldl (fun s x => if x == "" then s else s.insert (listModuleName x)) {}
   let isOwn (c : Name) : Bool := match modOf env moduleNames c with | some m => libMods.contains m | none => false
   let taint ← IO.mkRef (({} : Std.HashMap Name Bool))
   let mut seeds : List Name := (names.filter (· != "")).toList.map String.toName
@@ -124,7 +139,7 @@ unsafe def main (argv : List String) : IO UInt32 := do
   let names ← strings "names"
   let libs ← strings "libs"
   initSearchPath (← findSysroot)
-  let env ← importModules (imports.map fun m => { module := m.toName }) {} (trustLevel := 0) (loadExts := true)
+  let env ← importModules (imports.map fun m => { module := BundleKeep.listModuleName m }) {} (trustLevel := 0) (loadExts := true)
   let ctx : Core.Context := { fileName := "<bundle-keep>", fileMap := default, maxHeartbeats := 0 }
   let ((kept, graph), _) ← (BundleKeep.keep env names libs).toIO ctx { env }
   IO.println s!"BUNDLE_KEEP {kept.compress} BUNDLE_END"

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -232,6 +233,189 @@ def remap_header_imports_for_seed(
     return "\n".join(out)
 
 
+def _extract_manifest_commits(rows: list[dict[str, Any]]) -> set[str]:
+    commits: set[str] = set()
+    for r in rows:
+        su = str(r.get("source_url") or "")
+        m = re.search(r"/blob/([0-9a-f]{40})/", su)
+        if m:
+            commits.add(m.group(1))
+        sc = str(r.get("source_commit") or r.get("commit") or "")
+        if re.fullmatch(r"[0-9a-f]{40}", sc):
+            commits.add(sc)
+    return commits
+
+
+def _plan_library_grouped_shards(
+    imp: dict[str, list[str]],
+    weight: dict[str, int],
+    mod_to_lib: dict[str, str],
+    k: int,
+    max_targets: int = 0,
+) -> dict[str, Any]:
+    """Partition modules into `k` shards while keeping whole libraries intact wherever possible.
+
+    Only giant libraries exceeding `split_threshold` modules are split across dedicated shards via `ps.plan`;
+    all remaining libraries stay 100% single-shard (`duplication = 1.0`), avoiding cross-shard `.olean` drift
+    and cutting release export downloads by 4x.
+    """
+    all_mods = set(imp)
+    if k <= 1 or len(all_mods) <= 1:
+        return ps.plan(imp, weight, max(1, k), wanted=all_mods, max_targets=max_targets, max_closure_lines=0)
+
+    mods_by_lib: dict[str, list[str]] = defaultdict(list)
+    for m in sorted(all_mods):
+        mods_by_lib[mod_to_lib[m]].append(m)
+
+    # Connected components of libraries under cross-library imports
+    lib_adj: dict[str, set[str]] = {lib: set() for lib in mods_by_lib}
+    for m, deps in imp.items():
+        lm = mod_to_lib[m]
+        for d in deps:
+            ld = mod_to_lib.get(d)
+            if ld and ld != lm:
+                lib_adj[lm].add(ld)
+                lib_adj[ld].add(lm)
+
+    seen_libs: set[str] = set()
+    components: list[tuple[list[str], list[str], int]] = []
+    for lib in sorted(lib_adj):
+        if lib in seen_libs:
+            continue
+        comp_libs: list[str] = []
+        q = [lib]
+        seen_libs.add(lib)
+        while q:
+            cur = q.pop()
+            comp_libs.append(cur)
+            for nb in sorted(lib_adj[cur]):
+                if nb not in seen_libs:
+                    seen_libs.add(nb)
+                    q.append(nb)
+        comp_libs.sort()
+        comp_mods = [m for cl in comp_libs for m in mods_by_lib[cl]]
+        comp_lines = sum(weight[m] for m in comp_mods)
+        components.append((comp_libs, comp_mods, comp_lines))
+
+    target_mods = max(1, math.ceil(len(all_mods) / k))
+    split_threshold = max(2500, int(target_mods * 1.25))
+    if max_targets > 0:
+        split_threshold = min(split_threshold, max_targets)
+
+    giant_comps = [c for c in components if len(c[1]) > split_threshold]
+    whole_comps = [c for c in components if len(c[1]) <= split_threshold]
+
+    final_shards: list[dict[str, Any]] = []
+    deferred_all: list[str] = []
+
+    remaining_whole = len(whole_comps)
+    for _clibs, cmods, _clines in sorted(giant_comps, key=lambda c: (-c[2], -len(c[1]), c[0][0])):
+        cset = set(cmods)
+        cimp = {m: [d for d in imp[m] if d in cset] for m in cmods}
+        cweight = {m: weight[m] for m in cmods}
+        max_avail = max(1, k - len(final_shards) - (1 if remaining_whole > 0 else 0))
+        sub_k = min(max(2, round(len(cmods) / target_mods)), max_avail)
+        sub_plan = ps.plan(cimp, cweight, sub_k, wanted=cset, max_targets=max_targets, max_closure_lines=0)
+        deferred_all.extend(sub_plan.get("deferred") or [])
+        for sh in sub_plan["shards"]:
+            if sh["targets"]:
+                final_shards.append(
+                    {
+                        "shard": len(final_shards),
+                        "targets": list(sh["targets"]),
+                        "build": list(sh["build"]),
+                        "lines": int(sh["lines"]),
+                    }
+                )
+
+    if whole_comps:
+        rem_k = min(len(whole_comps), max(1, k - len(final_shards)))
+        bins_mods: list[list[str]] = [[] for _ in range(rem_k)]
+        bins_lines: list[int] = [0 for _ in range(rem_k)]
+        for _clibs, cmods, clines in sorted(whole_comps, key=lambda c: (-c[2], -len(c[1]), c[0][0])):
+            best_b = min(range(rem_k), key=lambda b: (bins_lines[b], len(bins_mods[b]), b))
+            bins_mods[best_b].extend(cmods)
+            bins_lines[best_b] += clines
+
+        for b in range(rem_k):
+            if not bins_mods[b]:
+                continue
+            bset = set(bins_mods[b])
+            bimp = {m: [d for d in imp[m] if d in bset] for m in bset}
+            bweight = {m: weight[m] for m in bset}
+            if max_targets > 0 and len(bset) > max_targets:
+                sub_k = math.ceil(len(bset) / max_targets)
+                sub_plan = ps.plan(bimp, bweight, sub_k, wanted=bset, max_targets=max_targets, max_closure_lines=0)
+                deferred_all.extend(sub_plan.get("deferred") or [])
+                for sh in sub_plan["shards"]:
+                    if sh["targets"]:
+                        final_shards.append(
+                            {
+                                "shard": len(final_shards),
+                                "targets": list(sh["targets"]),
+                                "build": list(sh["build"]),
+                                "lines": int(sh["lines"]),
+                            }
+                        )
+            else:
+                ordered = ps.topo(bimp)
+                final_shards.append(
+                    {
+                        "shard": len(final_shards),
+                        "targets": list(ordered),
+                        "build": list(ordered),
+                        "lines": sum(bweight.values()),
+                    }
+                )
+
+    for idx, sh in enumerate(final_shards):
+        sh["shard"] = idx
+
+    total_lines = sum(weight.values())
+    total_built = sum(sh["lines"] for sh in final_shards)
+    return {
+        "k": len(final_shards),
+        "modules": len(all_mods),
+        "lines": total_lines,
+        "total_built_lines": total_built,
+        "duplication": round(total_built / max(1, total_lines), 3),
+        "max_shard_lines": max((sh["lines"] for sh in final_shards), default=0),
+        "deferred": deferred_all,
+        "shards": final_shards,
+    }
+
+
+def _apply_dead_drop_patch_to_in_tree_lib(patch_bytes: bytes, evo_tree: Path, lib: str) -> int:
+    """Validate and apply a dead-drop unified diff to `evo_tree/Tengoku/<Ns>` with per-file rollback on mismatch."""
+    touched, errs = safe_patch.validate_patch_bytes(patch_bytes)
+    if errs:
+        return 0
+    ns = pascal(lib)
+    lib_target = evo_tree / "Tengoku" / ns
+    if not lib_target.is_dir():
+        return 0
+    per_file = safe_patch.parse_unified_diff_by_file(patch_bytes.decode("utf-8"))
+    applied = 0
+    prefix = f"Tengoku/{ns}/"
+    for rel in touched:
+        sub_rel = rel.removeprefix(prefix)
+        resolved = safe_patch._resolve_regular_file_inside(lib_target, sub_rel)
+        if resolved is None:
+            continue
+        target, real_sub_rel = resolved
+        file_patch = per_file.get(rel)
+        if not file_patch:
+            continue
+        retargeted = safe_patch._retarget_single_file_diff(file_patch, rel, f"Tengoku/{ns}/{real_sub_rel}")
+        orig_bytes = target.read_bytes()
+        ok, _msg = safe_patch._apply_single_file_diff(evo_tree.resolve(), retargeted)
+        if not ok:
+            target.write_bytes(orig_bytes)
+            continue
+        applied += 1
+    return applied
+
+
 def cmd_plan(a: argparse.Namespace) -> int:
     main_tree = Path(a.main_tree).resolve()
     evo_tree = Path(a.evo_tree).resolve()
@@ -258,10 +442,23 @@ def cmd_plan(a: argparse.Namespace) -> int:
         if rows and all(r.get("toolchain") == target_tc for r in rows):
             already_done.add(lib)
 
+    skipped_upstream_updated: set[str] = set()
+    if getattr(a, "emissary_sources", "") and Path(a.emissary_sources).is_file() and not only_keys:
+        esrc_doc = json.loads(Path(a.emissary_sources).read_text(encoding="utf-8"))
+        esrc = esrc_doc.get("sources") if isinstance(esrc_doc, dict) else None
+        if isinstance(esrc, dict):
+            for lib, rows in main_manifests.items():
+                base_commits = _extract_manifest_commits(rows)
+                ec = str((esrc.get(lib) or {}).get("commit") or "")
+                if base_commits and re.fullmatch(r"[0-9a-f]{40}", ec) and ec not in base_commits:
+                    skipped_upstream_updated.add(lib)
+
     if only_keys:
         selected_libs = sorted(set(only_keys))
     else:
-        selected_libs = sorted(lib for lib in main_manifests if lib not in already_done)
+        selected_libs = sorted(
+            lib for lib in main_manifests if lib not in already_done and lib not in skipped_upstream_updated
+        )
 
     if not selected_libs:
         raise SystemExit("in_tree_bump plan: 0 libraries selected to bump")
@@ -272,28 +469,19 @@ def cmd_plan(a: argparse.Namespace) -> int:
 
     mod_to_lib: dict[str, str] = {}
     mod_to_path: dict[str, Path] = {}
-    wanted_mods: set[str] = set()
 
     for lib in selected_libs:
         ns = pascal(lib)
         lib_dir = main_tree / "Tengoku" / ns
         if not lib_dir.is_dir():
             continue
-        manifest_mods = {
-            str(r.get("module") or "")
-            for r in main_manifests[lib]
-            if r.get("module")
-        }
         for lf in sorted(lib_dir.rglob("*.lean")):
             if not lf.is_file() or lf.name == "Deps.lean":
                 continue
             rel = lf.relative_to(main_tree)
             mod = rel_lean_to_mod(rel)
-            plain_mod = ".".join(rel.with_suffix("").parts)
             mod_to_lib[mod] = lib
             mod_to_path[mod] = lf
-            if mod in manifest_mods or plain_mod in manifest_mods:
-                wanted_mods.add(mod)
 
     # Also ensure any cross-library dependency from `selected_libs` into another `main` library is staged in `imp`
     extra_dep_libs: set[str] = set()
@@ -317,7 +505,10 @@ def cmd_plan(a: argparse.Namespace) -> int:
             mod_to_lib[mod] = lib
             mod_to_path[mod] = lf
 
+    # Every module in `Tengoku/<Ns>/` on `main` (including 0-theorem helper/definition modules) must be owned
+    # by exactly one shard's `targets` so it is built, linted, axiom-checked, and packed into `shard-pack`.
     all_mods = set(mod_to_path)
+    wanted_mods = set(all_mods)
     plain_to_mod = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in all_mods}
 
     imp: dict[str, list[str]] = {}
@@ -335,19 +526,15 @@ def cmd_plan(a: argparse.Namespace) -> int:
                     deps.append(plain_to_mod[pdep])
         imp[mod] = sorted(set(deps) - {mod})
 
-    if not wanted_mods:
-        wanted_mods = set(all_mods)
-
     k_req = int(a.shards or 0)
     k = k_req if k_req > 0 else min(24, max(1, round(sum(weight.values()) / 500_000)))
     max_targets = int(a.max_targets or 0)
-    shard_plan = ps.plan(
+    shard_plan = _plan_library_grouped_shards(
         imp,
         weight,
+        mod_to_lib,
         k,
-        wanted=wanted_mods,
         max_targets=max_targets,
-        max_closure_lines=0,
     )
 
     (out_dir / "plan.json").write_text(json.dumps(shard_plan, indent=1) + "\n", encoding="utf-8")
@@ -389,6 +576,7 @@ def cmd_plan(a: argparse.Namespace) -> int:
         "target_toolchain": target_tc,
         "selected_libraries": selected_libs,
         "already_on_evolution": sorted(already_done),
+        "skipped_upstream_updated": sorted(skipped_upstream_updated),
         "total_modules": len(all_mods),
         "wanted_modules": len(wanted_mods),
         "total_lines": sum(weight.values()),
@@ -400,6 +588,7 @@ def cmd_plan(a: argparse.Namespace) -> int:
             {
                 "selected_libraries": len(selected_libs),
                 "already_on_evolution": len(already_done),
+                "skipped_upstream_updated": sorted(skipped_upstream_updated),
                 "modules": len(all_mods),
                 "wanted_modules": len(wanted_mods),
                 "lines": sum(weight.values()),
@@ -510,10 +699,8 @@ def cmd_stage_shard(a: argparse.Namespace) -> int:
             for lib in meta["build_libraries"]:
                 pfile = patch_root / f"{lib}.patch"
                 if pfile.is_file():
-                    lib_target = evo_tree / "Tengoku" / pascal(lib)
-                    if lib_target.is_dir():
-                        patch_text = pfile.read_text(encoding="utf-8")
-                        safe_patch.apply_safe_patch(patch_text, lib_target)
+                    applied_n = _apply_dead_drop_patch_to_in_tree_lib(pfile.read_bytes(), evo_tree, lib)
+                    if applied_n > 0:
                         patched_libs.append(lib)
 
     # Link exports under `exports_out/Tengoku.<Ns>.<SubMod>.{ndjson,names.json}` and write `manifest_out`
@@ -703,6 +890,15 @@ def cmd_qualify_roots(a: argparse.Namespace) -> int:
     manifest_changed_count = 0
     for rel_posix, new_txt in sorted(changed.items()):
         if rel_posix.startswith("Tengoku/") and rel_posix.endswith(".lean"):
+            # Place `roots_tree.qualify`'s inline `namespace ... end ... open ... ` header on its own line
+            # before rebuilding (`qroots`) so `records.Module` never sees `namespace` on a declaration's first line.
+            new_txt = re.sub(
+                r"^(namespace Tengoku\.[A-Za-z0-9_]+ end Tengoku\.[A-Za-z0-9_]+ open Tengoku\.[A-Za-z0-9_]+)[ \t]+(?=\S)",
+                r"\1\n",
+                new_txt,
+                count=1,
+                flags=re.MULTILINE,
+            )
             (evo_tree / rel_posix).write_text(new_txt, encoding="utf-8")
             if rel_posix in rel_to_mod:
                 edited_mods.append(rel_to_mod[rel_posix])
@@ -917,7 +1113,7 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
             continue
         st_info = tb_status.get(mod) or tb_status.get(mod.replace("\u00ab", "").replace("\u00bb", "")) or {}
         state = st_info.get("state", "missing")
-        if state in ("missing", "bad_import", "failed", " crashed"):
+        if state not in ("clean", "errors"):
             dropped[mod] = f"build state: {state}"
             continue
 
@@ -1100,8 +1296,30 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
             for brow in base_rows_by_mod.get(mod, []):
                 missing_by_lib[brow["library"]] += 1
 
+    # Compute dependency-closed intra-shard module set for post-prune rebuild (`postprune-build-modules.txt`)
+    build_list: list[str] = list(meta.get("build") or targets)
+    build_set = set(build_list)
+    plain_to_build = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in build_set}
+    needed_build: set[str] = set(surviving)
+    stack_b = list(surviving)
+    while stack_b:
+        cur_m = stack_b.pop()
+        rel_b = mod_to_rel_lean(cur_m)
+        fp_b = evo_tree / rel_b
+        if not fp_b.is_file():
+            continue
+        for raw_d in tb.header_imports(fp_b.read_text(encoding="utf-8", errors="replace")):
+            cd = raw_d if raw_d in build_set else plain_to_build.get(raw_d.replace("\u00ab", "").replace("\u00bb", ""), "")
+            if cd and cd not in dropped and cd not in needed_build:
+                needed_build.add(cd)
+                stack_b.append(cd)
+    postprune_build = [m for m in build_list if m in needed_build]
+
     (out_dir / "surviving-modules.txt").write_text(
         "\n".join(surviving) + ("\n" if surviving else ""), encoding="utf-8"
+    )
+    (out_dir / "postprune-build-modules.txt").write_text(
+        "\n".join(postprune_build) + ("\n" if postprune_build else ""), encoding="utf-8"
     )
     (out_dir / "pruned-modules.txt").write_text(
         "\n".join(pruned_surviving) + ("\n" if pruned_surviving else ""), encoding="utf-8"
@@ -1122,6 +1340,67 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
     }
     (out_dir / "shard-report.json").write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({k: v for k, v in state_doc.items() if k != "dropped_modules"}))
+    return 0
+
+
+def cmd_filter_clashes(a: argparse.Namespace) -> int:
+    """Filter modules reported by `ModuleClashes.lean` (+ their intra-shard importers) out of `surviving-modules.txt`
+    before `ModuleAxioms.lean` and `isnad.py tag` load surviving modules into a single Lean environment."""
+    evo_tree = Path(a.evo_tree).resolve()
+    pack_dir = Path(a.pack_dir).resolve()
+    clashes_path = Path(a.clashes_log)
+    if not clashes_path.is_file():
+        print(json.dumps({"clash_dropped": 0}))
+        return 0
+    clashes_txt = clashes_path.read_text(encoding="utf-8", errors="replace")
+    if "clashes:" not in clashes_txt:
+        print(json.dumps({"clash_dropped": 0}))
+        return 0
+
+    surviving = [
+        ln.strip()
+        for ln in (pack_dir / "surviving-modules.txt").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    surv_set = set(surviving)
+    if not surv_set:
+        print(json.dumps({"clash_dropped": 0}))
+        return 0
+
+    offenders = tv.clash_offenders(clashes_txt, surv_set)
+    if not offenders:
+        print(json.dumps({"clash_dropped": 0}))
+        return 0
+
+    plain_map = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in surv_set}
+    dropped_clash: dict[str, str] = {m: f"clash: {whys[0]}" for m, whys in offenders.items()}
+    changed = True
+    while changed:
+        changed = False
+        for mod in surviving:
+            if mod in dropped_clash:
+                continue
+            rel = mod_to_rel_lean(mod)
+            fp = evo_tree / rel
+            if not fp.is_file():
+                continue
+            for d in tb.header_imports(fp.read_text(encoding="utf-8", errors="replace")):
+                cd = d if d in surv_set else plain_map.get(d.replace("\u00ab", "").replace("\u00bb", ""), "")
+                if cd and cd in dropped_clash:
+                    dropped_clash[mod] = f"imports clashing module {cd}"
+                    changed = True
+                    break
+
+    kept = [m for m in surviving if m not in dropped_clash]
+    (pack_dir / "surviving-modules.txt").write_text(
+        "\n".join(kept) + ("\n" if kept else ""), encoding="utf-8"
+    )
+    rep_p = pack_dir / "shard-report.json"
+    if rep_p.is_file():
+        rep = json.loads(rep_p.read_text(encoding="utf-8"))
+        rep.setdefault("dropped_modules", {}).update(dropped_clash)
+        rep_p.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"clash_dropped": len(dropped_clash), "remaining": len(kept)}))
     return 0
 
 
@@ -1477,6 +1756,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--main-tree", required=True)
     p_plan.add_argument("--evo-tree", required=True)
+    p_plan.add_argument("--emissary-sources", default="")
     p_plan.add_argument("--shards", type=int, default=0)
     p_plan.add_argument("--max-targets", type=int, default=0)
     p_plan.add_argument("--only-keys", default="")
@@ -1529,6 +1809,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--toolchain", required=True)
     p_pack.add_argument("--out", required=True)
 
+    p_clsh = sub.add_parser("filter-clashes")
+    p_clsh.add_argument("--evo-tree", required=True)
+    p_clsh.add_argument("--pack-dir", required=True)
+    p_clsh.add_argument("--clashes-log", required=True)
+
     p_fin = sub.add_parser("finalize-shard")
     p_fin.add_argument("--evo-tree", required=True)
     p_fin.add_argument("--pack-dir", required=True)
@@ -1558,6 +1843,7 @@ def main(argv: list[str] | None = None) -> int:
         "qualify-roots": cmd_qualify_roots,
         "keep-input": cmd_keep_input,
         "pack-shard": cmd_pack_shard,
+        "filter-clashes": cmd_filter_clashes,
         "finalize-shard": cmd_finalize_shard,
         "compose-all": cmd_compose_all,
     }

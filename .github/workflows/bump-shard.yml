@@ -139,7 +139,15 @@ jobs:
           if [ "$KEY" = "__evolution_tree__" ]; then
             while IFS=$'\t' read -r elib tf bf; do
               [ -n "$elib" ] || continue
-              node scripts/fetch-exports.mjs "$elib" --modules "$tf" --names "$bf"
+              fetched=0
+              for try in 1 2 3 4; do
+                if node scripts/fetch-exports.mjs "$elib" --modules "$tf" --names "$bf"; then
+                  fetched=1; break
+                fi
+                echo "::warning::fetch-exports failed for $elib (try $try of 4); retrying in $((try * 15))s"
+                [ "$try" = 4 ] || sleep $((try * 15))
+              done
+              [ "$fetched" = 1 ] || { echo "::error::fetch-exports failed for $elib after 4 tries"; exit 1; }
             done < ../shard-cfg/fetch-exports.tsv
             exit 0
           fi
@@ -412,9 +420,13 @@ jobs:
             fin_args=()
             if [ -s ../shard-pack/surviving-modules.txt ]; then
               if [ -s ../shard-pack/pruned-modules.txt ]; then
-                python3 -c 'import subprocess, sys; subprocess.run([sys.executable, "scripts/bump/tolerant_build.py", "--lib", "../evo-tree", "--roots", sys.argv[1], "--modules", "../shard-pack/surviving-modules.txt", "--jobs", "4", "--cache", "../evo-tree/.bump-cache", "--report", "tb-postprune.json", "--log", "postprune.log"], check=True)' "$ROOTS"
+                python3 -c 'import subprocess, sys; subprocess.run([sys.executable, "scripts/bump/tolerant_build.py", "--lib", "../evo-tree", "--roots", sys.argv[1], "--modules", "../shard-pack/postprune-build-modules.txt", "--jobs", "4", "--cache", "../evo-tree/.bump-cache", "--report", "tb-postprune.json", "--log", "postprune.log"], check=True)' "$ROOTS"
                 fin_args+=(--clean-tb-report tb-postprune.json)
               fi
+              (cd "$W/../evo-tree" && timeout -k 30 15m lake env lean --run "$W/scripts/bump/ModuleClashes.lean" .lake/build/lib/lean "$W/../shard-pack/surviving-modules.txt" Tengoku > "$W/shard-clashes.log" 2>&1 || true)
+              python3 scripts/evolution/in_tree_bump.py filter-clashes --evo-tree ../evo-tree --pack-dir ../shard-pack --clashes-log shard-clashes.log
+            fi
+            if [ -s ../shard-pack/surviving-modules.txt ]; then
               (cd "$W/../evo-tree" && timeout -k 30 20m lake env lean --run "$W/scripts/bump/ModuleAxioms.lean" "$W/../shard-pack/surviving-modules.txt" > "$W/axioms.log" 2>&1)
               fin_args+=(--axioms-log axioms.log)
               (

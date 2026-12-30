@@ -74,6 +74,17 @@ def _under_roots(lib: Path, roots: list[str]) -> dict[str, Path]:
 NOT_OUR_ROOTS = frozenset({"Init", "Std", "Lean", "Lake", "Mathlib", "Batteries", "Aesop", "Qq", "ProofWidgets", "Plausible", "LeanSearchClient", "ImportGraph", "Cli"})
 
 
+def _is_in_tree_external(roots: list[str], parts: list[str]) -> bool:
+    """When building in-tree subtrees (`roots` are `Tengoku/<Ns>`), `Tengoku` itself, `Tengoku.Seed.*`, and any other `Tengoku.<OtherNs>.*`
+    outside `roots` are prebuilt tree modules on `LEAN_PATH`, not source modules of this shard."""
+    if not parts or not roots or not all(r.startswith("Tengoku/") and "/" in r for r in roots):
+        return False
+    if parts[0] != "Tengoku":
+        return False
+    allowed_ns = {r.split("/", 1)[1] for r in roots}
+    return len(parts) == 1 or parts[1] not in allowed_ns
+
+
 def module_files(lib: Path, roots: list[str], follow_imports: bool = False) -> dict[str, Path]:
     """The library's modules: every .lean file under the roots, AND (with `follow_imports`) every module of the library that those import from OUTSIDE the roots, and what those import, and so on:
     exactly the imported files, not the packages around them. flt-anthropic (6 Nov 2026): roots Theorems and Definitions, but each of its 29,511 Theorems modules imports its proof `P2M.Sol.S_...`
@@ -90,7 +101,7 @@ def module_files(lib: Path, roots: list[str], follow_imports: bool = False) -> d
             for d in header_imports(found[m].read_text(errors="replace")):
                 parts = split_mod(d)
                 key = ".".join(esc(x) for x in parts)
-                if key in found or parts[0] in NOT_OUR_ROOTS or parts[0].startswith("."):
+                if key in found or parts[0] in NOT_OUR_ROOTS or parts[0].startswith(".") or _is_in_tree_external(roots, parts):
                     continue
                 f = lib.joinpath(*parts[:-1], parts[-1] + ".lean")
                 if f.is_file():
@@ -102,6 +113,8 @@ def module_files(lib: Path, roots: list[str], follow_imports: bool = False) -> d
 
 def library_roots(lib: Path, roots: list[str]) -> list[str]:
     """The roots plus the top-level packages of the modules the roots import from the rest of the library: the names to filter built modules and prefixes by (bundle keep-input, leak scan)."""
+    if roots and all(r.startswith("Tengoku/") and "/" in r for r in roots):
+        return list(roots)
     extra: list[str] = []
     for m in module_files(lib, roots, follow_imports=True):
         top = split_mod(m)[0]
@@ -144,18 +157,19 @@ def header_imports(text: str) -> list[str]:
     return out
 
 
-def internal_missing_imports(lib: Path, mods: dict, imports: dict[str, list[str]]) -> list[tuple[str, str]]:
+def internal_missing_imports(lib: Path, mods: dict, imports: dict[str, list[str]], roots: list[str] | None = None) -> list[tuple[str, str]]:
     """(module, import) for every import that names a module the LIBRARY itself has as a file but that is not in the module set. That is never the library's fault: a root that imports another package
     of the library (flt-anthropic: `P2M.Sol.S_...` from every Theorems module) was not followed, a shard's module list was not closed under imports, or the plan left something out. Such a module used to
     be called `bad_import`, its import was dropped by the repair, its proofs became sorry and the bump looked like a library that does not compile. It is a pipeline error and must stop the run."""
     out = []
+    rts = roots or []
     for m, imps in imports.items():
         for d in imps:
             if d in mods:
                 continue
             parts = split_mod(d)
             top = parts[0]
-            if top in NOT_OUR_ROOTS or top.startswith("."):
+            if top in NOT_OUR_ROOTS or top.startswith(".") or _is_in_tree_external(rts, parts):
                 continue
             if lib.joinpath(*parts[:-1], parts[-1] + ".lean").is_file():
                 out.append((m, d))
@@ -228,7 +242,7 @@ class Builder:
         self.done = {m: threading.Event() for m in self.mods}
         self.imports = {m: header_imports(p.read_text(errors="replace")) for m, p in self.mods.items()}
         self.ext_cache: dict[str, bool] = {}
-        missing = internal_missing_imports(self.lib, self.mods, self.imports)
+        missing = internal_missing_imports(self.lib, self.mods, self.imports, self.roots)
         if missing:
             sys.exit(
                 f"pipeline error: {len(missing)} imports name modules the library has but that are not in the module set (first: {missing[:3]}): the roots, the plan or the shard's module list is not closed under the library's own imports"

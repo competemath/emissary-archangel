@@ -658,10 +658,26 @@ def qualify(entries: dict[str, dict], exports: Path, lib: Path | None) -> dict[s
 
 
 def built_modules(lib: Path, roots: list[str]) -> set[str]:
-    out = set()
-    for p in (lib / ".lake" / "build" / "lib" / "lean").rglob("*.olean"):
-        mod = ".".join(esc(x) for x in p.relative_to(lib / ".lake" / "build" / "lib" / "lean").with_suffix("").parts)
-        if any(mod == r or mod.startswith(r + ".") for r in roots):
+    out: set[str] = set()
+    lean_out = lib / ".lake" / "build" / "lib" / "lean"
+    if not lean_out.is_dir():
+        return out
+    dot_roots = [r.replace("/", ".") for r in roots if r]
+    if dot_roots and all("/" in r for r in roots if r):
+        for r in roots:
+            if not r:
+                continue
+            sub = lean_out / r
+            top_o = lean_out / f"{r}.olean"
+            if top_o.is_file():
+                out.add(".".join(esc(x) for x in top_o.relative_to(lean_out).with_suffix("").parts))
+            if sub.is_dir():
+                for p in sub.rglob("*.olean"):
+                    out.add(".".join(esc(x) for x in p.relative_to(lean_out).with_suffix("").parts))
+        return out
+    for p in lean_out.rglob("*.olean"):
+        mod = ".".join(esc(x) for x in p.relative_to(lean_out).with_suffix("").parts)
+        if any(mod == r or mod.startswith(r + ".") for r in dot_roots):
             out.add(mod)
     return out
 
@@ -701,6 +717,7 @@ def generate(a: argparse.Namespace) -> None:
     import tolerant_build as tb
 
     imports_memo: dict[str, set[str]] = {}
+    dot_roots = [r.replace("/", ".") for r in roots if r]
 
     def closure(m: str) -> set[str]:
         """m and every library module it imports, directly or not."""
@@ -710,7 +727,7 @@ def generate(a: argparse.Namespace) -> None:
             path = lib.joinpath(*parts[:-1], parts[-1] + ".lean")
             if path.exists():
                 for d in tb.header_imports(path.read_text(errors="replace")):
-                    if d.split(".")[0] in roots:
+                    if d.split(".")[0] in roots or any(d == dr or d.startswith(dr + ".") for dr in dot_roots):
                         imports_memo[m] |= closure(d)
         return imports_memo[m]
 

@@ -465,6 +465,214 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             self.assertIn("theorem use_alpha", beta_pruned)
             self.assertNotIn("broken_aux", beta_pruned)
 
+    def test_in_tree_seed_isolation_helper_modules_dead_drop_patch_and_upstream_skip(self) -> None:
+        import subprocess
+
+        import gate2_batch as gb
+        import tolerant_build as tb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_tree = root / "main-tree"
+            evo_tree = root / "evo-tree"
+            for d in (main_tree, evo_tree):
+                d.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(evo_tree), "init", "-q"], check=True)
+
+            (main_tree / "lean-toolchain").write_text("leanprover/lean4:v4.34.0-rc2\n", encoding="utf-8")
+            (evo_tree / "lean-toolchain").write_text("leanprover/lean4:v4.38.0-rc2\n", encoding="utf-8")
+            (evo_tree / "Tengoku.lean").write_text("import Tengoku.Seed.Algebra.Basic\n", encoding="utf-8")
+            (evo_tree / "Tengoku" / "Seed" / "Algebra").mkdir(parents=True)
+            (evo_tree / "Tengoku" / "Seed" / "Algebra" / "Basic.lean").write_text("def seedVal := 1\n", encoding="utf-8")
+
+            # Library 1: helper module `Util.lean` (0 theorems) + `Main.lean` (1 theorem importing `Util`)
+            (main_tree / "Tengoku" / "GammaLib" / "GammaLib").mkdir(parents=True)
+            (main_tree / "Tengoku" / "GammaLib" / "GammaLib" / "Util.lean").write_text(
+                "import Tengoku\nimport Tengoku.Seed.Algebra.Basic\ndef gammaHelper : Nat := 7\n",
+                encoding="utf-8",
+            )
+            (main_tree / "Tengoku" / "GammaLib" / "GammaLib" / "Main.lean").write_text(
+                "import Tengoku.GammaLib.GammaLib.Util\ntheorem gamma_thm : gammaHelper = 7 := by\n  old_tactic\n",
+                encoding="utf-8",
+            )
+            (main_tree / "data" / "intake" / "gamma-lib").mkdir(parents=True)
+            old_sha = "a" * 40
+            new_sha = "b" * 40
+            (main_tree / "data" / "intake" / "gamma-lib" / "manifest.jsonl").write_text(
+                json.dumps(
+                    {
+                        "name": "gamma_thm",
+                        "statement": "theorem gamma_thm : gammaHelper = 7",
+                        "module": "Tengoku.GammaLib.GammaLib.Main",
+                        "library": "gamma-lib",
+                        "source_url": f"https://github.com/example/gamma/blob/{old_sha}/GammaLib/Main.lean",
+                        "toolchain": "leanprover/lean4:v4.34.0-rc2",
+                        "via": "equal",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Library 2: `openai-math` moved upstream in `sources.json` (`old_sha -> new_sha`) -> automatically skipped!
+            (main_tree / "Tengoku" / "OpenaiMath").mkdir(parents=True)
+            (main_tree / "Tengoku" / "OpenaiMath" / "Foo.lean").write_text(
+                "import Tengoku\ntheorem oai_thm : True := trivial\n", encoding="utf-8"
+            )
+            (main_tree / "data" / "intake" / "openai-math").mkdir(parents=True)
+            (main_tree / "data" / "intake" / "openai-math" / "manifest.jsonl").write_text(
+                json.dumps(
+                    {
+                        "name": "oai_thm",
+                        "statement": "theorem oai_thm : True",
+                        "module": "Tengoku.OpenaiMath.Foo",
+                        "library": "openai-math",
+                        "source_url": f"https://github.com/openai/math/blob/{old_sha}/lean/Foo.lean",
+                        "toolchain": "leanprover/lean4:v4.34.0-rc2",
+                        "via": "equal",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            sources_p = root / "sources.json"
+            sources_p.write_text(
+                json.dumps(
+                    {
+                        "sources": {
+                            "gamma-lib": {"commit": old_sha},
+                            "openai-math": {"commit": new_sha},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            plan_dir = root / "plan"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "plan",
+                        "--main-tree",
+                        str(main_tree),
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--emissary-sources",
+                        str(sources_p),
+                        "--shards",
+                        "2",
+                        "--out",
+                        str(plan_dir),
+                    ]
+                ),
+                0,
+            )
+            tm = json.loads((plan_dir / "tree-mode.json").read_text(encoding="utf-8"))
+            self.assertEqual(tm["selected_libraries"], ["gamma-lib"])
+            self.assertEqual(tm["skipped_upstream_updated"], ["openai-math"])
+            # Both Util.lean (0 theorems) and Main.lean must be owned as targets in shard 0!
+            sh0 = json.loads((plan_dir / "tree-shard-0.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(sh0["targets"]),
+                {"Tengoku.GammaLib.GammaLib.Util", "Tengoku.GammaLib.GammaLib.Main"},
+            )
+
+            # Dead-drop patch inside git-initialized `evo_tree` retargets `GammaLib/Main.lean` -> `Tengoku/GammaLib/GammaLib/Main.lean`
+            dead_drop = root / "dead-drop"
+            pdir = dead_drop / "patches" / "v4.38.0-rc2"
+            pdir.mkdir(parents=True)
+            (pdir / "gamma-lib.patch").write_text(
+                "diff --git a/GammaLib/Main.lean b/GammaLib/Main.lean\n"
+                "--- a/GammaLib/Main.lean\n"
+                "+++ b/GammaLib/Main.lean\n"
+                "@@ -1,3 +1,3 @@\n"
+                " import Tengoku.GammaLib.GammaLib.Util\n"
+                " theorem gamma_thm : gammaHelper = 7 := by\n"
+                "-  old_tactic\n"
+                "+  rfl\n",
+                encoding="utf-8",
+            )
+            emissary_dir = root / "emissary"
+            (emissary_dir / "data" / "exports" / "gamma-lib").mkdir(parents=True)
+            self.assertEqual(
+                itb.main(
+                    [
+                        "stage-shard",
+                        "--main-tree",
+                        str(main_tree),
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--emissary",
+                        str(emissary_dir),
+                        "--shard-meta",
+                        str(plan_dir / "tree-shard-0.json"),
+                        "--dead-drop-dir",
+                        str(dead_drop),
+                        "--bump-id",
+                        "v4.38.0-rc2",
+                        "--exports-out",
+                        str(root / "exports"),
+                        "--manifest-out",
+                        str(root / "in-tree-mf.jsonl"),
+                    ]
+                ),
+                0,
+            )
+            patched_main = (evo_tree / "Tengoku" / "GammaLib" / "GammaLib" / "Main.lean").read_text(encoding="utf-8")
+            self.assertIn("rfl", patched_main)
+            self.assertNotIn("old_tactic", patched_main)
+
+            # Verify tolerant_build in-tree `Tengoku/Seed` exclusion
+            roots = ["Tengoku/GammaLib"]
+            mfiles = tb.module_files(evo_tree, roots, follow_imports=True)
+            self.assertEqual(
+                set(mfiles),
+                {"Tengoku.GammaLib.GammaLib.Util", "Tengoku.GammaLib.GammaLib.Main"},
+            )
+            self.assertEqual(tb.library_roots(evo_tree, roots), ["Tengoku/GammaLib"])
+            imps = {m: tb.header_imports(p.read_text()) for m, p in mfiles.items()}
+            self.assertEqual(tb.internal_missing_imports(evo_tree, mfiles, imps, roots), [])
+
+            # Verify gate2_batch.built_modules with `Tengoku/GammaLib` slash root
+            seed_olean = evo_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "Seed" / "Algebra" / "Basic.olean"
+            gamma_olean = evo_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "GammaLib" / "GammaLib" / "Main.olean"
+            seed_olean.parent.mkdir(parents=True, exist_ok=True)
+            gamma_olean.parent.mkdir(parents=True, exist_ok=True)
+            seed_olean.write_bytes(b"seed")
+            gamma_olean.write_bytes(b"gamma")
+            self.assertEqual(gb.built_modules(evo_tree, roots), {"Tengoku.GammaLib.GammaLib.Main"})
+
+            # Verify filter-clashes drops clashing module + its intra-shard importer
+            pack_dir = root / "pack"
+            pack_dir.mkdir()
+            (pack_dir / "surviving-modules.txt").write_text(
+                "Tengoku.GammaLib.GammaLib.Util\nTengoku.GammaLib.GammaLib.Main\n",
+                encoding="utf-8",
+            )
+            (pack_dir / "shard-report.json").write_text('{"dropped_modules": {}}\n', encoding="utf-8")
+            clashes_p = root / "clashes.log"
+            clashes_p.write_text(
+                "CLASH\tTengoku.GammaLib.GammaLib.Util\tTengoku.Seed.Algebra.Basic\t1\tseedVal\n"
+                "clashes: 1 module pair(s), 1 name(s)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                itb.main(
+                    [
+                        "filter-clashes",
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--pack-dir",
+                        str(pack_dir),
+                        "--clashes-log",
+                        str(clashes_p),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual((pack_dir / "surviving-modules.txt").read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

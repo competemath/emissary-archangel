@@ -120,6 +120,7 @@ jobs:
             python3 scripts/evolution/in_tree_bump.py plan \
               --main-tree ../main-tree \
               --evo-tree ../evo-tree \
+              --emissary-sources sources.json \
               --shards "${SHARDS:-0}" \
               --max-targets "${MAX_TARGETS:-0}" \
               --only-keys "${ONLY_MODULES:-}" \
