@@ -515,6 +515,17 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
             edits_by_file.setdefault(sp, []).append((lno, col, "mvpoly_coeff_qual"))
         elif "Unknown identifier `coeff`" in body:
             edits_by_file.setdefault(sp, []).append((lno, col, "mvpoly_coeff_short"))
+        elif any(
+            s in body
+            for s in (
+                "Unknown constant `MeasureTheory.Measure.isProbabilityMeasure_map`",
+                "Unknown identifier `MeasureTheory.Measure.isProbabilityMeasure_map`",
+                "Unknown identifier `Measure.isProbabilityMeasure_map`",
+                "Unknown constant `Measure.isProbabilityMeasure_map`",
+                "Unknown identifier `isProbabilityMeasure_map`",
+            )
+        ):
+            edits_by_file.setdefault(sp, []).append((lno, col, "prob_measure_map"))
         elif "Function expected at" in body and re.search(r"term has type\s+Set\b", body):
             edits_by_file.setdefault(sp, []).append((lno, col, "set_pred_app"))
         elif "Function expected at" in body:
@@ -659,12 +670,26 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
                             changed = True
                             total += 1
                             break
+            elif kind == "prob_measure_map":
+                for tok in (
+                    "MeasureTheory.Measure.isProbabilityMeasure_map",
+                    "Measure.isProbabilityMeasure_map",
+                    "isProbabilityMeasure_map",
+                ):
+                    end_c = col + len(tok)
+                    if 0 <= col and core[col:end_c] == tok and not ident_tail.match(core[end_c : end_c + 1]):
+                        if col == 0 or core[col - 1] != ".":
+                            repl_pm = "(fun hf => (_root_.MeasureTheory.Measure.isProbabilityMeasure_map_iff hf).mpr inferInstance)"
+                            lines[lno - 1] = core[:col] + repl_pm + core[end_c:] + eol
+                            changed = True
+                            total += 1
+                            break
             elif kind == "set_pred_app":
                 if 0 <= col < len(core):
                     end_atom = _consume_lean_atom(core, col)
-                    if end_atom > col and not core[end_atom:].startswith(".mem"):
+                    if end_atom > col and not core[col:].startswith("(_root_.Set.Mem "):
                         atom = core[col:end_atom]
-                        lines[lno - 1] = core[:col] + f"{atom}.mem" + core[end_atom:] + eol
+                        lines[lno - 1] = core[:col] + f"(_root_.Set.Mem {atom})" + core[end_atom:] + eol
                         changed = True
                         total += 1
             elif kind.startswith("cannot_omit:"):

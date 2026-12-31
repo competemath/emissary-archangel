@@ -1003,7 +1003,7 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             self.assertEqual(n_mig, 5)
             fixed_poly = f_mv.read_text(encoding="utf-8")
             self.assertEqual(fixed_poly.count("(fun m p => AddMonoidAlgebra.coeff p m)"), 2)
-            self.assertIn("S.mem x", fixed_poly)
+            self.assertIn("(_root_.Set.Mem S) x", fixed_poly)
             self.assertIn("f.asIso.hom", fixed_poly)
             self.assertNotIn("omit hp in", fixed_poly)
             self.assertIn("omit h1 h2 in", fixed_poly)
@@ -1179,6 +1179,7 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
                 "  induction n using Nat.strong_induction_on with\n"
                 "  | h n ih => trivial\n"
                 "def end_hom (e) := e.toModuleCatHom\n"
+                "def pmap (hf) := Measure.isProbabilityMeasure_map hf\n"
                 "/-- Docstring before comment. -/\n"
                 "-- Intervening line comment\n"
                 "lemma doc_comment_slow : True := by\n"
@@ -1211,17 +1212,18 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
                 "error: Mig3.lean:12:25: invalid {...} notation, structure type expected\n"
                 "error: Mig3.lean:17:4: Invalid alternative name `h`: Expected `ind`\n"
                 "error: Mig3.lean:18:21: Invalid field `toModuleCatHom`: The environment does not contain `CategoryTheory.End.toModuleCatHom`\n"
+                "error: Mig3.lean:19:17: Unknown constant `MeasureTheory.Measure.isProbabilityMeasure_map`\n"
             )
             n_exp3, _ = eng_mod.fix_expired_deprecations(elib, elog3)
             n_alt3, _ = eng_mod.fix_renamed_alternatives(elib, elog3)
             n_mig3, _ = eng_mod.fix_v438_api_migrations(elib, elog3)
-            # After multi-line migrations shift lines (+1 net line), next round reports timeout at line 23:
+            # After multi-line migrations shift lines (+1 net line), next round reports timeout at line 24:
             n_opt3, _ = eng_mod.fix_declaration_options(
                 elib,
-                "error: Mig3.lean:23:2: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached\n",
+                "error: Mig3.lean:24:2: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached\n",
             )
             self.assertEqual(n_exp3, 1)
-            self.assertEqual(n_mig3, 6)
+            self.assertEqual(n_mig3, 7)
             self.assertEqual(n_alt3, 1)
             self.assertGreaterEqual(n_opt3, 2)
             fixed_mig3 = f_mig3.read_text(encoding="utf-8")
@@ -1234,6 +1236,7 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             self.assertIn("instance : WfDvdMonoid α := by\n", fixed_mig3)
             self.assertIn("| ind n ih => trivial", fixed_mig3)
             self.assertIn("e.asHom.toModuleCatHom", fixed_mig3)
+            self.assertIn("isProbabilityMeasure_map_iff hf).mpr inferInstance", fixed_mig3)
             self.assertLess(
                 fixed_mig3.index("set_option maxHeartbeats 6400000 in"),
                 fixed_mig3.index("/-- Docstring before comment. -/"),
