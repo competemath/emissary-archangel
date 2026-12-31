@@ -360,6 +360,7 @@ jobs:
             TENT="$(python3 scripts/bump/tentative_files.py globs sources.json "$KEY" ../tengoku)"
           fi
           mine=$(paste -sd, targets.txt)
+          [ "${#mine}" -le 90000 ] || mine="@targets.txt"
           # Gate 2's budget, but never past the job's end less 15 minutes for the keep step and the pack (they took at most 3 on 63 real jobs): chunks it has no time for are recorded as killed
           budget=$(( (JOB_T0 + JOB_MIN * 60 - $(date +%s)) / 60 - 15 )); [ "$budget" -le "$GATE2_BUDGET_MIN" ] || budget="$GATE2_BUDGET_MIN"; [ "$budget" -ge 1 ] || budget=1
           echo "Gate 2 budget: $budget minutes"

@@ -297,13 +297,16 @@ def _plan_library_grouped_shards(
         comp_lines = sum(weight[m] for m in comp_mods)
         components.append((comp_libs, comp_mods, comp_lines))
 
+    total_lines_all = sum(weight.values())
     target_mods = max(1, math.ceil(len(all_mods) / k))
-    split_threshold = max(2500, int(target_mods * 1.25))
+    target_lines = max(1, math.ceil(total_lines_all / k))
+    split_threshold = max(2000, int(target_mods * 1.25))
     if max_targets > 0:
         split_threshold = min(split_threshold, max_targets)
+    line_split_threshold = max(350_000, int(target_lines * 1.35))
 
-    giant_comps = [c for c in components if len(c[1]) > split_threshold]
-    whole_comps = [c for c in components if len(c[1]) <= split_threshold]
+    giant_comps = [c for c in components if len(c[1]) > split_threshold or c[2] > line_split_threshold]
+    whole_comps = [c for c in components if len(c[1]) <= split_threshold and c[2] <= line_split_threshold]
 
     final_shards: list[dict[str, Any]] = []
     deferred_all: list[str] = []
@@ -314,7 +317,10 @@ def _plan_library_grouped_shards(
         cimp = {m: [d for d in imp[m] if d in cset] for m in cmods}
         cweight = {m: weight[m] for m in cmods}
         max_avail = max(1, k - len(final_shards) - (1 if remaining_whole > 0 else 0))
-        sub_k = min(max(2, round(len(cmods) / target_mods)), max_avail)
+        sub_k = min(
+            max(2, round(max(len(cmods) / target_mods, _clines / target_lines))),
+            max_avail,
+        )
         sub_plan = ps.plan(cimp, cweight, sub_k, wanted=cset, max_targets=max_targets, max_closure_lines=0)
         deferred_all.extend(sub_plan.get("deferred") or [])
         for sh in sub_plan["shards"]:
@@ -752,6 +758,8 @@ def cmd_stage_shard(a: argparse.Namespace) -> int:
                             except OSError:
                                 shutil.copyfile(src_exp, dst_exp)
                     linked_exports += 1
+        if exp_dir.is_dir() and exp_dir.resolve() != exports_out.resolve():
+            shutil.rmtree(exp_dir, ignore_errors=True)
 
     manifest_out.write_text(
         "\n".join(manifest_rows) + ("\n" if manifest_rows else ""), encoding="utf-8"
@@ -773,7 +781,7 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
     evo_tree = Path(a.evo_tree).resolve()
     log_path = Path(a.log)
     if not log_path.is_file():
-        print(json.dumps({"repaired_lines": 0, "repaired_files": 0}))
+        print(json.dumps({"repaired_lines": 0, "repaired_files": 0, "qualified_homonyms": 0}))
         return 0
     allowed_rels: set[str] | None = None
     if a.modules and Path(a.modules).is_file():
@@ -783,12 +791,23 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
             if m.strip()
         }
 
+    already_decl_re = re.compile(r"`([^`]+)` has already been declared")
+    homonym_decl_re = re.compile(
+        r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec|public|scoped|local)[ \t]+)*"
+        r"(?:theorem|lemma|def|abbrev|instance)\b"
+    )
+    dotted_ident_re = re.compile(
+        r"(?:\u00ab[^\u00bb]+\u00bb|[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w']*)"
+        r"(?:\.(?:\u00ab[^\u00bb]+\u00bb|[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w']*))*"
+    )
+
     bad_lines_by_file: dict[Path, set[int]] = defaultdict(set)
+    homonyms_by_file: dict[Path, list[tuple[int, int, str]]] = defaultdict(list)
     for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
         m = ERROR_AT_RE.match(ln)
         if not m:
             continue
-        rel_str, line_s = m.group(1), m.group(2)
+        rel_str, line_s, col_s, msg_s = m.group(1), m.group(2), m.group(3), m.group(4)
         if ".." in Path(rel_str).parts:
             continue
         cand = (evo_tree / rel_str).resolve()
@@ -797,15 +816,49 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
         rel_norm = cand.relative_to(evo_tree).as_posix()
         if allowed_rels is not None and rel_norm not in allowed_rels:
             continue
-        bad_lines_by_file[cand].add(int(line_s))
+        lno = int(line_s)
+        bad_lines_by_file[cand].add(lno)
+        md = already_decl_re.search(msg_s)
+        if md:
+            homonyms_by_file[cand].append((lno, int(col_s), md.group(1)))
 
     repaired_lines = 0
     repaired_files = 0
-    for fpath, line_nos in sorted(bad_lines_by_file.items()):
+    qualified_homonyms = 0
+    qualified_map: dict[tuple[str, str], str] = {}
+    for fpath in sorted(set(bad_lines_by_file) | set(homonyms_by_file)):
         lines = fpath.read_text(encoding="utf-8", errors="replace").split("\n")
         changed = False
-        for lno in sorted(line_nos):
-            if lno < 1 or lno > len(lines):
+        rel_parts = fpath.relative_to(evo_tree).parts
+        ns = rel_parts[1] if len(rel_parts) >= 3 and rel_parts[0] == "Tengoku" else ""
+        mod_plain = rel_lean_to_mod(fpath.relative_to(evo_tree)).replace("\u00ab", "").replace("\u00bb", "")
+        homonym_done_lines: set[int] = set()
+        if ns and fpath in homonyms_by_file:
+            for lno, col, full_name in sorted(set(homonyms_by_file[fpath]), reverse=True):
+                if (
+                    lno < 1
+                    or lno > len(lines)
+                    or full_name.startswith((f"Tengoku.{ns}.", "_"))
+                ):
+                    continue
+                raw_line = lines[lno - 1]
+                if not homonym_decl_re.match(raw_line) or col < 0 or col >= len(raw_line):
+                    continue
+                mid = dotted_ident_re.match(raw_line[col:])
+                if not mid:
+                    continue
+                written = mid.group(0)
+                pw = written.replace("\u00ab", "").replace("\u00bb", "")
+                pf = full_name.replace("\u00ab", "").replace("\u00bb", "")
+                if pw == pf or pf.endswith("." + pw):
+                    qual_name = f"Tengoku.{ns}.{full_name}"
+                    lines[lno - 1] = raw_line[:col] + f"_root_.{qual_name}" + raw_line[col + len(written) :]
+                    qualified_map[(mod_plain, full_name)] = qual_name
+                    homonym_done_lines.add(lno)
+                    qualified_homonyms += 1
+                    changed = True
+        for lno in sorted(bad_lines_by_file.get(fpath, ())):
+            if lno in homonym_done_lines or lno < 1 or lno > len(lines):
                 continue
             raw_line = lines[lno - 1]
             if raw_line.lstrip().startswith("--"):
@@ -818,7 +871,36 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
             fpath.write_text("\n".join(lines), encoding="utf-8")
             repaired_files += 1
 
-    print(json.dumps({"repaired_lines": repaired_lines, "repaired_files": repaired_files}))
+    mf_arg = getattr(a, "in_tree_manifest", "") or ""
+    if qualified_map and mf_arg and Path(mf_arg).is_file():
+        mf_p = Path(mf_arg)
+        out_mf: list[str] = []
+        mf_changed = False
+        for ln in mf_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            rec = json.loads(ln)
+            rmod_p = str(rec.get("module") or "").replace("\u00ab", "").replace("\u00bb", "")
+            rname = str(rec.get("name") or "")
+            qnew = qualified_map.get((rmod_p, rname))
+            if qnew:
+                rec.setdefault("base_name", rname)
+                rec.setdefault("base_statement", rec.get("statement", ""))
+                rec["name"] = qnew
+                mf_changed = True
+            out_mf.append(json.dumps(rec, ensure_ascii=False))
+        if mf_changed:
+            mf_p.write_text("\n".join(out_mf) + ("\n" if out_mf else ""), encoding="utf-8")
+
+    print(
+        json.dumps(
+            {
+                "repaired_lines": repaired_lines,
+                "repaired_files": repaired_files,
+                "qualified_homonyms": qualified_homonyms,
+            }
+        )
+    )
     return 0
 
 
@@ -1263,12 +1345,15 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
                 missing_by_lib[lib] += 1
                 continue
             rng = rmap.get(cur_name)
-            if rng and kept_blks is not None:
+            if rng is None:
+                missing_by_lib[lib] += 1
+                continue
+            if kept_blks is not None:
                 blk = m_obj.block_of(rng[0])
                 if blk and not m_obj.stays(blk, kept_blks):
                     missing_by_lib[lib] += 1
                     continue
-            new_stmt = _extract_statement_from_module(m_obj, rng[0], rng[1]) if rng else bstmt
+            new_stmt = _extract_statement_from_module(m_obj, rng[0], rng[1])
             if not new_stmt:
                 new_stmt = bstmt
             out_row: dict[str, Any] = {
@@ -1781,6 +1866,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_glue.add_argument("--evo-tree", required=True)
     p_glue.add_argument("--log", required=True)
     p_glue.add_argument("--modules", default="")
+    p_glue.add_argument("--in-tree-manifest", default="")
 
     p_qual = sub.add_parser("qualify-roots")
     p_qual.add_argument("--evo-tree", required=True)

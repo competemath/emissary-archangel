@@ -673,6 +673,175 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             )
             self.assertEqual((pack_dir / "surviving-modules.txt").read_text(encoding="utf-8"), "")
 
+    def test_v438_migrations_homonym_qualification_and_line_sharding(self) -> None:
+        import engine
+        import gate2_batch as gb
+        import intake_open as io_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. @file module list parsing for Gate 2 (>128 KB arg limit defense)
+            tfile = root / "targets.txt"
+            tfile.write_text("Tengoku.A.M1\nTengoku.B.M2\n", encoding="utf-8")
+            self.assertEqual(gb._split_mod_arg(f"@{tfile}"), ["Tengoku.A.M1", "Tengoku.B.M2"])
+            self.assertEqual(gb._split_mod_arg("Tengoku.A.M1,Tengoku.B.M2"), ["Tengoku.A.M1", "Tengoku.B.M2"])
+
+            # 2. fix_deprecations only_files + fix_v438_api_migrations
+            clean_f = root / "Clean.lean"
+            clean_f.write_text("theorem c : 1 = 1 := old_dep\n", encoding="utf-8")
+            err_f = root / "Err.lean"
+            err_f.write_text(
+                "abbrev End (R V : Type) := MultilinearMap R (fun _ : Fin 2 => V) V\n"
+                "def sub : Submodule R M where\n"
+                "  carrier := IsDegreeZero A M S\n"
+                "theorem p : x <= y := by\n"
+                "  apply Finset.prod_le_prod\n",
+                encoding="utf-8",
+            )
+            log_txt = (
+                "warning: Clean.lean:1:21: `old_dep` has been deprecated: Use `new_dep` instead\n"
+                "error: Err.lean:1:42: Application type mismatch: The argument\n"
+                "  R\n"
+                "has type Type but is expected to have type ?m ->+* ?m2\n"
+                "  R →+* S\n"
+                "error: Err.lean:3:13: Type mismatch\n"
+                "  IsDegreeZero A M S\n"
+                "has type M → Prop\n"
+                "but is expected to have type\n"
+                "  Set M\n"
+                "error: Err.lean:5:2: failed to synthesize\n"
+                "  MulLeftMono ℝ\n"
+            )
+            n_dep, _ = engine.fix_deprecations(root, log_txt, only_files={"Err.lean"})
+            self.assertEqual(n_dep, 0)
+            self.assertIn("old_dep", clean_f.read_text(encoding="utf-8"))
+            n_mig, f_mig = engine.fix_v438_api_migrations(root, log_txt)
+            self.assertEqual((n_mig, f_mig), (3, 1))
+            patched_err = err_f.read_text(encoding="utf-8")
+            self.assertIn("MultilinearMap (RingHom.id R) (fun _ : Fin 2 => V) V", patched_err)
+            self.assertIn("carrier := Set.ofPred (IsDegreeZero A M S)", patched_err)
+            self.assertIn("apply Finset.prod_le_prod₀", patched_err)
+
+            # 3. Homonym qualification (`has already been declared`) + manifest update + pack-shard missing-range guard
+            evo_tree = root / "evo"
+            flt_f = evo_tree / "Tengoku" / "Flt" / "GroupStuff.lean"
+            flt_f.parent.mkdir(parents=True)
+            flt_f.write_text(
+                "namespace Subgroup\n"
+                "lemma finiteIndex_bot_iff : True := trivial\n"
+                "end Subgroup\n",
+                encoding="utf-8",
+            )
+            mf_p = root / "in-tree-manifest.jsonl"
+            mf_p.write_text(
+                json.dumps(
+                    {
+                        "name": "Subgroup.finiteIndex_bot_iff",
+                        "statement": "lemma finiteIndex_bot_iff : True",
+                        "module": "Tengoku.Flt.GroupStuff",
+                        "library": "flt",
+                        "base_name": "Subgroup.finiteIndex_bot_iff",
+                        "base_statement": "lemma finiteIndex_bot_iff : True",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            hlog = root / "h.log"
+            hlog.write_text(
+                "error: Tengoku/Flt/GroupStuff.lean:2:6: `Subgroup.finiteIndex_bot_iff` has already been declared\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                itb.main(
+                    [
+                        "repair-glue",
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--log",
+                        str(hlog),
+                        "--in-tree-manifest",
+                        str(mf_p),
+                    ]
+                ),
+                0,
+            )
+            self.assertIn(
+                "lemma _root_.Tengoku.Flt.Subgroup.finiteIndex_bot_iff : True := trivial",
+                flt_f.read_text(encoding="utf-8"),
+            )
+            mf_row = json.loads(mf_p.read_text(encoding="utf-8").strip())
+            self.assertEqual(mf_row["name"], "Tengoku.Flt.Subgroup.finiteIndex_bot_iff")
+            self.assertEqual(mf_row["base_name"], "Subgroup.finiteIndex_bot_iff")
+
+            # 4. Line-heavy component splitting in _plan_library_grouped_shards
+            imp = {f"Tengoku.Big.M{i}": [] for i in range(20)}
+            imp["Tengoku.Small.S0"] = []
+            weight = {f"Tengoku.Big.M{i}": 100_000 for i in range(20)}  # 2.0M lines across only 20 modules!
+            weight["Tengoku.Small.S0"] = 1_000
+            mod_to_lib = {m: ("big" if ".Big." in m else "small") for m in imp}
+            splan = itb._plan_library_grouped_shards(imp, weight, mod_to_lib, k=8)
+            self.assertGreaterEqual(splan["k"], 4)
+
+            # 5. intake_open razed-library MERGED PR filter
+            class RazedGh:
+                def evolution_bump_id(self):
+                    return "v4.38.0-rc2"
+
+                def evolution_cache_ready(self, _):
+                    return True
+
+                def prs(self):
+                    return [
+                        {
+                            "number": 1119,
+                            "state": "MERGED",
+                            "headRefName": "intake/v4.38.0-rc2/openai-math-52815727948",
+                            "title": "intake(evolution): openai-math — 995 theorems",
+                            "isCrossRepository": False,
+                            "author": {"login": "tengoku-intake"},
+                        }
+                    ]
+
+                def runs(self):
+                    from datetime import datetime, timezone
+
+                    return [
+                        {
+                            "databaseId": 52833762479,
+                            "displayTitle": "bump-sharded openai-math [evolution/v4.38.0-rc2]",
+                            "conclusion": "success",
+                            "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "headBranch": "main",
+                        }
+                    ]
+
+                def opened_since(self, _):
+                    return 0
+
+                def exists(self, path):
+                    return False
+
+                def unmanaged_in_tree(self, _):
+                    return False
+
+            args_io = itb.argparse.Namespace(
+                target="competemath/tengoku",
+                factory="competemath/emissary-archangel",
+                author="app/tengoku-intake",
+                max_open=10,
+                daily_cap=100,
+                per_tick=5,
+                pace=0,
+                keys="openai-math",
+                auto_merge=True,
+                auto_merge_first=True,
+                dry_run=True,
+                base_branch="evolution",
+            )
+            res_io = io_mod.tick(args_io, RazedGh())
+            self.assertEqual(res_io["opened"], ["openai-math"])
+
 
 if __name__ == "__main__":
     unittest.main()

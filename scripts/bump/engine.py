@@ -90,13 +90,13 @@ def rewrite_imports(path: Path, replace: dict[str, list[str]]) -> dict[str, list
     return done
 
 
-def fix_deprecations(lib: Path, log: str) -> tuple[int, int]:
+def fix_deprecations(lib: Path, log: str, only_files: set[str] | None = None) -> tuple[int, int]:
     """Mathlib's scripts/fix_deprecations.py, on a log: at each `file:line:col` of a deprecation warning, the deprecated name
     (as written, qualified or with namespace prefixes dropped) is replaced by the one the message names. Returns (rewrites, files)."""
     by_file: dict[str, list[tuple[int, int, str, str]]] = {}
     for ln in log.splitlines():
         m = DEPRECATED_AT.match(ln)
-        if m and (lib / m.group(1)).exists():
+        if m and (only_files is None or m.group(1) in only_files) and (lib / m.group(1)).exists():
             by_file.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)))
     total = files = 0
     for f, ws in sorted(by_file.items()):
@@ -265,6 +265,114 @@ def fix_unhandled_zero_alternatives(lib: Path, log: str) -> tuple[int, int]:
                 del lines[idx:end]
                 changed = True
                 total += 1
+        if changed:
+            path.write_text("".join(lines), encoding="utf-8")
+            files += 1
+    return total, files
+
+
+def _consume_lean_atom(txt: str, start: int) -> int:
+    """End offset of one atomic Lean argument (`ident` or balanced `(...)`) at `start`, or -1."""
+    if start < 0 or start >= len(txt):
+        return -1
+    if txt[start] == "(":
+        depth = 0
+        for idx in range(start, len(txt)):
+            ch = txt[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return idx + 1
+        return -1
+    m = re.match(r"[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w.']*", txt[start:])
+    return (start + m.end()) if m else -1
+
+
+def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
+    """Position-exact v4.38 Mathlib API migrations triggered strictly by compiler error blocks:
+      1. `MultilinearMap <R>` -> `MultilinearMap (RingHom.id <R>)` on `Application type mismatch` expecting `_ →+* _`.
+      2. `:= <pred>` -> `:= Set.ofPred (<pred>)` on `Type mismatch` where `<pred> : _ → Prop` is expected to have type `Set _`.
+      3. `(Finset.)prod_le_prod` / `prod_le_one` / `one_le_prod` / `prod_le_prod_of_subset_of_one_le` -> `...₀` on `failed to synthesize MulLeftMono`.
+    """
+    err_hdr_re = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): (.*)$")
+    msg_hdr_re = re.compile(r"^(?:error|warning|info): (?:\./)*(.+?\.lean):\d+:\d+:")
+    blocks_log: list[tuple[Path, int, int, str]] = []
+    cur: tuple[Path, int, int, list[str]] | None = None
+    for ln in log.splitlines():
+        me = err_hdr_re.match(ln)
+        if me:
+            if cur is not None:
+                blocks_log.append((cur[0], cur[1], cur[2], "\n".join(cur[3])))
+            sp = _safe_lib_file(lib, me.group(1))
+            cur = (sp, int(me.group(2)), int(me.group(3)), [me.group(4)]) if sp is not None else None
+        elif msg_hdr_re.match(ln):
+            if cur is not None:
+                blocks_log.append((cur[0], cur[1], cur[2], "\n".join(cur[3])))
+                cur = None
+        elif cur is not None and len(cur[3]) < 16:
+            cur[3].append(ln)
+    if cur is not None:
+        blocks_log.append((cur[0], cur[1], cur[2], "\n".join(cur[3])))
+
+    edits_by_file: dict[Path, list[tuple[int, int, str]]] = {}
+    for sp, lno, col, body in blocks_log:
+        if "Application type mismatch" in body and ("→+*" in body or "RingHom" in body):
+            edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_ringhom"))
+        elif (
+            "Type mismatch" in body
+            and re.search(r"has type\s+[\s\S]*?(?:→|->)\s*Prop\b", body)
+            and re.search(r"expected to have type\s+Set\b", body)
+        ):
+            edits_by_file.setdefault(sp, []).append((lno, col, "set_of_pred"))
+        elif "failed to synthesize" in body and "MulLeftMono" in body:
+            edits_by_file.setdefault(sp, []).append((lno, col, "finset_prod_mono0"))
+
+    prod_re = re.compile(
+        r"\b((?:Finset\.)?(?:prod_le_prod_of_subset_of_one_le|prod_le_prod|prod_le_one|one_le_prod))\b(?!₀)"
+    )
+    total = files = 0
+    for path, items in sorted(edits_by_file.items()):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        changed = False
+        seen_line_kind: set[tuple[int, int, str]] = set()
+        for lno, col, kind in sorted(set(items), reverse=True):
+            if (lno, col, kind) in seen_line_kind or lno < 1 or lno > len(lines):
+                continue
+            seen_line_kind.add((lno, col, kind))
+            txt = lines[lno - 1]
+            eol = "\r\n" if txt.endswith("\r\n") else ("\n" if txt.endswith("\n") else "")
+            core = txt[: len(txt) - len(eol)] if eol else txt
+            if kind == "multilinear_ringhom":
+                if 0 <= col < len(core) and re.search(r"\bMultilinearMap[ \t]+$", core[:col]):
+                    if not core[col:].startswith("(RingHom.id ") and not core[col:].startswith("(_root_.RingHom.id "):
+                        end_atom = _consume_lean_atom(core, col)
+                        if end_atom > col:
+                            atom = core[col:end_atom]
+                            lines[lno - 1] = core[:col] + f"(RingHom.id {atom})" + core[end_atom:] + eol
+                            changed = True
+                            total += 1
+            elif kind == "set_of_pred":
+                if 0 <= col < len(core) and re.search(r":=[ \t]*$", core[:col]):
+                    rhs = core[col:]
+                    if (
+                        rhs.strip()
+                        and "--" not in rhs
+                        and "/-" not in rhs
+                        and not rhs.lstrip().startswith(("Set.ofPred", "setOf", "by", "fun", "match", "do"))
+                        and not re.search(r"\bwhere\s*$", rhs)
+                    ):
+                        lines[lno - 1] = core[:col] + f"Set.ofPred ({rhs.strip()})" + eol
+                        changed = True
+                        total += 1
+            elif kind == "finset_prod_mono0":
+                win_start = max(0, col)
+                mp = prod_re.search(core, win_start)
+                if mp:
+                    lines[lno - 1] = core[: mp.end(1)] + "₀" + core[mp.end(1) :] + eol
+                    changed = True
+                    total += 1
         if changed:
             path.write_text("".join(lines), encoding="utf-8")
             files += 1
@@ -488,14 +596,21 @@ def repair(a: argparse.Namespace) -> None:
         "deprecations_fixed": 0,
         "expired_deprecations_fixed": 0,
         "dfunlike_named_f_fixed": 0,
+        "v438_api_migrations_fixed": 0,
         "unhandled_zero_alts_fixed": 0,
         "decl_options_added": 0,
         "files_changed": [],
     }
 
-    # 0. deprecations and exact-position v4.38 source repairs, BEFORE any import edits shift line numbers
+    # 0. deprecations (restricted to files that actually failed so clean modules keep their .olean cache and cannot be broken)
+    # and exact-position v4.38 source repairs, BEFORE any import edits shift line numbers
     if a.deprecations:
-        n, nfiles = fix_deprecations(lib, log)
+        error_rels = {
+            m.group(1)
+            for ln in log.splitlines()
+            if (m := re.match(r"^error: (?:\./)*(\S+?\.lean):\d+:", ln))
+        }
+        n, nfiles = fix_deprecations(lib, log, only_files=error_rels)
         summary["deprecations_fixed"] = n
         if nfiles:
             summary["files_changed"].append(f"({nfiles} files by fix_deprecations)")
@@ -507,6 +622,10 @@ def repair(a: argparse.Namespace) -> None:
         summary["dfunlike_named_f_fixed"] = nf
         if nffiles:
             summary["files_changed"].append(f"({nffiles} files by fix_dfunlike_named_f)")
+        nm, nmfiles = fix_v438_api_migrations(lib, log)
+        summary["v438_api_migrations_fixed"] = nm
+        if nmfiles:
+            summary["files_changed"].append(f"({nmfiles} files by fix_v438_api_migrations)")
         zero_paths = {
             sp
             for ln in log.splitlines()
@@ -569,6 +688,7 @@ def repair(a: argparse.Namespace) -> None:
         or summary["deprecations_fixed"]
         or summary["expired_deprecations_fixed"]
         or summary["dfunlike_named_f_fixed"]
+        or summary["v438_api_migrations_fixed"]
         or summary["unhandled_zero_alts_fixed"]
         or summary["decl_options_added"]
     )

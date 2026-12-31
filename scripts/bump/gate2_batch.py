@@ -39,9 +39,11 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import os
 import random
 import re
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -445,12 +447,11 @@ elab "#gate2_qualify_roots " pfxsStr:str : command => do
   let env ← getEnv
   let mut renamed : Std.HashMap Name Name := {}
   for (c, _) in all.toList do
-    if (env.find? c).isNone then
-      for pfx in pfxs do
-        let cand := pfx ++ c
-        if (env.find? cand).isSome then
-          renamed := renamed.insert c cand
-          break
+    for pfx in pfxs do
+      let cand := pfx ++ c
+      if (env.find? cand).isSome then
+        renamed := renamed.insert c cand
+        break
   if !renamed.isEmpty then
     let rn (n : Name) : Name := renamed.getD n n
     let mut updated : Std.HashMap Name ConstantInfo := {}
@@ -493,6 +494,24 @@ def emit_vendor(a: argparse.Namespace) -> None:
             root += f"import {m}\n"
     (out / "Vendor.lean").write_text(root)
     print(f"wrote {out}/Vendor/Core.lean, Batch.lean")
+
+
+def _split_mod_arg(val: str) -> list[str]:
+    if not val:
+        return []
+    if val.startswith("@"):
+        raw = val[1:]
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", raw) or ".." in Path(raw).parts:
+            raise ValueError(f"unsafe @file module list path: {raw!r}")
+        base = Path.cwd().resolve()
+        cand = Path(raw).resolve() if Path(raw).is_absolute() else (base / raw).resolve()
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if not (cand.is_relative_to(base) or cand.is_relative_to(tmp_root) or cand.is_relative_to(Path("/tmp").resolve())):
+            raise ValueError(f"@file module list outside allowed workspace: {raw!r}")
+        with open(cand, encoding="utf-8") as fh:
+            txt = fh.read()
+        return [m for m in re.split(r"[,\s]+", txt) if m]
+    return [m for m in val.split(",") if m]
 
 
 def module_of(source_path: str) -> str:
@@ -711,8 +730,8 @@ def generate(a: argparse.Namespace) -> None:
         for r in entries.values():
             by_module[module_of(r["sourcePath"])].append(r["name"])
     plan, skipped = [], Counter()
-    excluded = {m for m in a.exclude.split(",") if m}
-    only = {m for m in a.only.split(",") if m}
+    excluded = set(_split_mod_arg(a.exclude))
+    only = set(_split_mod_arg(a.only))
     sys.path.insert(0, str(HERE))
     import tolerant_build as tb
 
@@ -776,7 +795,7 @@ def generate(a: argparse.Namespace) -> None:
         seed_import = "import Mathlib\n" if uses_mathlib else ""
     # The helper code is compiled (Vendor.Core, Vendor.Batch: `emit-vendor`); only commands are parsed here, so no notation a
     # library imports can touch them. The kernel must answer inside each check (see the comment in gate2/server.py's header).
-    header = "import Lean\n" + seed_import + imports + "import Vendor.Batch\n\nset_option maxErrors 0\nset_option Elab.async false\n#gate2_install_compat\n"
+    header = "import Lean\n" + seed_import + imports + "import Vendor.Batch\n\nset_option maxErrors 0\nset_option maxSynthPendingDepth 3\nset_option Elab.async false\n#gate2_install_compat\n"
     body = [header]
     for k, (mod, export, names) in enumerate(plan):
         body.append(f'\n-- {mod}: {len(names)} declarations\n#tengoku_import_parse "{export.resolve()}"\n')
@@ -915,7 +934,7 @@ def parse(a: argparse.Namespace) -> None:
     # part 1 (tengoku #758, 8 Nov 2026) was 16 private lemmas and nothing else: "not born tagged" for every file. Its Gate 2 verdict stays in the results above.
     passed: dict[str, list[str]] = defaultdict(list)
     private = 0
-    judged = [m for m in (getattr(a, "only", "") or "").split(",") if m]  # callers that build their own namespace (tests, older scripts) judged every module
+    judged = _split_mod_arg(getattr(a, "only", "") or "")  # callers that build their own namespace (tests, older scripts) judged every module
     killed_file = getattr(a, "killed", "") or ""
     if judged and killed_file and Path(killed_file).exists():  # a target Gate 2 skipped or that killed Lean got no verdict: it was not judged here (cubic, #173)
         no_verdict = set(json.loads(Path(killed_file).read_text()))

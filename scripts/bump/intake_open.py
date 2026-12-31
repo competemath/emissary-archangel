@@ -855,6 +855,10 @@ def tick(a: argparse.Namespace, gh: Gh, opener=open_pr, sleep=time.sleep, now: d
         if len(opened) >= room:
             break
         mine = by_key.get(key, [])
+        exists_fn = getattr(gh, "exists", None)
+        if callable(exists_fn) and any(p.state == "MERGED" for p in mine) and not any(p.state == "OPEN" for p in mine):
+            if not exists_fn(f"data/intake/{key}/manifest.jsonl"):
+                mine = [p for p in mine if p.state != "MERGED"]
         unmanaged = not mine and gh.unmanaged_in_tree(key)
         verdict, what = decide(mine, run, unmanaged, from_tree, gh.tree_last_part(key) if from_tree else None)
         if verdict == "skip":

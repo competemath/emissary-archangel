@@ -233,8 +233,16 @@ def main() -> None:
 
                 _buf = io.StringIO()
                 with contextlib.redirect_stdout(_buf):
-                    _itb.cmd_repair_glue(argparse.Namespace(evo_tree=a.lib, log=f"build-{last}.log", modules=a.own or a.modules))
-                changed = changed or bool(json.loads(_buf.getvalue()).get("repaired_lines"))
+                    _itb.cmd_repair_glue(
+                        argparse.Namespace(
+                            evo_tree=a.lib,
+                            log=f"build-{last}.log",
+                            modules=a.own or a.modules,
+                            in_tree_manifest="../in-tree-manifest.jsonl",
+                        )
+                    )
+                _glue_res = json.loads(_buf.getvalue())
+                changed = changed or bool(_glue_res.get("repaired_lines") or _glue_res.get("qualified_homonyms"))
             return changed
         bounded([py, str(HERE / "portfolio.py"), "apply", "--lib", a.lib, "--log", f"build-{last}.log", "--out", f"portfolio-{n}.json"])
         d = json.loads(Path(f"portfolio-{n}.json").read_text())

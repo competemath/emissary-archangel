@@ -1603,6 +1603,7 @@
     "Subring.closureCommRingOfComm": "Subring.isMulCommutative_closure",
     "Subsemigroup.closureCommSemigroupOfComm": "Subsemigroup.isMulCommutative_closure",
     "Subsemiring.closureCommSemiringOfComm": "Subsemiring.isMulCommutative_closure",
+    "Subtype.one_le": "Subtype.property",
     "Sum.deltaGeneratedSpace": "Sum.isGeneratedBy",
     "Summable.finite_support_of_discreteTopology": "Summable.hasFiniteSupport_of_discreteTopology",
     "Sym2.GameAdd.fix": "GameAdd.recursion",

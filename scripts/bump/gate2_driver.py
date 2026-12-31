@@ -178,12 +178,12 @@ def main(argv: list[str]) -> int:
               f"{text.count('GATE2B_')} verdict lines")
         return res.kind, text
 
-    first_only = [m for m in a.only.split(",") if m]
+    first_only = g._split_mod_arg(a.only)
     skipped: list[str] = []
     if a.skip:
         if not first_only:
             sys.exit("--skip needs --only: it takes modules out of the list to check")
-        first_only, skipped = apply_skip(first_only, [m for m in a.skip.split(",") if m])
+        first_only, skipped = apply_skip(first_only, g._split_mod_arg(a.skip))
         print(f"gate2: {len(skipped)} module(s) skipped, no verdict for them: {skipped[:8]}")
     if skipped and not first_only:
         # every module of the shard is skipped: nothing is checked (an empty list would mean 'every module' to the generator, and verdicts for modules of other shards)

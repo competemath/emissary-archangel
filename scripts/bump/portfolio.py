@@ -39,7 +39,8 @@ ERROR = re.compile(r"^error: (?:\./)*(\S+?\.lean):(\d+):(\d+): (.*)$")
 PROOF_ERROR = re.compile(
     r"unsolved goals|simp made no progress|`simp` made no progress|linarith failed|omega could not|`omega`|failed to prove|rewrite.* failed|Tactic `\w+` failed|"
     r"did not find (?:an )?instance of the pattern|motive is not type correct|ring failed|ring_nf failed|norm_num failed|positivity failed|aesop: failed|"
-    r"`?simp`? failed|The rfl tactic failed|decide failed|nlinarith failed|failed to synthesize.*(?:Decidable)|No goals to be solved|error: no goals",
+    r"`?simp`? failed|The rfl tactic failed|decide failed|nlinarith failed|failed to synthesize.*(?:Decidable)|No goals to be solved|error: no goals|"
+    r"extensionality tactic|No applicable extensionality theorem|not a positivity goal|gcongr|linear_combination|field_simp|fun_prop|measurability|continuity",
     re.I,
 )
 TACTICS = ["grind", "simp_all", "aesop", "omega", "norm_num", "positivity", "linarith", "decide", "tauto"]

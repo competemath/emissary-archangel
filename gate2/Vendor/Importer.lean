@@ -64,7 +64,29 @@ def constRenameTable : Std.HashMap Name Name :=
     (`KaehlerDifferential.map, `Gate2Compat.KaehlerDifferential_map),
     (`FractionalIdeal.spanSingleton, `Gate2Compat.FractionalIdeal_spanSingleton),
     (`Ideal.map, `Gate2Compat.Ideal_map),
-    (`Ideal.comap, `Gate2Compat.Ideal_comap)
+    (`Ideal.comap, `Gate2Compat.Ideal_comap),
+    (`MultilinearMap, `Gate2Compat.MultilinearMap),
+    (`MultilinearMap.mk, `Gate2Compat.MultilinearMap_mk),
+    (`MultilinearMap.toFun, `Gate2Compat.MultilinearMap_toFun),
+    (`MultilinearMap.mk', `Gate2Compat.MultilinearMap_mk'),
+    (`MultilinearMap.instFunLikeForall, `Gate2Compat.MultilinearMap_instFunLikeForall),
+    (`MultilinearMap.instAdd, `Gate2Compat.MultilinearMap_instAdd),
+    (`MultilinearMap.instZero, `Gate2Compat.MultilinearMap_instZero),
+    (`MultilinearMap.instInhabited, `Gate2Compat.MultilinearMap_instInhabited),
+    (`MultilinearMap.instNeg, `Gate2Compat.MultilinearMap_instNeg),
+    (`MultilinearMap.instSub, `Gate2Compat.MultilinearMap_instSub),
+    (`MultilinearMap.instAddMonoid, `Gate2Compat.MultilinearMap_instAddMonoid),
+    (`MultilinearMap.addCommMonoid, `Gate2Compat.MultilinearMap_addCommMonoid),
+    (`MultilinearMap.instAddCommGroup, `Gate2Compat.MultilinearMap_instAddCommGroup),
+    (`MultilinearMap.instSMul, `Gate2Compat.MultilinearMap_instSMul),
+    (`MultilinearMap.instDistribMulActionOfSMulCommClass, `Gate2Compat.MultilinearMap_instDistribMulActionOfSMulCommClass),
+    (`MultilinearMap.instModule, `Gate2Compat.MultilinearMap_instModule),
+    (`MultilinearMap.compLinearMap, `Gate2Compat.MultilinearMap_compLinearMap),
+    (`LinearMap.compMultilinearMap, `Gate2Compat.LinearMap_compMultilinearMap),
+    (`MultilinearMap.currySum, `Gate2Compat.MultilinearMap_currySum),
+    (`MultilinearMap.domCoprod, `Gate2Compat.MultilinearMap_domCoprod),
+    (`MultilinearMap.domDomCongr, `Gate2Compat.MultilinearMap_domDomCongr),
+    (`MultilinearMap.ofSubsingletonₗ, `Gate2Compat.MultilinearMap_ofSubsingleton_l)
   ]
 else
 def constRenameTable : Std.HashMap Name Name := {}
