@@ -68,8 +68,8 @@ def gate2bRename (own : NameSet) (e : Expr) : Expr :=
     | .const n ls => if own.contains n then some (.const (gate2bCopyName n) ls) else none
     | _ => none
 
-def gate2bIsDef : ConstantInfo → Bool
-  | .defnInfo _ => true
+def gate2bIsDefOrOpaque : ConstantInfo → Bool
+  | .defnInfo _ | .opaqueInfo _ => true
   | _ => false
 
 def gate2bInductRoot : ConstantInfo → Option Name
@@ -127,6 +127,7 @@ def gate2bSameDefCore (all : Std.HashMap Name ConstantInfo) (oldC c : Name) : Co
   let inst (e : Expr) : Expr := canonPrivate (stripMData (e.instantiateLevelParams oldCi.levelParams lvls))
   let sameValue := match oldCi, newCi with
     | .defnInfo a, .defnInfo b => (inst a.value).eqv (canonPrivate (stripMData b.value))
+    | .opaqueInfo a, .opaqueInfo b => (inst a.value).eqv (canonPrivate (stripMData b.value))
     | _, _ => false
   if (inst oldCi.type).eqv (canonPrivate (stripMData newCi.type)) && sameValue then return (true, "identical")
   let closure := statementReach all [oldC]
@@ -139,18 +140,32 @@ def gate2bSameDefCore (all : Std.HashMap Name ConstantInfo) (oldC c : Name) : Co
     try
       liftCoreM (TengokuImport.replayIntoCoreEnv copies)
       let newTy := newCi.type.instantiateLevelParams newCi.levelParams lvls
+      let (lhsTerm, rhsTerm) ← match oldCi, newCi with
+        | .opaqueInfo oldOp, .opaqueInfo newOp =>
+          -- Kernel never unfolds `opaqueDecl`, so two distinct opaque constants `c` and `c._gate2old` are never defeq;
+          -- compare their unfolded `.value` terms directly under `Lean.addDecl` (`Eq.refl`)!
+          let newVal := newOp.value.instantiateLevelParams newCi.levelParams lvls
+          let oldValRaw := gate2bRename own (oldOp.value.instantiateLevelParams oldCi.levelParams lvls)
+          let oldVal ← liftCoreM (TengokuImport.adaptCrossToolchainExpr oldValRaw)
+          pure (newVal, oldVal)
+        | _, _ =>
+          pure (mkConst c lvls, mkConst (gate2bCopyName oldC) lvls)
       let r ← liftTermElabM <| observing do
         let u ← Meta.getLevel newTy
         Lean.addDecl (Declaration.thmDecl {
           name := Name.mkStr c "_gate2b_defeq"
           levelParams := newCi.levelParams
-          type := mkApp3 (mkConst ``Eq [u]) newTy (mkConst c lvls) (mkConst (gate2bCopyName oldC) lvls)
-          value := mkApp2 (mkConst ``Eq.refl [u]) newTy (mkConst c lvls)
+          type := mkApp3 (mkConst ``Eq [u]) newTy lhsTerm rhsTerm
+          value := mkApp2 (mkConst ``Eq.refl [u]) newTy lhsTerm
         })
       match r with
       | .ok _ => return (true, "defeq")
       | .error e => return (false, s!"not definitionally equal: {(← e.toMessageData.toString).take 300}")
     catch e => return (false, s!"replay failed: {(← e.toMessageData.toString).take 300}")
+
+def gate2bIsDef : ConstantInfo → Bool
+  | .defnInfo _ => true
+  | _ => false
 
 partial def gate2bSameDef (all : Std.HashMap Name ConstantInfo) (c : Name) (visiting : NameSet := {}) : CommandElabM (Bool × String) := do
   if let some r := (← gate2bDefMemo.get)[c]? then return r
@@ -159,9 +174,9 @@ partial def gate2bSameDef (all : Std.HashMap Name ConstantInfo) (c : Name) (visi
     let vis' := visiting.insert c
     let closure := statementReach all [c]
     for (dep, ci) in closure.toList do
-      if dep != c && !vis'.contains dep && gate2bIsDef ci then
+      if dep != c && !vis'.contains dep && gate2bIsDefOrOpaque ci then
         if let some nci := env.find? dep then
-          if gate2bIsDef nci && (← gate2bDefMemo.get)[dep]?.isNone then
+          if gate2bIsDefOrOpaque nci && gate2bKind ci == gate2bKind nci && (← gate2bDefMemo.get)[dep]?.isNone then
             let _ ← gate2bSameDef all dep vis'
   if let some r := (← gate2bDefMemo.get)[c]? then return r
   let r ← gate2bSameDefCore all c c
@@ -282,8 +297,8 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
   withoutModifyingEnv do
     let env ← getEnv
     match all[oldN]?, env.find? newN with
-    | none, _ => logInfo m!"GATE2B_FAIL old={oldN} new={newN} reason=old_name_not_in_export"
     | _, none => logInfo m!"GATE2B_FAIL old={oldN} new={newN} reason=new_name_not_found"
+    | none, _ => logInfo m!"GATE2B_FAIL old={oldN} new={newN} reason=old_name_not_in_export"
     | some oldCi, some newCi =>
       -- the tolerant build keeps a module whose declaration failed: that declaration then stands on `sorryAx`, and so does
       -- everything built on it. Only a declaration with nothing but the three standard axioms is a translation.
@@ -336,8 +351,8 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
       for c in boundary.toList do
         match all[c]?, env.find? c with
         | some ci, some native =>
-          -- a library DEFINITION: same type is not enough, the meaning must be the same (decided below, by the kernel)
-          if gate2bIsDef ci && gate2bIsDef native then
+          -- a library DEFINITION or OPAQUE (`irreducible_def`): same type is not enough, the meaning must be the same (decided below, by the kernel)
+          if gate2bIsDefOrOpaque ci && gate2bIsDefOrOpaque native && gate2bKind ci == gate2bKind native then
             defsToCheck := c :: defsToCheck
           else if !(tengokuCompatible false true ci native) then
             match gate2bInductRoot ci, gate2bInductRoot native with
@@ -496,7 +511,21 @@ def gate2bMapCiNames (rn : Name → Name) (ci : ConstantInfo) : ConstantInfo :=
   | .ctorInfo i => .ctorInfo { i with name := rn i.name, type := me i.type, induct := rn i.induct }
   | .recInfo i => .recInfo { i with name := rn i.name, type := me i.type, all := i.all.map rn, rules := i.rules.map fun r => { r with ctor := rn r.ctor, rhs := me r.rhs } }
 
-/-- Align exported root-namespace declarations `c` that `roots_tree.py` moved to `pfx ++ c` in `Tengoku.<Ns>`. -/
+partial def gate2bSplitPrivateName? : Name → Option (Name × Name)
+  | .num p 0 =>
+    let rec stripPriv : Name → Option Name
+      | .str .anonymous "_private" => some .anonymous
+      | .str pre s => (·.str s) <$> stripPriv pre
+      | .num pre k => (·.num k) <$> stripPriv pre
+      | .anonymous => none
+    (·, .anonymous) <$> stripPriv p
+  | .str pre s => (fun (m, u) => (m, u.str s)) <$> gate2bSplitPrivateName? pre
+  | .num pre k => (fun (m, u) => (m, u.num k)) <$> gate2bSplitPrivateName? pre
+  | .anonymous => none
+
+/-- Align exported root-namespace declarations `c` that `roots_tree.py` moved to `pfx ++ c` in `Tengoku.<Ns>`,
+as well as module-scoped `_private.<OldMod>.0.<User>` helpers (such as `irreducible_def` backing opaques) whose
+in-tree module moved to `pfx ++ <OldMod>`. -/
 elab "#gate2_qualify_roots " pfxsStr:str : command => do
   let pfxs := (pfxsStr.getString.splitOn ",").filter (· != "") |>.map parseDottedName
   if pfxs.isEmpty then return
@@ -504,11 +533,23 @@ elab "#gate2_qualify_roots " pfxsStr:str : command => do
   let env ← getEnv
   let mut renamed : Std.HashMap Name Name := {}
   for (c, _) in all.toList do
-    for pfx in pfxs do
-      let cand := pfx ++ c
-      if (env.find? cand).isSome then
-        renamed := renamed.insert c cand
-        break
+    if let some (oldMod, userDecl) := gate2bSplitPrivateName? c then
+      for pfx in pfxs do
+        let modPfx := Name.num (`_private ++ pfx ++ oldMod) 0
+        let cand1 := modPfx ++ userDecl
+        let cand2 := modPfx ++ pfx ++ userDecl
+        if (env.find? cand1).isSome then
+          renamed := renamed.insert c cand1
+          break
+        else if (env.find? cand2).isSome then
+          renamed := renamed.insert c cand2
+          break
+    else
+      for pfx in pfxs do
+        let cand := pfx ++ c
+        if (env.find? cand).isSome then
+          renamed := renamed.insert c cand
+          break
   if !renamed.isEmpty then
     let rn (n : Name) : Name := renamed.getD n n
     let mut updated : Std.HashMap Name ConstantInfo := {}

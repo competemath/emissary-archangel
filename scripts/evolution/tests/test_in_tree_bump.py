@@ -1154,6 +1154,105 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             self.assertEqual(hom_rec["name"], "Tengoku.Tauceti.Polynomial.derivative_hermite")
             self.assertEqual(hom_rec["base_name"], "Polynomial.derivative_hermite")
 
+            # Wave 2 residual repairs: NullMeasurableSet, RingEquiv.ofClass, ofSetLike, ofLinearEquiv,
+            # multiline AlgEquiv commutes', WfDvdMonoid where wf, renamed induction arms, End.asHom,
+            # portfolio letI/haveI headers, docstring+comment option placement, and selective-import tactics.
+            import portfolio as pf_mod
+
+            f_mig3 = elib / "Mig3.lean"
+            f_mig3.write_text(
+                "module\n"
+                "public import Tengoku.Seed.Algebra.GroupWithZero.Associated\n"
+                "def cut (u hS S) := ((Lp.memLp u).indicator hS).toLp (S.indicator u)\n"
+                "def meq (e y) := Ideal.mem_map_of_equiv (pathAlgebraEquiv e) y\n"
+                "instance : PartialOrder (Subcoalgebra R C) := .ofSetLike (Subcoalgebra R C) C\n"
+                "def bc (l h1 hm) := AlgEquiv.ofLinearEquiv l h1 hm\n"
+                "def tw : A ≃ₐ[R] A where\n"
+                "  toFun := id\n"
+                "  invFun := id\n"
+                "  commutes' r := by\n"
+                "    exact rfl\n"
+                "instance : WfDvdMonoid α where\n"
+                "  wf := by\n"
+                "    exact hwf\n"
+                "theorem ind_t (n : Nat) : True := by\n"
+                "  induction n using Nat.strong_induction_on with\n"
+                "  | h n ih => trivial\n"
+                "def end_hom (e) := e.toModuleCatHom\n"
+                "/-- Docstring before comment. -/\n"
+                "-- Intervening line comment\n"
+                "lemma doc_comment_slow : True := by\n"
+                "  trivial\n"
+                "theorem leti_stmt (x : Nat) :\n"
+                "    letI := inst1\n"
+                "    haveI : Fact True := ⟨trivial⟩\n"
+                "    x = x := by\n"
+                "  simp\n",
+                encoding="utf-8",
+            )
+            elog3 = (
+                "error: Mig3.lean:3:44: Application type mismatch: The argument\n"
+                "  hS\n"
+                "has type\n"
+                "  MeasurableSet S\n"
+                "but is expected to have type\n"
+                "  NullMeasurableSet S μ\n"
+                "error: Mig3.lean:4:40: Application type mismatch: The argument\n"
+                "  pathAlgebraEquiv e\n"
+                "has type\n"
+                "  A ≃ₐ[k] B\n"
+                "but is expected to have type\n"
+                "  A ≃+* B\n"
+                "error: Mig3.lean:5:46: Function expected at\n"
+                "  PartialOrder.ofSetLike (Subcoalgebra R C)\n"
+                "error: Mig3.lean:6:45: Application type mismatch: The argument\n"
+                "  h1\n"
+                "error: Mig3.lean:10:2: `commutes'` is not a field of structure `AlgEquiv`\n"
+                "error: Mig3.lean:12:25: invalid {...} notation, structure type expected\n"
+                "error: Mig3.lean:17:4: Invalid alternative name `h`: Expected `ind`\n"
+                "error: Mig3.lean:18:21: Invalid field `toModuleCatHom`: The environment does not contain `CategoryTheory.End.toModuleCatHom`\n"
+            )
+            n_exp3, _ = eng_mod.fix_expired_deprecations(elib, elog3)
+            n_alt3, _ = eng_mod.fix_renamed_alternatives(elib, elog3)
+            n_mig3, _ = eng_mod.fix_v438_api_migrations(elib, elog3)
+            # After multi-line migrations shift lines (+1 net line), next round reports timeout at line 23:
+            n_opt3, _ = eng_mod.fix_declaration_options(
+                elib,
+                "error: Mig3.lean:23:2: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached\n",
+            )
+            self.assertEqual(n_exp3, 1)
+            self.assertEqual(n_mig3, 6)
+            self.assertEqual(n_alt3, 1)
+            self.assertGreaterEqual(n_opt3, 2)
+            fixed_mig3 = f_mig3.read_text(encoding="utf-8")
+            self.assertIn("indicator hS.nullMeasurableSet", fixed_mig3)
+            self.assertIn("(RingEquiv.ofClass (pathAlgebraEquiv e))", fixed_mig3)
+            self.assertIn(".ofSetLike (Subcoalgebra R C)\n", fixed_mig3)
+            self.assertIn("AlgEquiv.ofLinearEquiv l hm\n", fixed_mig3)
+            self.assertIn(":= AlgEquiv.ofCommutes {", fixed_mig3)
+            self.assertIn("fun r => by", fixed_mig3)
+            self.assertIn("instance : WfDvdMonoid α := by\n", fixed_mig3)
+            self.assertIn("| ind n ih => trivial", fixed_mig3)
+            self.assertIn("e.asHom.toModuleCatHom", fixed_mig3)
+            self.assertLess(
+                fixed_mig3.index("set_option maxHeartbeats 6400000 in"),
+                fixed_mig3.index("/-- Docstring before comment. -/"),
+            )
+
+            # Verify portfolio.py skips `letI`/`haveI` inside theorem statements and filters non-imported tactics!
+            pf_lines = fixed_mig3.splitlines()
+            pf_blocks = pf_mod.blocks(pf_lines)
+            leti_ln = next(i + 1 for i, l in enumerate(pf_lines) if l.startswith("theorem leti_stmt"))
+            leti_blk = next(b for b in pf_blocks if b[0] <= leti_ln <= b[1])
+            filtered_tacs = pf_mod._tactics_for_file(pf_lines, pf_mod.TACTICS)
+            self.assertNotIn("aesop", filtered_tacs)
+            self.assertNotIn("linarith", filtered_tacs)
+            self.assertIn("grind", filtered_tacs)
+            rew = pf_mod.rewrite(pf_lines, leti_blk, filtered_tacs)
+            self.assertIsNotNone(rew)
+            rew_txt = "\n".join(rew[0])
+            self.assertIn("letI := inst1\n    haveI : Fact True := ⟨trivial⟩\n    x = x := by\n  first", rew_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,9 @@ INVALID_FIELD_AT = re.compile(
     r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid field `([^`]+)`: The environment does not contain `([^`]+)`"
 )
 UNHANDLED_ZERO_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid alternative name `zero`: There are no unhandled alternatives")
+RENAMED_ALT_AT = re.compile(
+    r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid alternative name `([A-Za-z_][\w']*)`: Expected `([A-Za-z_][\w']*)`\s*$"
+)
 DFUNLIKE_NAMED_F_AT = re.compile(
     r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid argument name `([A-Za-z_][\w']*)` for function `DFunLike\.coe`"
 )
@@ -171,6 +174,10 @@ def fix_expired_deprecations(lib: Path, log: str, table_path: Path = EXPIRED_DEP
                     new_field = target_n[len(old_pfx) + 1 :]
                     if new_field and new_field != field_short:
                         by_file.setdefault(safe_path, []).append((int(mf.group(2)), int(mf.group(3)), field_short, new_field))
+            elif full_n == f"CategoryTheory.End.{field_short}" and field_short != "asHom":
+                by_file.setdefault(safe_path, []).append((int(mf.group(2)), int(mf.group(3)), field_short, f"asHom.{field_short}"))
+            elif full_n == f"CategoryTheory.Aut.{field_short}" and field_short != "asIso":
+                by_file.setdefault(safe_path, []).append((int(mf.group(2)), int(mf.group(3)), field_short, f"asIso.{field_short}"))
     total = files = 0
     ident_tail = re.compile(r"[\w']")
     for path, items in sorted(by_file.items()):
@@ -274,23 +281,186 @@ def fix_unhandled_zero_alternatives(lib: Path, log: str) -> tuple[int, int]:
     return total, files
 
 
+def fix_renamed_alternatives(lib: Path, log: str) -> tuple[int, int]:
+    """Rename `| <old> ... =>` induction/cases arms when Lean reports a single expected alternative name
+    `Invalid alternative name '<old>': Expected '<new>'` (e.g. `Nat.strong_induction_on`: `| h n ih =>` -> `| ind n ih =>`)."""
+    by_file: dict[Path, list[tuple[int, int, str, str]]] = {}
+    for ln in log.splitlines():
+        m = RENAMED_ALT_AT.match(ln)
+        if m:
+            sp = _safe_lib_file(lib, m.group(1))
+            if sp is not None and m.group(4) != m.group(5):
+                by_file.setdefault(sp, []).append((int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)))
+    total = files = 0
+    for path, items in sorted(by_file.items()):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        changed = False
+        for lno, col, old_a, new_a in sorted(set(items), reverse=True):
+            idx = lno - 1
+            if idx < 0 or idx >= len(lines):
+                continue
+            txt = lines[idx]
+            arm_re = re.compile(rf"(\|[ \t]*){re.escape(old_a)}(?![\w'])")
+            m_arm = arm_re.search(txt, max(0, col - 4), min(len(txt), col + len(old_a) + 12))
+            if m_arm:
+                lines[idx] = txt[: m_arm.start()] + m_arm.group(1) + new_a + txt[m_arm.end() :]
+                changed = True
+                total += 1
+        if changed:
+            path.write_text("".join(lines), encoding="utf-8")
+            files += 1
+    return total, files
+
+
 def _consume_lean_atom(txt: str, start: int) -> int:
-    """End offset of one atomic Lean argument (`ident` or balanced `(...)`) at `start`, or -1."""
+    """End offset of one atomic Lean argument (`ident` or balanced `(...)`/`[...]`/`{...}`/`⟨...⟩`) at `start`, or -1."""
     if start < 0 or start >= len(txt):
         return -1
-    if txt[start] == "(":
+    pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
+    if txt[start] in pairs:
+        open_c, close_c = txt[start], pairs[txt[start]]
         depth = 0
         for idx in range(start, len(txt)):
             ch = txt[idx]
-            if ch == "(":
+            if ch == open_c:
                 depth += 1
-            elif ch == ")":
+            elif ch == close_c:
                 depth -= 1
                 if depth == 0:
                     return idx + 1
         return -1
     m = re.match(r"[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w.']*", txt[start:])
     return (start + m.end()) if m else -1
+
+
+_MORPHISM_COERCERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"→\+\*|\bRingHom\b"), "RingHomClass.toRingHom"),
+    (re.compile(r"≃\+\*|\bRingEquiv\b"), "RingEquiv.ofClass"),
+    (re.compile(r"→ₐc\[|\bBialgHom\b"), "BialgHom.ofClass"),
+    (re.compile(r"→ₗc\[|\bCoalgHom\b"), "CoalgHom.ofClass"),
+    (re.compile(r"→ₐ\[|\bAlgHom\b"), "AlgHom.ofClass"),
+    (re.compile(r"≃ₐ\[|\bAlgEquiv\b"), "AlgEquiv.ofClass"),
+    (re.compile(r"→ₗ\[|\bLinearMap\b"), "LinearMap.ofClass"),
+    (re.compile(r"→\*₀|\bMonoidWithZeroHom\b"), "MonoidWithZeroHomClass.toMonoidWithZeroHom"),
+    (re.compile(r"→\*(?![₀+])|\bMonoidHom\b"), "MonoidHomClass.toMonoidHom"),
+    (re.compile(r"≃\*|\bMulEquiv\b"), "MulEquiv.ofClass"),
+    (re.compile(r"→\+(?!\*)|\bAddMonoidHom\b"), "AddMonoidHomClass.toAddMonoidHom"),
+    (re.compile(r"≃\+(?!\*)|\bAddEquiv\b"), "AddEquiv.ofClass"),
+)
+
+
+def _match_expected_coercer(body: str) -> str | None:
+    m_exp = re.search(r"expected to have type\s+([\s\S]+)", body)
+    if not m_exp:
+        return None
+    exp_txt = m_exp.group(1)
+    for rx, fn in _MORPHISM_COERCERS:
+        if rx.search(exp_txt):
+            return fn
+    return None
+
+
+def _rewrite_multiline_algequiv_commutes(lines: list[str], err_lno: int) -> bool:
+    """Rewrite multi-line `: ... ≃ₐ[...] ... where ... commutes' ... := ...` or `{ toFun := ... commutes' ... := ... }`
+    to `AlgEquiv.ofCommutes { ... } (fun ... => ...)` when `commutes'` is the trailing field."""
+    idx = err_lno - 1
+    if idx < 0 or idx >= len(lines):
+        return False
+    m_comm = re.match(r"^([ \t]+)commutes'(?![\w'])([^:=\n]*?):=(.*)$", lines[idx].rstrip("\r\n"))
+    if not m_comm:
+        return False
+    f_ind, binders_raw, rhs_first = m_comm.group(1), m_comm.group(2).strip(), m_comm.group(3)
+    eol = "\r\n" if lines[idx].endswith("\r\n") else ("\n" if lines[idx].endswith("\n") else "")
+
+    # Case 1: brace literal `{ toFun := ...\n  ...\n  commutes' ... := ... }`
+    open_idx = -1
+    for p in range(idx - 1, max(-1, idx - 80), -1):
+        s = lines[p].lstrip(" \t")
+        if s.startswith("{") and ("toFun" in lines[p] or (p + 1 < idx and "toFun" in lines[p + 1])):
+            open_idx = p
+            break
+        if p < idx - 1 and lines[p].strip() and (len(lines[p]) - len(s)) < len(f_ind) and not s.startswith("--"):
+            break
+    if open_idx >= 0:
+        end_idx = idx
+        while end_idx < len(lines) and "}" not in lines[end_idx]:
+            if end_idx > idx and lines[end_idx].strip():
+                ind_e = len(lines[end_idx]) - len(lines[end_idx].lstrip(" \t"))
+                if ind_e <= len(f_ind):
+                    return False
+            end_idx += 1
+        if end_idx >= len(lines):
+            return False
+        close_ln = lines[end_idx].rstrip("\r\n")
+        rbrace = close_ln.rfind("}")
+        if rbrace < 0 or close_ln[rbrace + 1 :].strip():
+            return False
+        open_ln = lines[open_idx].rstrip("\r\n")
+        lbrace = open_ln.find("{")
+        before_b = open_ln[:lbrace]
+        after_b = open_ln[lbrace + 1 :].strip()
+        comm_lines = [lines[k].rstrip("\r\n") for k in range(idx, end_idx + 1)]
+        comm_lines[-1] = comm_lines[-1][: comm_lines[-1].rfind("}")].rstrip()
+        first_rhs = comm_lines[0].split(":=", 1)[1]
+        lam_head = f"{f_ind}fun {binders_raw} =>" if binders_raw else f"{f_ind}"
+        comm_body = [f"{lam_head}{first_rhs}"] + comm_lines[1:]
+        mid_lines = [lines[k].rstrip("\r\n") for k in range(open_idx + 1, idx)]
+        if after_b:
+            mid_lines = [f"{f_ind}{after_b}"] + mid_lines
+        base_ind = " " * (len(open_ln) - len(open_ln.lstrip(" \t")))
+        repl = (
+            [f"{before_b}AlgEquiv.ofCommutes {{"]
+            + mid_lines
+            + [f"{base_ind}}} ("]
+            + comm_body
+            + [f"{base_ind})"]
+        )
+        lines[open_idx : end_idx + 1] = [ln + eol for ln in repl]
+        return True
+
+    # Case 2: `def foo ... : ... ≃ₐ[...] ... where` with `commutes'` as final field
+    where_idx = -1
+    for p in range(idx - 1, max(-1, idx - 120), -1):
+        raw_p = lines[p].rstrip("\r\n")
+        s = raw_p.lstrip(" \t")
+        if not s or s.startswith("--"):
+            continue
+        ind_p = len(raw_p) - len(s)
+        if ind_p < len(f_ind):
+            if re.search(r"\bwhere[ \t]*$", raw_p):
+                where_idx = p
+            break
+    if where_idx < 0:
+        return False
+    end_idx = idx + 1
+    while end_idx < len(lines):
+        raw_e = lines[end_idx].rstrip("\r\n")
+        s_e = raw_e.lstrip(" \t")
+        if not s_e or s_e.startswith("--"):
+            k = end_idx + 1
+            while k < len(lines) and (not lines[k].strip() or lines[k].lstrip(" \t").startswith("--")):
+                k += 1
+            if k >= len(lines) or (len(lines[k]) - len(lines[k].lstrip(" \t"))) <= len(f_ind):
+                break
+            end_idx += 1
+            continue
+        if (len(raw_e) - len(s_e)) < len(f_ind):
+            break
+        if (len(raw_e) - len(s_e)) == len(f_ind):
+            if re.match(r"^[A-Za-z_][\w']*\b.*:=", s_e) and not s_e.startswith(
+                ("theorem ", "lemma ", "def ", "abbrev ", "instance ", "private ", "protected ", "noncomputable ")
+            ):
+                return False  # another field after `commutes'`
+            break
+        end_idx += 1
+    hdr_ln = re.sub(r"[ \t]*\bwhere[ \t]*$", " := AlgEquiv.ofCommutes {", lines[where_idx].rstrip("\r\n"))
+    base_ind = " " * (len(hdr_ln) - len(hdr_ln.lstrip(" \t")))
+    mid_lines = [lines[k].rstrip("\r\n") for k in range(where_idx + 1, idx)]
+    lam_head = f"{f_ind}fun {binders_raw} =>" if binders_raw else f"{f_ind}"
+    comm_body = [f"{lam_head}{rhs_first}"] + [lines[k].rstrip("\r\n") for k in range(idx + 1, end_idx)]
+    repl = [hdr_ln] + mid_lines + [f"{base_ind}}} ("] + comm_body + [f"{base_ind})"]
+    lines[where_idx:end_idx] = [ln + eol for ln in repl]
+    return True
 
 
 def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
@@ -321,13 +491,18 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
 
     edits_by_file: dict[Path, list[tuple[int, int, str]]] = {}
     for sp, lno, col, body in blocks_log:
-        if "Application type mismatch" in body and ("→+*" in body or "RingHom" in body):
-            if re.search(r"has type\s+(?:Type|Sort)\b", body):
-                edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_ringhom"))
-            elif re.search(r"expected to have type\s+[\s\S]*?(?:→\+\*|\bRingHom\b)", body):
-                edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_or_to_ringhom"))
-            else:
-                edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_ringhom"))
+        if (
+            ("Application type mismatch" in body or "Type mismatch" in body)
+            and re.search(r"has type\s+[\s\S]*?\bMeasurableSet\b", body)
+            and re.search(r"expected to have type\s+[\s\S]*?\bNullMeasurableSet\b", body)
+        ):
+            edits_by_file.setdefault(sp, []).append((lno, col, "null_measurable_set"))
+        elif "Application type mismatch" in body and ("→+*" in body or "RingHom" in body) and re.search(r"has type\s+(?:Type|Sort)\b", body):
+            edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_ringhom"))
+        elif "Application type mismatch" in body and (coercer := _match_expected_coercer(body)) is not None:
+            edits_by_file.setdefault(sp, []).append((lno, col, f"coerce_hom:{coercer}"))
+        elif "Application type mismatch" in body:
+            edits_by_file.setdefault(sp, []).append((lno, col, "of_linear_equiv_arity"))
         elif (
             "Type mismatch" in body
             and re.search(r"has type\s+[\s\S]*?(?:→|->)\s*Prop\b", body)
@@ -342,12 +517,16 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
             edits_by_file.setdefault(sp, []).append((lno, col, "mvpoly_coeff_short"))
         elif "Function expected at" in body and re.search(r"term has type\s+Set\b", body):
             edits_by_file.setdefault(sp, []).append((lno, col, "set_pred_app"))
+        elif "Function expected at" in body:
+            edits_by_file.setdefault(sp, []).append((lno, col, "of_set_like_or_linear_equiv"))
         elif m_om := re.search(r"cannot omit referenced section variable `([^`]+)`", body):
             edits_by_file.setdefault(sp, []).append((lno, col, f"cannot_omit:{m_om.group(1)}"))
         elif re.search(r"Invalid argument name `α` for function `(?:_root_\.)?Metric\.[A-Za-z_][\w']*`", body):
             edits_by_file.setdefault(sp, []).append((lno, col, "metric_alpha_to_X"))
         elif "`commutes'` is not a field of structure `AlgEquiv`" in body:
             edits_by_file.setdefault(sp, []).append((lno, col, "algequiv_of_commutes"))
+        elif "invalid {...} notation, structure type expected" in body:
+            edits_by_file.setdefault(sp, []).append((lno, col, "wfdvd_where_wf"))
 
     prod_re = re.compile(
         r"\b((?:Finset\.)?(?:prod_le_prod_of_subset_of_one_le|prod_le_prod|prod_le_one|one_le_prod))\b(?!₀)"
@@ -367,7 +546,18 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
             txt = lines[lno - 1]
             eol = "\r\n" if txt.endswith("\r\n") else ("\n" if txt.endswith("\n") else "")
             core = txt[: len(txt) - len(eol)] if eol else txt
-            if kind in ("multilinear_ringhom", "multilinear_or_to_ringhom"):
+            if kind == "null_measurable_set":
+                if 0 <= col < len(core):
+                    end_atom = _consume_lean_atom(core, col)
+                    if end_atom > col and not core[end_atom:].startswith(".nullMeasurableSet"):
+                        atom = core[col:end_atom]
+                        if not atom.endswith(".nullMeasurableSet"):
+                            wrapped = f"{atom}.nullMeasurableSet" if (atom.startswith("(") and atom.endswith(")")) or re.fullmatch(r"[\w.']+", atom) else f"({atom}).nullMeasurableSet"
+                            lines[lno - 1] = core[:col] + wrapped + core[end_atom:] + eol
+                            changed = True
+                            total += 1
+            elif kind == "multilinear_ringhom" or kind.startswith("coerce_hom:"):
+                coercer_fn = kind.split(":", 1)[1] if kind.startswith("coerce_hom:") else "RingHomClass.toRingHom"
                 if 0 <= col < len(core) and re.search(r"\bMultilinearMap[ \t]+$", core[:col]):
                     if not core[col:].startswith("(RingHom.id ") and not core[col:].startswith("(_root_.RingHom.id "):
                         end_atom = _consume_lean_atom(core, col)
@@ -376,17 +566,68 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
                             lines[lno - 1] = core[:col] + f"(RingHom.id {atom})" + core[end_atom:] + eol
                             changed = True
                             total += 1
-                elif kind == "multilinear_or_to_ringhom" and 0 <= col < len(core):
+                elif kind.startswith("coerce_hom:") and 0 <= col < len(core):
                     end_atom = _consume_lean_atom(core, col)
                     if end_atom > col:
                         atom = core[col:end_atom]
                         inner = atom.lstrip("(")
                         if not inner.startswith(
-                            ("RingHomClass.toRingHom", "_root_.RingHomClass.toRingHom", "RingHom.id", "_root_.RingHom.id")
+                            (coercer_fn, f"_root_.{coercer_fn}", "RingHom.id", "_root_.RingHom.id")
                         ):
-                            lines[lno - 1] = core[:col] + f"(RingHomClass.toRingHom {atom})" + core[end_atom:] + eol
+                            lines[lno - 1] = core[:col] + f"({coercer_fn} {atom})" + core[end_atom:] + eol
                             changed = True
                             total += 1
+            elif kind in ("of_set_like_or_linear_equiv", "of_linear_equiv_arity"):
+                m_sl = re.search(r"((?:(?:PartialOrder|LE)\.)?\.?ofSetLike[ \t]+)", core) if kind == "of_set_like_or_linear_equiv" else None
+                if m_sl and "ofSetLike" in m_sl.group(1):
+                    p1 = m_sl.end()
+                    e1 = _consume_lean_atom(core, p1)
+                    if e1 > p1:
+                        p2 = e1
+                        while p2 < len(core) and core[p2] in " \t":
+                            p2 += 1
+                        e2 = _consume_lean_atom(core, p2)
+                        if e2 > p2 and (not core[e2:].strip() or core[e2:].lstrip().startswith("--")):
+                            lines[lno - 1] = core[:e1] + core[e2:] + eol
+                            changed = True
+                            total += 1
+                else:
+                    win_lo = max(0, lno - 3)
+                    win_hi = min(len(lines), lno + 4)
+                    chunk = "".join(lines[win_lo:win_hi])
+                    m_ole = re.search(r"\b(?:AlgEquiv\.)?ofLinearEquiv[ \t\r\n]+", chunk)
+                    if m_ole:
+                        a1_s = m_ole.end()
+                        a1_e = _consume_lean_atom(chunk, a1_s)
+                        while a1_e > a1_s and a1_e < len(chunk) and chunk[a1_e] == ".":
+                            nxt = _consume_lean_atom(chunk, a1_e + 1)
+                            if nxt > a1_e + 1:
+                                a1_e = nxt
+                            else:
+                                break
+                        if a1_e > a1_s:
+                            a2_s = a1_e
+                            while a2_s < len(chunk) and chunk[a2_s] in " \t\r\n":
+                                a2_s += 1
+                            a2_e = _consume_lean_atom(chunk, a2_s)
+                            if a2_e > a2_s:
+                                a3_s = a2_e
+                                while a3_s < len(chunk) and chunk[a3_s] in " \t\r\n":
+                                    a3_s += 1
+                                if a3_s < len(chunk) and chunk[a3_s : a3_s + 2] == "<|":
+                                    a3_s += 2
+                                    while a3_s < len(chunk) and chunk[a3_s] in " \t\r\n":
+                                        a3_s += 1
+                                    new_chunk = chunk[:a1_e] + " <| " + chunk[a3_s:]
+                                    lines[win_lo:win_hi] = new_chunk.splitlines(keepends=True)
+                                    changed = True
+                                    total += 1
+                                elif _consume_lean_atom(chunk, a3_s) > a3_s:
+                                    sep_ws = chunk[a1_e:a2_s] or " "
+                                    new_chunk = chunk[:a1_e] + sep_ws + chunk[a3_s:]
+                                    lines[win_lo:win_hi] = new_chunk.splitlines(keepends=True)
+                                    changed = True
+                                    total += 1
             elif kind == "set_of_pred":
                 if 0 <= col < len(core) and re.search(r":=[ \t]*$", core[:col]):
                     rhs = core[col:]
@@ -455,6 +696,17 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
                     lines[lno - 1] = core[: m_ae.start()] + repl_ae + core[m_ae.end() :] + eol
                     changed = True
                     total += 1
+                elif _rewrite_multiline_algequiv_commutes(lines, lno):
+                    changed = True
+                    total += 1
+            elif kind == "wfdvd_where_wf":
+                if "WfDvdMonoid" in core and re.search(r"\bwhere[ \t]*$", core) and lno < len(lines):
+                    m_wf = re.match(r"^[ \t]+wf[ \t]*:=(.*)$", lines[lno].rstrip("\r\n"))
+                    if m_wf:
+                        lines[lno - 1] = re.sub(r"[ \t]*\bwhere[ \t]*$", f" :={m_wf.group(1)}", core) + eol
+                        del lines[lno]
+                        changed = True
+                        total += 1
         if changed:
             path.write_text("".join(lines), encoding="utf-8")
             files += 1
@@ -596,7 +848,23 @@ def fix_declaration_options(lib: Path, log: str, include_defeq_compat: bool = Fa
                                 changed = True
                                 total += 1
                 if to_add:
-                    plain[s - 1 : s - 1] = to_add
+                    ins_i = s - 1
+                    while ins_i > 0:
+                        prev_s = plain[ins_i - 1].strip()
+                        if not prev_s:
+                            break
+                        if prev_s.startswith(("--", "@[")) or re.match(r"^(?:omit|include|variable)\b.*\bin$", prev_s):
+                            ins_i -= 1
+                            continue
+                        if prev_s.endswith("-/"):
+                            k = ins_i - 1
+                            while k >= 0 and "/--" not in plain[k] and "/-!" not in plain[k] and not plain[k].lstrip().startswith("/-"):
+                                k -= 1
+                            if k >= 0 and plain[k].lstrip().startswith("/--"):
+                                ins_i = k
+                                continue
+                        break
+                    plain[ins_i:ins_i] = to_add
                     changed = True
                     total += len(to_add)
         if changed:
@@ -715,10 +983,24 @@ def repair(a: argparse.Namespace) -> None:
         summary["dfunlike_named_f_fixed"] = nf
         if nffiles:
             summary["files_changed"].append(f"({nffiles} files by fix_dfunlike_named_f)")
+        nra, nrafiles = fix_renamed_alternatives(lib, log)
+        summary["renamed_alts_fixed"] = nra
+        if nrafiles:
+            summary["files_changed"].append(f"({nrafiles} files by fix_renamed_alternatives)")
+        pre_mig_counts = {
+            sp: len(sp.read_text(encoding="utf-8", errors="replace").splitlines())
+            for rel in error_rels
+            if (sp := _safe_lib_file(lib, rel)) is not None
+        }
         nm, nmfiles = fix_v438_api_migrations(lib, log)
         summary["v438_api_migrations_fixed"] = nm
         if nmfiles:
             summary["files_changed"].append(f"({nmfiles} files by fix_v438_api_migrations)")
+        shifted_paths = {
+            sp
+            for sp, old_cnt in pre_mig_counts.items()
+            if len(sp.read_text(encoding="utf-8", errors="replace").splitlines()) != old_cnt
+        }
         zero_paths = {
             sp
             for ln in log.splitlines()
@@ -728,12 +1010,12 @@ def repair(a: argparse.Namespace) -> None:
         summary["unhandled_zero_alts_fixed"] = nz
         if nzfiles:
             summary["files_changed"].append(f"({nzfiles} files by fix_unhandled_zero_alternatives)")
-        prior_edits = n + ne + nf + nm + nz
+        prior_edits = n + ne + nf + nra + nm + nz
         no, nofiles = fix_declaration_options(
             lib,
             log,
             include_defeq_compat=(a.round >= 2 or prior_edits == 0),
-            skip_paths=zero_paths if nzfiles else set(),
+            skip_paths=(zero_paths if nzfiles else set()) | shifted_paths,
         )
         summary["decl_options_added"] = no
         if nofiles:
@@ -789,6 +1071,7 @@ def repair(a: argparse.Namespace) -> None:
         or summary["dfunlike_named_f_fixed"]
         or summary["v438_api_migrations_fixed"]
         or summary["unhandled_zero_alts_fixed"]
+        or summary.get("renamed_alts_fixed", 0)
         or summary["decl_options_added"]
     )
     Path(a.out).write_text(json.dumps(summary, indent=1))

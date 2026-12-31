@@ -55,10 +55,18 @@ private def tryCoerceArg (env : Environment) (a : Expr) (bty : Expr) : MetaM (Op
   let btyHead := (← Meta.whnfD (← instantiateMVars bty)).getAppFn
   let coercer? : Option Name := match btyHead with
     | .const `Set _ => some `Set.ofPred
+    | .const `NullMeasurableSet _ => some `MeasurableSet.nullMeasurableSet
     | .const `RingHom _ => some `RingHomClass.toRingHom
+    | .const `RingEquiv _ => if env.contains `RingEquiv.ofClass then some `RingEquiv.ofClass else some `RingEquivClass.toRingEquiv
     | .const `MonoidHom _ => some `MonoidHomClass.toMonoidHom
+    | .const `MonoidWithZeroHom _ => some `MonoidWithZeroHomClass.toMonoidWithZeroHom
+    | .const `MulEquiv _ => if env.contains `MulEquiv.ofClass then some `MulEquiv.ofClass else some `MulEquivClass.toMulEquiv
     | .const `AddMonoidHom _ => some `AddMonoidHomClass.toAddMonoidHom
+    | .const `AddEquiv _ => if env.contains `AddEquiv.ofClass then some `AddEquiv.ofClass else some `AddEquivClass.toAddEquiv
     | .const `AlgHom _ => if env.contains `AlgHom.ofClass then some `AlgHom.ofClass else some `AlgHomClass.toAlgHom
+    | .const `AlgEquiv _ => if env.contains `AlgEquiv.ofClass then some `AlgEquiv.ofClass else some `AlgEquivClass.toAlgEquiv
+    | .const `CoalgHom _ => if env.contains `CoalgHom.ofClass then some `CoalgHom.ofClass else some `CoalgHomClass.toCoalgHom
+    | .const `BialgHom _ => if env.contains `BialgHom.ofClass then some `BialgHom.ofClass else some `BialgHomClass.toBialgHom
     | .const `LinearMap _ => if env.contains `LinearMap.ofClass then some `LinearMap.ofClass else some `SemilinearMapClass.semilinearMap
     | _ => none
   match coercer? with

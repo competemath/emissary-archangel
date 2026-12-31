@@ -45,6 +45,50 @@ PROOF_ERROR = re.compile(
     re.I,
 )
 TACTICS = ["grind", "simp_all", "aesop", "omega", "norm_num", "positivity", "linarith", "decide", "tauto", "(ext; rfl)", "(ext; simp)"]
+CORE_TACTICS = frozenset({"grind", "simp_all", "omega", "decide", "(ext; rfl)", "(ext; simp)"})
+_OPT_TACTIC_IMPORT_SUBSTR = {
+    "aesop": ("Aesop",),
+    "norm_num": ("NormNum",),
+    "positivity": ("Positivity",),
+    "linarith": ("Linarith",),
+    "tauto": ("Tauto",),
+}
+_HEADER_IMP_RE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?([\w.«»]+)\s*$")
+
+
+def _tactics_for_file(lines: list[str], tactics: list[str]) -> list[str]:
+    """Filter default Mathlib/Aesop tactics to those whose syntax is imported by `lines` so `first | ...`
+    never fails to parse with `unknown tactic` in selective-import (`module` / `faithful`) files."""
+    imps: list[str] = []
+    in_blk = 0
+    for ln in lines:
+        s = ln.strip()
+        if in_blk:
+            in_blk += s.count("/-") - s.count("-/")
+            continue
+        if s.startswith("/-"):
+            if "-/" not in s or s.count("/-") > s.count("-/"):
+                in_blk = max(1, s.count("/-") - s.count("-/"))
+            continue
+        if not s or s.startswith("--") or s in ("module", "prelude"):
+            continue
+        m = _HEADER_IMP_RE.match(ln)
+        if not m:
+            break
+        imps.append(m.group(1))
+    if not imps:
+        return tactics
+    if any(
+        im in ("Mathlib", "Tengoku", "Mathlib.Tactic", "Tengoku.Seed", "Tengoku.Seed.Tactic")
+        for im in imps
+    ):
+        return tactics
+    out: list[str] = []
+    for t in tactics:
+        req = _OPT_TACTIC_IMPORT_SUBSTR.get(t)
+        if req is None or t in CORE_TACTICS or any(any(sub in im for sub in req) for im in imps):
+            out.append(t)
+    return out or [t for t in tactics if t in CORE_TACTICS] or tactics
 COMMAND_START = re.compile(
     r"^(?:@\[|/--|/-!|/-|--|theorem\b|lemma\b|def\b|abbrev\b|instance\b|structure\b|class\b|inductive\b|opaque\b|axiom\b|example\b|namespace\b|section\b|end\b|open\b|variable\b|"
     r"universe\b|set_option\b|attribute\b|#|macro\b|macro_rules\b|syntax\b|notation\b|infix|prefix\b|postfix\b|elab\b|mutual\b|noncomputable\b|private\b|protected\b|"
@@ -86,13 +130,15 @@ def header_end(text: str, start: int = 0) -> int:
 
 
 LET_HAVE = re.compile(r"(?<![\w.'])(?:let|have)(?![\w'.])")
+LET_HAVE_I = re.compile(r"(?<![\w.'])(?:letI|haveI|let|have)(?![\w'.])")
 WHERE = re.compile(r"(?<![\w.'])where(?![\w'.])")
 
 
-def statement_end(text: str, start: int = 0) -> int:
+def statement_end(text: str, start: int = 0, include_letI: bool = False) -> int:
     """Like header_end, for a statement that is to be SHOWN whole: a `:=` that belongs to a `let`/`have` inside the statement (`: let S := f x; S ≤ 1`)
     is not the end of it (header_end stops there: 36 of 8,352 manifest statements ended at `let f'`). A proof written as a structure instance has no `:=` before its
-    first field (`theorem t : A ↔ B where\n  mp h := …`): the top-level `where` ends the statement there, not the `:=` of `mp` (zflean `ZFSet.sep_empty_iff`: the record kept `where\n  mp h`)."""
+    first field (`theorem t : A ↔ B where\\n  mp h := …`): the top-level `where` ends the statement there, not the `:=` of `mp` (zflean `ZFSet.sep_empty_iff`: the record kept `where\\n  mp h`)."""
+    lh = LET_HAVE_I if include_letI else LET_HAVE
     depth, pending, i, n = 0, 0, start, len(text)
     while i < n:
         c = text[i]
@@ -112,7 +158,7 @@ def statement_end(text: str, start: int = 0) -> int:
             depth += 1
         elif c in ")]}⟩⦄":
             depth = max(0, depth - 1)
-        elif depth == 0 and (m := LET_HAVE.match(text, i)):
+        elif depth == 0 and (m := lh.match(text, i)):
             pending += 1
             i = m.end()
             continue
@@ -168,6 +214,20 @@ def _is_lead_in_segment(lines: list[str], s: int, e: int) -> bool:
     return False
 
 
+def _is_carry_comment_or_prefix(lines: list[str], s: int, e: int) -> bool:
+    """Once a `/-- … -/` docstring or `@[…]` attribute has started `carry`, keep `carry` attached across
+    any intervening `--` line comments or `omit`/`include`/`variable ... in` lines before the declaration."""
+    non_empty = [ln.strip() for ln in lines[s - 1 : e] if ln.strip()]
+    if not non_empty:
+        return True
+    if all(ln.startswith("--") for ln in non_empty):
+        return True
+    joined = " ".join(non_empty)
+    if re.match(r"^(?:omit|include|variable)\b.*\bin$", joined):
+        return True
+    return False
+
+
 def blocks(lines: list[str]) -> list[tuple[int, int]]:
     """(first, last) 1-based lines of every top-level command: a column-0 line that starts a command ends the previous one."""
     starts = [i + 1 for i, ln in enumerate(lines) if ln and not ln[0].isspace() and COMMAND_START.match(ln)]
@@ -178,7 +238,7 @@ def blocks(lines: list[str]) -> list[tuple[int, int]]:
     # a docstring or attribute line belongs to the declaration after it: merge a `/--`/`@[` block into the next one
     merged, carry = [], None
     for s, e in out:
-        if _is_lead_in_segment(lines, s, e):
+        if _is_lead_in_segment(lines, s, e) or (carry is not None and _is_carry_comment_or_prefix(lines, s, e)):
             carry = s if carry is None else carry
             continue
         merged.append((carry if carry is not None else s, e))
@@ -189,13 +249,13 @@ def blocks(lines: list[str]) -> list[tuple[int, int]]:
 
 
 def _theorem_assign_pos(lines: list[str], block: tuple[int, int]) -> tuple[int, int, int] | None:
-    """Return `(offset_in_block_text, 1_based_line, 0_based_col)` of a theorem/lemma's top-level `:=` (skipping `let`/`have` inside the statement), or None."""
+    """Return `(offset_in_block_text, 1_based_line, 0_based_col)` of a theorem/lemma's top-level `:=` (skipping `let`/`have`/`letI`/`haveI` inside the statement), or None."""
     s, e = block
     text = "\n".join(lines[s - 1 : e])
     m = BLOCK_THM_RE.search(text)
     if not m:
         return None
-    he = statement_end(text, m.start())
+    he = statement_end(text, m.start(), include_letI=True)
     if he < 0 or text[he : he + 2] != ":=":
         return None
     prefix = text[:he]
@@ -351,6 +411,7 @@ def apply(a: argparse.Namespace) -> None:
         if not path.exists():
             continue
         lines = path.read_text().split("\n")
+        file_tactics = _tactics_for_file(lines, tactics)
         bl = blocks(lines)
         per_block: dict[tuple[int, int], list[str]] = defaultdict(list)
         for line, _, msg in errs:
@@ -405,7 +466,7 @@ def apply(a: argparse.Namespace) -> None:
                 trial = list(lines)
                 ok = True
                 for line, col, msg in sorted(es, reverse=True):
-                    if not local_edit(trial, line, col, msg, tactics, block=b):
+                    if not local_edit(trial, line, col, msg, file_tactics, block=b):
                         ok = False
                         break
                 if ok:
@@ -415,7 +476,7 @@ def apply(a: argparse.Namespace) -> None:
                     report["rewritten"].append({"file": f, "line": b[0], "how": "in place", "errors": len(es)})
                     changed = True
                     continue
-            r = rewrite(lines, b, tactics)
+            r = rewrite(lines, b, file_tactics)
             if r is None:
                 report["skipped"]["no_header_end_or_not_a_theorem"] += 1
                 continue
