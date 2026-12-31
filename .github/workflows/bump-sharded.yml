@@ -340,6 +340,12 @@ jobs:
           echo "target_repo=$tr" >> "$GITHUB_OUTPUT"
           echo "TENGOKU_REPO=$tr" >> "$GITHUB_ENV"
           echo "TARGET_BRANCH=$tb" >> "$GITHUB_ENV"
+      - name: Free disk for whole-tree shard composition
+        if: inputs.key == '__evolution_tree__'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift /usr/lib/jvm /usr/share/miniconda /usr/local/share/powershell /usr/local/lib/node_modules /opt/az /usr/local/graalvm /usr/local/share/chromium || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo swapoff -a >/dev/null 2>&1 || true; sudo rm -f /mnt/swapfile /swapfile || true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { pattern: "shard-${{ inputs.key }}-*", path: shards, run-id: "${{ inputs.recut_from || github.run_id }}", github-token: "${{ github.token }}" }
       # a lane run that judged a shard again (bump-waves.yml regate) holds its new pack as regate-KEY-N: it takes the shard pack's place (fill_from.py promote)
@@ -428,6 +434,7 @@ jobs:
             rm -rf ../bundle-proposed ../lake-oleans
             mv ../evo-composed/bundle-proposed ../bundle-proposed
             if [ -d ../evo-composed/lake-oleans ]; then mv ../evo-composed/lake-oleans ../lake-oleans; fi
+            rm -rf ../shards ../fill-work ../regate-work ../evo-composed
             exit 0
           fi
           mkdir -p ../merged ../logs
@@ -466,7 +473,7 @@ jobs:
           echo "modes=$modes" >> "$GITHUB_OUTPUT"
           echo "verifying in the tree: $modes"
           mkdir -p draft && { mv draft-*.tar draft/ 2>/dev/null || true; } && cp tree-names.txt tree-decls.txt draft/
-          if [ "$KEY" = "__evolution_tree__" ] && [ -d lake-oleans ]; then tar -C lake-oleans -cf draft/oleans-proposed.tar .; fi
+          if [ "$KEY" = "__evolution_tree__" ] && [ -d lake-oleans ]; then tar -C lake-oleans -cf draft/oleans-proposed.tar . && rm -rf lake-oleans; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: "draft-${{ inputs.key }}", path: draft, retention-days: 14, if-no-files-found: error }
   # verify: the merge queue's own build, ahead of time, on the whole draft. A checkout of the tree seeded from its attested cache (as the queue seeds it), the draft's new
@@ -491,21 +498,22 @@ jobs:
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" emissary
           git -C emissary sparse-checkout set --no-cone "/scripts/"
           git -C emissary checkout -q "$GITHUB_SHA"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with: { name: "draft-${{ inputs.key }}", path: draft }
-      - name: The draft
-        run: |
-          mkdir bundle && tar --no-same-owner -xf "draft/draft-$MODE.tar" -C bundle
-          if [ -f "draft/oleans-$MODE.tar" ]; then mkdir lake-oleans && tar --no-same-owner -xf "draft/oleans-$MODE.tar" -C lake-oleans; fi
       # the tree's cache is several GB packed and about ten times that unpacked (queue-gate.yml, "Free disk"). The runner has 145 GB, 34 GB of it used before anything runs: the tree's build
       # directory now takes most of the rest, and a runner whose disk fills is LOST, with no log and no error (2026-10-13: the tauceti verify job, the queue's last step for lean-pool part 10 and
-      # both nightly cache builds died that way within 12 hours). So: free what the build does not use, and measure (out/disk.log is uploaded with the verdict).
+      # both nightly cache builds died that way within 12 hours). So: free what the build does not use BEFORE downloading large draft archives, and measure (out/disk.log is uploaded with the verdict).
       - name: Free disk (the tree's cache and build are several GB)
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift /usr/lib/jvm /usr/share/miniconda /usr/local/share/powershell /usr/local/lib/node_modules /opt/az /usr/local/graalvm /usr/local/share/chromium || true
           sudo docker image prune --all --force >/dev/null 2>&1 || true
           sudo swapoff -a >/dev/null 2>&1 || true; sudo rm -f /mnt/swapfile /swapfile || true
           mkdir -p out && { echo "== after freeing"; df -h / | tail -1; } | tee out/disk.log
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: "draft-${{ inputs.key }}", path: draft }
+      - name: The draft
+        run: |
+          mkdir bundle && tar --no-same-owner -xf "draft/draft-$MODE.tar" -C bundle
+          if [ -f "draft/oleans-$MODE.tar" ]; then mkdir lake-oleans && tar --no-same-owner -xf "draft/oleans-$MODE.tar" -C lake-oleans; fi
+          rm -rf draft
       # the installer at a fixed commit, checked against its digest before it runs (as bundle-keep-tests.yml does): this job's verdict is what `finish` signs, so what it runs must not be mutable
       - name: Lean toolchain (pinned by the tree's lean-toolchain)
         env: { TOOLCHAIN: "${{ inputs.toolchain }}" }
@@ -526,6 +534,7 @@ jobs:
           mkdir -p out
           echo "tree: $(git -C tree rev-parse HEAD)" | tee out/tree-sha.txt
           cd tree && TENGOKU_BRANCH_REF="$TARGET_BRANCH" TENGOKU_CACHE_SOURCE="$TENGOKU_REPO" scripts/cache.sh get 2>&1 | tail -3
+          rm -rf .cache
           { echo "== after seeding"; df -h / | tail -1; du -sh .lake/build 2>/dev/null; } | tee -a ../out/disk.log
       # after the tree's cache is unpacked, so that add-swap.sh sizes the swap from what is really free; before the first `lake build`
       - name: Swap, as the shards were built with (sized from the free space, 40 GB kept for the build)
@@ -537,6 +546,7 @@ jobs:
       - name: Copy the new modules into the tree
         run: |
           python3 emissary/scripts/bump/tree_verify.py apply --bundle bundle --tree tree --out out
+          rm -rf lake-oleans
           : > out/dups-failures.txt  # the importers of a copy of a tree module that the swap refused (tree_dups.py): none unless a step below says so
       # the queue's own command, for every new module at once. Lake goes on after a module fails and lists them all; a build that is killed leaves a log with no ending,
       # which `collect` refuses (nothing is verified by a log that stops).
@@ -822,6 +832,12 @@ jobs:
             git -C emissary sparse-checkout set --no-cone "/scripts/" "/sources.json" "/data/exports/$KEY/setup.ci.json"
           fi
           git -C emissary checkout -q "$GITHUB_SHA"
+      - name: Free disk for whole-tree bundle attestation
+        if: inputs.key == '__evolution_tree__'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift /usr/lib/jvm /usr/share/miniconda /usr/local/share/powershell /usr/local/lib/node_modules /opt/az /usr/local/graalvm /usr/local/share/chromium || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo swapoff -a >/dev/null 2>&1 || true; sudo rm -f /mnt/swapfile /swapfile || true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { pattern: "shard-${{ inputs.key }}-*", path: shards, run-id: "${{ inputs.recut_from || github.run_id }}", github-token: "${{ github.token }}" }
       # a lane run that judged a shard again (bump-waves.yml regate) holds its new pack as regate-KEY-N: it takes the shard pack's place (fill_from.py promote)
@@ -832,9 +848,14 @@ jobs:
       - name: Fill in the shards of the earlier runs
         if: ${{ inputs.fill_from != '' }}
         env: { GH_TOKEN: "${{ github.token }}", FILL_FROM: "${{ inputs.fill_from }}" }
-        run: python3 emissary/scripts/bump/fill_from.py --repo "$GITHUB_REPOSITORY" --key "$KEY" --runs "$FILL_FROM" --shards shards --work fill-work
+        run: |
+          python3 emissary/scripts/bump/fill_from.py --repo "$GITHUB_REPOSITORY" --key "$KEY" --runs "$FILL_FROM" --shards shards --work fill-work
+          rm -rf fill-work regate-work
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { name: "draft-${{ inputs.key }}", path: draft }
+      - name: Clean draft oleans not needed in finish
+        if: inputs.key == '__evolution_tree__'
+        run: rm -f draft/oleans-*.tar
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: ${{ needs.verify.result == 'success' }}
         with: { pattern: "treeverify-${{ inputs.key }}-*", path: treeverify }

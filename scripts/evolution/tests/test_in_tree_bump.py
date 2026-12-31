@@ -982,7 +982,11 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             f_mv.write_text(
                 "import Mathlib\nopen MvPolynomial\ndef c1 (m) (p : MvPolynomial Nat Int) := MvPolynomial.coeff m p + coeff m p\n"
                 "def s1 (S : Set Nat) (x : Nat) := S x\n"
-                "def a1 (f) := f.hom\n",
+                "def a1 (f) := f.hom\n"
+                "omit hp in\n"
+                "theorem w1 : True := trivial\n"
+                "omit h1 hp h2 in\n"
+                "theorem w2 : True := trivial\n",
                 encoding="utf-8",
             )
             elog = (
@@ -990,15 +994,19 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
                 "error: Poly.lean:3:66: Unknown identifier `coeff`\n"
                 "error: Poly.lean:4:34: Function expected at\n  S\nbut this term has type\n  Set Nat\n"
                 "error: Poly.lean:5:16: Invalid field `hom`: The environment does not contain `CategoryTheory.Aut.hom`\n"
+                "error: Poly.lean:6:0: cannot omit referenced section variable `hp`\n"
+                "error: Poly.lean:8:0: cannot omit referenced section variable `hp`\n"
             )
             n_exp, _ = eng_mod.fix_expired_deprecations(elib, elog)
             n_mig, _ = eng_mod.fix_v438_api_migrations(elib, elog)
             self.assertEqual(n_exp, 1)
-            self.assertEqual(n_mig, 3)
+            self.assertEqual(n_mig, 5)
             fixed_poly = f_mv.read_text(encoding="utf-8")
             self.assertEqual(fixed_poly.count("(fun m p => AddMonoidAlgebra.coeff p m)"), 2)
             self.assertIn("S.mem x", fixed_poly)
             self.assertIn("f.asIso.hom", fixed_poly)
+            self.assertNotIn("omit hp in", fixed_poly)
+            self.assertIn("omit h1 h2 in", fixed_poly)
 
             # 4. portfolio.py let-in-statement & proof-body Type mismatch rewrite vs statement-header skip
             pfile = elib / "Pf.lean"
@@ -1052,6 +1060,99 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
                     require_tags=True,
                 ),
             )
+
+            # 6. RingHomClass.toRingHom coercion, noncomputable modifier grammar, maxHeartbeats upgrade,
+            #    generalized DFunLike.coe named arg, and `_root_.` homonym qualification in cmd_repair_glue
+            f_mig2 = elib / "Mig2.lean"
+            f_mig2.write_text(
+                "import Mathlib\n"
+                "def pdiv (v) := RingHom.ker (transition v)\n"
+                "def mult (R : Type) := MultilinearMap R (fun _ : Fin 2 => R) R\n"
+                "def dfun (f) (x) := DFunLike.coe (E := Nat) f x\n"
+                "private def priv_nc (x : Real) : Real := x / x\n"
+                "protected nonrec def nonrec_nc (x : Real) : Real := x / x\n"
+                "set_option maxHeartbeats 400000 in\n"
+                "theorem slow_thm : True := trivial\n"
+                "def cball (E : Type) (r : Real) := Metric.closedBall (α := E) 0 r\n"
+                "def aeq (e h) := { e with commutes' := h }\n",
+                encoding="utf-8",
+            )
+            elog2 = (
+                "error: Mig2.lean:2:28: Application type mismatch: The argument\n"
+                "  transition v\n"
+                "has type\n"
+                "  level (v + 1) →ₐc[R] level v\n"
+                "but is expected to have type\n"
+                "  level (v + 1) →+* level v\n"
+                "error: Mig2.lean:3:38: Application type mismatch: The argument\n"
+                "  R\n"
+                "has type\n"
+                "  Type\n"
+                "but is expected to have type\n"
+                "  R →+* R\n"
+                "error: Mig2.lean:4:34: Invalid argument name `E` for function `DFunLike.coe`\n"
+                "error: Mig2.lean:5:0: failed to compile definition, consider marking it as 'noncomputable'\n"
+                "error: Mig2.lean:6:0: failed to compile definition, consider marking it as 'noncomputable'\n"
+                "error: Mig2.lean:8:0: (deterministic) timeout at `whnf`, maximum number of heartbeats (400000) has been reached\n"
+                "error: Mig2.lean:9:54: Invalid argument name `α` for function `Metric.closedBall`\n"
+                "error: Mig2.lean:10:26: `commutes'` is not a field of structure `AlgEquiv`\n"
+            )
+            n_mig2, _ = eng_mod.fix_v438_api_migrations(elib, elog2)
+            n_df2, _ = eng_mod.fix_dfunlike_named_f(elib, elog2)
+            n_opt2, _ = eng_mod.fix_declaration_options(elib, elog2)
+            self.assertEqual(n_mig2, 4)
+            self.assertEqual(n_df2, 1)
+            self.assertGreaterEqual(n_opt2, 4)
+            fixed_mig2 = f_mig2.read_text(encoding="utf-8")
+            self.assertIn("RingHom.ker (RingHomClass.toRingHom (transition v))", fixed_mig2)
+            self.assertIn("MultilinearMap (RingHom.id R)", fixed_mig2)
+            self.assertIn("DFunLike.coe (Nat) f x", fixed_mig2)
+            self.assertIn("private noncomputable def priv_nc", fixed_mig2)
+            self.assertIn("protected noncomputable nonrec def nonrec_nc", fixed_mig2)
+            self.assertIn("set_option maxHeartbeats 6400000 in", fixed_mig2)
+            self.assertNotIn("maxHeartbeats 400000", fixed_mig2)
+            self.assertIn("Metric.closedBall (X := E) 0 r", fixed_mig2)
+            self.assertIn("AlgEquiv.ofCommutes (e) (h)", fixed_mig2)
+
+            hom_tree = root / "hom-tree"
+            hom_file = hom_tree / "Tengoku" / "Tauceti" / "Hermite.lean"
+            hom_file.parent.mkdir(parents=True)
+            hom_file.write_text(
+                "namespace TauCeti\ntheorem _root_.Polynomial.derivative_hermite : True := trivial\nend TauCeti\n",
+                encoding="utf-8",
+            )
+            hom_mf = root / "hom-mf.jsonl"
+            hom_mf.write_text(
+                json.dumps({"name": "Polynomial.derivative_hermite", "statement": "theorem ...", "module": "Tengoku.Tauceti.Hermite"})
+                + "\n",
+                encoding="utf-8",
+            )
+            hom_log = root / "hom.log"
+            hom_log.write_text(
+                "error: Tengoku/Tauceti/Hermite.lean:2:8: `Polynomial.derivative_hermite` has already been declared\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                itb.main(
+                    [
+                        "repair-glue",
+                        "--evo-tree",
+                        str(hom_tree),
+                        "--log",
+                        str(hom_log),
+                        "--in-tree-manifest",
+                        str(hom_mf),
+                    ]
+                ),
+                0,
+            )
+            self.assertIn(
+                "theorem _root_.Tengoku.Tauceti.Polynomial.derivative_hermite",
+                hom_file.read_text(encoding="utf-8"),
+            )
+            hom_rec = json.loads(hom_mf.read_text(encoding="utf-8").strip())
+            self.assertEqual(hom_rec["name"], "Tengoku.Tauceti.Polynomial.derivative_hermite")
+            self.assertEqual(hom_rec["base_name"], "Polynomial.derivative_hermite")
 
 
 if __name__ == "__main__":

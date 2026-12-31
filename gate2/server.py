@@ -234,6 +234,12 @@ def gate2CompatShims : Array (Name × Array Name × String) := #[
     "noncomputable def _root_.SeminormedGroup.toContinuousENorm.{u} {E : Type u} [_root_.SeminormedGroup E] : _root_.ContinuousENorm E := inferInstance"),
   (`NumberField.RingOfIntegers.instIsFractionRing, #[`NumberField.RingOfIntegers, `NumberField.isAlgebraic, `IsFractionRing],
     "theorem _root_.NumberField.RingOfIntegers.instIsFractionRing.{u} {K : Type u} [_root_.Field K] [_root_.NumberField K] : _root_.IsFractionRing (_root_.NumberField.RingOfIntegers K) K := have := _root_.NumberField.isAlgebraic K; inferInstance"),
+  (`IsAddTorsionFree.of_isCancelMulZero_charZero, #[`Semiring, `CharZero, `IsCancelMulZero, `IsAddTorsionFree],
+    "theorem _root_.IsAddTorsionFree.of_isCancelMulZero_charZero.{u} {R : Type u} [_root_.Semiring R] [_root_.CharZero R] [_root_.IsCancelMulZero R] : _root_.IsAddTorsionFree R := inferInstance"),
+  (`Subsingleton.to_isMulTorsionFree, #[`Monoid, `Subsingleton, `IsMulTorsionFree],
+    "theorem _root_.Subsingleton.to_isMulTorsionFree.{u} {M : Type u} [_root_.Monoid M] [Subsingleton M] : _root_.IsMulTorsionFree M := inferInstance"),
+  (`Subsingleton.to_isAddTorsionFree, #[`AddMonoid, `Subsingleton, `IsAddTorsionFree],
+    "theorem _root_.Subsingleton.to_isAddTorsionFree.{u} {M : Type u} [_root_.AddMonoid M] [Subsingleton M] : _root_.IsAddTorsionFree M := inferInstance"),
   -- `ENNReal` `deriving instance` moved inside `namespace ENNReal` (`inst*ENNReal` -> `ENNReal.inst*`)
   (`instAddCommMonoidWithOneENNReal, #[`ENNReal, `AddCommMonoidWithOne],
     "noncomputable def _root_.instAddCommMonoidWithOneENNReal : _root_.AddCommMonoidWithOne _root_.ENNReal := inferInstance"),

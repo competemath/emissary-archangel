@@ -421,6 +421,7 @@ jobs:
               --gate2-killed gate2-killed.json \
               --keep-log bundle-deps.log \
               --keep-drops keep-drops.txt \
+              --errors-log build-final.log \
               --toolchain "$TOOLCHAIN" \
               --out ../shard-pack
             cp gate2-killed.json ../shard-pack/gate2-killed.json

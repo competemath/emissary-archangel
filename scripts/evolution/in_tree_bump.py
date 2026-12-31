@@ -36,6 +36,7 @@ for _p in (str(HERE), str(BUMP_DIR), str(LINT_DIR)):
 import allowlist
 import bundle_tar
 import isnad_tag
+import keep_closure
 import plan_shards as ps
 import portfolio
 import records
@@ -856,6 +857,8 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
                     continue
                 written = mid.group(0)
                 pw = written.replace("\u00ab", "").replace("\u00bb", "")
+                if pw.startswith("_root_."):
+                    pw = pw[len("_root_.") :]
                 pf = full_name.replace("\u00ab", "").replace("\u00bb", "")
                 if pw == pf or pf.endswith("." + pw):
                     qual_name = f"Tengoku.{ns}.{full_name}"
@@ -1431,6 +1434,8 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
 
     # Parse BundleKeep output (`BUNDLE_KEEP [...] BUNDLE_END` and `BUNDLE_GRAPH {...} BUNDLE_END`) if present
     kept_pairs: set[tuple[str, str]] = set()
+    keep_graph = None
+    keep_tainted = None
     if a.keep_log and Path(a.keep_log).is_file():
         klog = Path(a.keep_log).read_text(encoding="utf-8", errors="replace")
         mk = re.search(r"BUNDLE_KEEP (\[.*?\]) BUNDLE_END", klog)
@@ -1438,9 +1443,17 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
             for item in json.loads(mk.group(1)):
                 if isinstance(item, list) and len(item) == 2:
                     kept_pairs.add((str(item[0]), str(item[1])))
-        mg = re.search(r"BUNDLE_GRAPH (\{.*?\}) BUNDLE_END", klog)
-        if mg:
-            json.loads(mg.group(1))
+        keep_graph, keep_tainted = keep_closure.parse_graph(klog)
+
+    err_lines_by_rel: dict[str, set[int]] = defaultdict(set)
+    err_log_arg = getattr(a, "errors_log", "") or ""
+    if err_log_arg and Path(err_log_arg).is_file():
+        for ln in Path(err_log_arg).read_text(encoding="utf-8", errors="replace").splitlines():
+            me = ERROR_AT_RE.match(ln)
+            if me and ".." not in Path(me.group(1)).parts:
+                cand_e = (evo_tree / me.group(1)).resolve()
+                if cand_e.is_relative_to(evo_tree):
+                    err_lines_by_rel[cand_e.relative_to(evo_tree).as_posix()].add(int(me.group(2)))
 
     allowed_opts = set(json.loads((LINT_DIR / "allowed-options.json").read_text(encoding="utf-8"))["allowed"])
     cmd_keywords = set(json.loads((LINT_DIR / "command-keywords.json").read_text(encoding="utf-8"))["commands"])
@@ -1452,6 +1465,9 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
     mod_objs: dict[str, records.Module] = {}
     mod_ranges: dict[str, dict[str, tuple[int, int]]] = {}
     kept_blocks_by_mod: dict[str, set[tuple[int, int]]] = {}
+    state_by_mod: dict[str, str] = {}
+    raw_keep_ranges: dict[str, set[tuple[int, int]]] = {}
+    failed_blocks_by_mod: dict[str, set[tuple[int, int]]] = {}
 
     for mod in targets:
         if mod in killed:
@@ -1489,9 +1505,19 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
         mod_ranges[mod] = rmap
         m_obj = records.Module(evo_tree, mod, list(rmap.values()))
         mod_objs[mod] = m_obj
+        state_by_mod[mod] = state
 
-        if state != "clean":
-            # Prune failed declarations using `BundleKeep` closure + `records.Module` block pruning!
+        rel_posix = rel.as_posix()
+        f_blks = {b for b in m_obj.blocks if any(b[0] <= L <= b[1] for L in err_lines_by_rel.get(rel_posix, ()))}
+        for sname in sorry_names & set(rmap):
+            if blk_s := m_obj.block_of(rmap[sname][0]):
+                f_blks.add(blk_s)
+        if f_blks:
+            failed_blocks_by_mod[mod] = f_blks
+
+        if state == "clean":
+            raw_keep_ranges[mod] = set(m_obj.ranged)
+        else:
             mod_kept_consts = {
                 c
                 for (km, c) in kept_pairs
@@ -1507,7 +1533,39 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
                 if rng:
                     blk = m_obj.block_of(rng[0])
                     if blk:
-                        blocks.add(blk)
+                        blocks.add(rng)
+            if not blocks:
+                dropped[mod] = "no clean verified block survived pruning"
+                continue
+            raw_keep_ranges[mod] = blocks
+
+    # Close `raw_keep_ranges` across textual references (unfolded `simp only [foo]` lemmas, `attribute [fun_prop]` glue)
+    # and `BUNDLE_GRAPH` term dependencies while refusing `failed_blocks_by_mod` and `sorry`-tainted blocks!
+    if any(st != "clean" for m, st in state_by_mod.items() if m not in dropped):
+        _, unresolved_keep = keep_closure.close(
+            mod_objs,
+            mod_ranges,
+            raw_keep_ranges,
+            skip=set(dropped),
+            failed=failed_blocks_by_mod,
+            graph=keep_graph,
+            tainted=keep_tainted,
+            drop_tainted=True,
+        )
+        for umod, unames in unresolved_keep.items():
+            if umod not in dropped:
+                dropped[umod] = "names a sorry/failed declaration that pruning leaves out: " + ", ".join(sorted(unames)[:3])
+
+    for mod in targets:
+        if mod in dropped:
+            continue
+        rel = mod_to_rel_lean(mod)
+        fpath = evo_tree / rel
+        rmap = mod_ranges[mod]
+        m_obj = mod_objs[mod]
+        state = state_by_mod[mod]
+        if state != "clean":
+            blocks = raw_keep_ranges.get(mod, set())
             if not blocks:
                 dropped[mod] = "no clean verified block survived pruning"
                 continue
@@ -1523,11 +1581,13 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
             kept_blocks_by_mod[mod] = m_obj.kept_blocks(blocks)
             pruned_mods.append(mod)
 
-        # Strip any PORTFOLIO-OK trace markers left by portfolio.py, scope newly-exposed notation, and check Tengoku's content allowlist
+        # Strip disallowed attributes, PORTFOLIO-OK trace markers, and #print/#check lines; scope notation; and check allowlist
         cur_txt = fpath.read_text(encoding="utf-8")
-        stripped_txt, n_traces = strip_attrs.strip_portfolio_traces(cur_txt)
-        if n_traces:
-            cur_txt = stripped_txt
+        s_attr_txt, attr_counts = strip_attrs.strip_attributes(cur_txt)
+        s_tr_txt, n_traces = strip_attrs.strip_portfolio_traces(s_attr_txt)
+        s_pr_txt, pr_cmds = strip_attrs.strip_print_commands(s_tr_txt)
+        if attr_counts or n_traces or pr_cmds:
+            cur_txt = s_pr_txt
             fpath.write_text(cur_txt, encoding="utf-8")
             mod_objs[mod] = records.Module(evo_tree, mod, list(rmap.values()))
             if mod not in pruned_mods:
@@ -2092,7 +2152,10 @@ def cmd_compose_all(a: argparse.Namespace) -> int:
                     dst_o = oleans_dst / rel_o
                     if not dst_o.exists():
                         dst_o.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(of, dst_o)
+                        try:
+                            os.link(of, dst_o)
+                        except OSError:
+                            shutil.copy2(of, dst_o)
 
     bundles_written = 0
     preserved_total = 0
@@ -2249,6 +2312,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--gate2-killed", required=True)
     p_pack.add_argument("--keep-log", default="")
     p_pack.add_argument("--keep-drops", default="")
+    p_pack.add_argument("--errors-log", default="")
     p_pack.add_argument("--toolchain", required=True)
     p_pack.add_argument("--out", required=True)
 

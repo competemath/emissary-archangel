@@ -51,6 +51,27 @@ private partial def withOldClassInsts (pairs : Array (Expr × Expr)) (idx : Nat 
   else
     k fvars vals
 
+private def tryCoerceArg (env : Environment) (a : Expr) (bty : Expr) : MetaM (Option Expr) := do
+  let btyHead := (← Meta.whnfD (← instantiateMVars bty)).getAppFn
+  let coercer? : Option Name := match btyHead with
+    | .const `Set _ => some `Set.ofPred
+    | .const `RingHom _ => some `RingHomClass.toRingHom
+    | .const `MonoidHom _ => some `MonoidHomClass.toMonoidHom
+    | .const `AddMonoidHom _ => some `AddMonoidHomClass.toAddMonoidHom
+    | .const `AlgHom _ => if env.contains `AlgHom.ofClass then some `AlgHom.ofClass else some `AlgHomClass.toAlgHom
+    | .const `LinearMap _ => if env.contains `LinearMap.ofClass then some `LinearMap.ofClass else some `SemilinearMapClass.semilinearMap
+    | _ => none
+  match coercer? with
+  | some fnName =>
+    if env.contains fnName then
+      try
+        let aCo ← Meta.mkAppM fnName #[a]
+        let aCoTy ← Meta.inferType aCo
+        if (← Meta.isDefEq aCoTy bty) then pure (some aCo) else pure none
+      catch _ => pure none
+    else pure none
+  | none => pure none
+
 /-- General cross-toolchain application adapter for Mathlib constants whose typeclass binders
 were relaxed (`CommSemiring -> Semiring`, `AddZeroClass -> Add`), added (`[Fact p.Prime]`, `[SMul R A]`),
 removed/unbundled (`RingHom.ker`, `Ideal.mem_map_of_mem`), reordered, or whose `Set` carrier changed
@@ -92,7 +113,7 @@ private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Ex
           if bIsClass then
             if vIdx == rem.size && binfo != .instImplicit then
               break
-            if vIdx < rem.size && rem[vIdx]!.2.isNone then
+            while vIdx < rem.size && rem[vIdx]!.2.isNone do
               vIdx := vIdx + 1
             let btyInst ← instantiateMVars bty
             let imm ← if !btyInst.hasExprMVar then
@@ -121,36 +142,33 @@ private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Ex
                   ty := body.instantiate1 a
                   vIdx := vIdx + 1
                 else
-                  let setAdapted ← if env.contains `Set.ofPred then
-                    try
-                      let aSet ← Meta.mkAppM `Set.ofPred #[a]
-                      let aSetTy ← Meta.inferType aSet
-                      if (← Meta.isDefEq aSetTy bty) then pure (some aSet) else pure none
-                    catch _ => pure none
-                  else pure none
-                  match setAdapted with
-                  | some aSet =>
-                    outArgs := outArgs.push aSet
-                    ty := body.instantiate1 aSet
+                  match (← tryCoerceArg env a bty) with
+                  | some aCo =>
+                    outArgs := outArgs.push aCo
+                    ty := body.instantiate1 aCo
                     vIdx := vIdx + 1
                   | none =>
-                    -- Unbundled FunLike carrier type `{F : Type*}` dropped in v4.38: skip `F` if `rem[vIdx + 1]` matches `bty`
+                    -- Unbundled FunLike carrier type `{F : Type*}` dropped in v4.38: skip `F` if `rem[vIdx + 1]` matches or coerces to `bty`
                     let aIsSort := (← Meta.whnfD aty).isSort
                     if aIsSort && vIdx + 1 < rem.size then
                       let (a2, aty2Opt) := rem[vIdx + 1]!
-                      let okSkip ← match aty2Opt with
-                        | some aty2 => try Meta.isDefEq aty2 bty catch _ => pure false
-                        | none => pure false
-                      if okSkip then
-                        outArgs := outArgs.push a2
-                        ty := body.instantiate1 a2
+                      let a2Adapted ← match aty2Opt with
+                        | some aty2 =>
+                          let ok2 ← try Meta.isDefEq aty2 bty catch _ => pure false
+                          if ok2 then pure (some a2) else tryCoerceArg env a2 bty
+                        | none => pure none
+                      match a2Adapted with
+                      | some a2Final =>
+                        outArgs := outArgs.push a2Final
+                        ty := body.instantiate1 a2Final
                         vIdx := vIdx + 2
-                      else if binfo != .default && (← Meta.whnfD bty).isSort then
-                        let m ← Meta.mkFreshExprMVar (some bty)
-                        outArgs := outArgs.push m
-                        ty := body.instantiate1 m
-                      else
-                        aborted := true
+                      | none =>
+                        if binfo != .default && (← Meta.whnfD bty).isSort then
+                          let m ← Meta.mkFreshExprMVar (some bty)
+                          outArgs := outArgs.push m
+                          ty := body.instantiate1 m
+                        else
+                          aborted := true
                     else if binfo != .default && (← Meta.whnfD bty).isSort then
                       let m ← Meta.mkFreshExprMVar (some bty)
                       outArgs := outArgs.push m
@@ -177,6 +195,24 @@ private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Ex
             else
               break
         | _ => break
+      while vIdx < rem.size && rem[vIdx]!.2.isNone do
+        vIdx := vIdx + 1
+      -- In Lean <= v4.34, `Set α` was `α → Prop`, so constants returning `Set α` (`Subgroup.carrier`, `Submodule.carrier`, etc.)
+      -- could be applied directly to an element `x : α`. In Lean >= v4.38, `Set α` is a 1-field structure (`Set.mem : Set α → α → Prop`).
+      if !aborted && vIdx + 1 == rem.size then
+        if (← Meta.whnfD ty).isAppOfArity `Set 1 then
+          let (xArg, xTyOpt) := rem[vIdx]!
+          for (m, clsTy) in deferred do
+            if !(← m.mvarId!.isAssigned) then
+              let clsTy' ← instantiateMVars clsTy
+              let some instVal ← (try Meta.synthInstance? clsTy' catch _ => pure none) | return none
+              m.mvarId!.assign instVal
+          let setTerm ← instantiateMVars (mkAppN (.const candC lvls) outArgs)
+          let projApp := mkApp (.proj `Set 0 setTerm) xArg
+          let candSet := (← instantiateMVars projApp).replaceFVars fvars vals
+          let _ := xTyOpt
+          if !candSet.hasExprMVar && !candSet.hasLevelMVar && (← metaChecksOk candSet) then
+            return some candSet
       if aborted || vIdx != rem.size then
         return none
       for (m, clsTy) in deferred do
@@ -191,40 +227,69 @@ private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Ex
         return none
       return some cand
 
+/-- Recursively adapt cross-toolchain `Expr`s under binders (`Meta.withLocalDecl` / `Meta.withLetDecl`)
+so bound variables and local typeclass instances (`[CommRing R]`, `[Algebra R S]`, etc.) are live in `LocalContext`
+when `tryAdaptGeneralApp` checks types and synthesizes relaxed/reordered instances. -/
+partial def adaptExprM (e : Expr) : MetaM Expr := do
+  if (← metaChecksOk e) then return e
+  match e with
+  | .forallE n d b bi =>
+    let d' ← adaptExprM d
+    Meta.withLocalDecl n bi d' fun fv => do
+      let b' ← adaptExprM (b.instantiate1 fv)
+      Meta.mkForallFVars #[fv] b'
+  | .lam n d b bi =>
+    let d' ← adaptExprM d
+    Meta.withLocalDecl n bi d' fun fv => do
+      let b' ← adaptExprM (b.instantiate1 fv)
+      Meta.mkLambdaFVars #[fv] b'
+  | .letE n t v b nonDep =>
+    let t' ← adaptExprM t
+    let v' ← adaptExprM v
+    Meta.withLetDecl n t' v' (nondep := nonDep) fun fv => do
+      let b' ← adaptExprM (b.instantiate1 fv)
+      Meta.mkLetFVars #[fv] b' (usedLetOnly := false)
+  | .mdata md inner =>
+    return .mdata md (← adaptExprM inner)
+  | .proj tName idx struct =>
+    return .proj tName idx (← adaptExprM struct)
+  | .app .. =>
+    e.withApp fun fn rawArgs => do
+      let args ← rawArgs.mapM adaptExprM
+      match fn with
+      | .const c us =>
+        let env ← getEnv
+        let c0 := resolveMissingConstName env c
+        let sub0 := mkAppN (.const c0 us) args
+        if (← metaChecksOk sub0) then return sub0
+        if let some altC := compatFallbackTable[c0]? then
+          if let some altCi := env.find? altC then
+            if altCi.levelParams.length == us.length then
+              let altSub := mkAppN (.const altC us) args
+              if (← metaChecksOk altSub) then return altSub
+        if let some adapted ← tryAdaptGeneralApp c0 us args then return adapted
+        if let some altC := compatFallbackTable[c0]? then
+          if let some adaptedAlt ← tryAdaptGeneralApp altC us args then return adaptedAlt
+        return sub0
+      | _ =>
+        let fn' ← adaptExprM fn
+        let app0 := mkAppN fn' args
+        if (← metaChecksOk app0) then return app0
+        let fnIsSet ← try pure ((← Meta.whnfD (← Meta.inferType fn')).isAppOfArity `Set 1) catch _ => pure false
+        if fnIsSet && args.size >= 1 then
+          let appSet := mkAppN (.proj `Set 0 fn') args
+          if (← metaChecksOk appSet) then return appSet
+        return app0
+  | .const c us =>
+    let c' := resolveMissingConstName (← getEnv) c
+    return if c' == c then e else .const c' us
+  | _ => return e
+
 /-- Adapt cross-toolchain `Expr`s where Mathlib v4.35..v4.38 relaxed/added/unbundled typeclass or
 universe parameters, renamed `_mathlib` instances, or converted `Set` from predicate to structure. -/
 def adaptCrossToolchainExpr (e : Expr) : CoreM Expr := do
   try
-    Meta.MetaM.run' do
-      if (← metaChecksOk e) then return e
-      Meta.transform e (post := fun sub => do
-        if !sub.isApp then
-          match sub with
-          | .const c us =>
-            let c' := resolveMissingConstName (← getEnv) c
-            return .done (if c' == c then sub else .const c' us)
-          | _ => return .done sub
-        sub.withApp fun fn args => do
-          match fn with
-          | .const c us =>
-            let env ← getEnv
-            let c0 := resolveMissingConstName env c
-            let sub0 := if c0 == c then sub else mkAppN (.const c0 us) args
-            if (← metaChecksOk sub0) then
-              return .done sub0
-            if let some altC := compatFallbackTable[c0]? then
-              if let some altCi := env.find? altC then
-                if altCi.levelParams.length == us.length then
-                  let altSub := mkAppN (.const altC us) args
-                  if (← metaChecksOk altSub) then
-                    return .done altSub
-            if let some adapted ← tryAdaptGeneralApp c0 us args then
-              return .done adapted
-            if let some altC := compatFallbackTable[c0]? then
-              if let some adaptedAlt ← tryAdaptGeneralApp altC us args then
-                return .done adaptedAlt
-            return .done sub0
-          | _ => return .done sub)
+    Meta.MetaM.run' (adaptExprM e)
   catch _ =>
     return e
 
@@ -284,6 +349,27 @@ def isTodo (name : Name) : ReplayM Bool := do
   else
     return false
 
+/-- Try `Lean.addDecl d`, rolling back `CoreM`'s `Environment` on failure!
+In Lean >= v4.38, `Lean.addDecl` registers the constant name in `env` BEFORE running the kernel check
+and does NOT roll `env` back when the kernel check throws; without restoring `savedEnv`, a subsequent
+adapted `Lean.addDecl` fails with `(kernel) constant has already been declared`. -/
+private def tryAddDeclRollback (d : Declaration) : CoreM Bool := do
+  let savedEnv ← getEnv
+  try
+    Lean.addDecl d
+    return true
+  catch _ =>
+    setEnv savedEnv
+    return false
+
+private def addDeclRollbackOnThrow (d : Declaration) : CoreM Unit := do
+  let savedEnv ← getEnv
+  try
+    Lean.addDecl d
+  catch e =>
+    setEnv savedEnv
+    throw e
+
 mutual
 
 partial def replayConstant (name : Name) : ReplayM Unit := do
@@ -292,41 +378,31 @@ partial def replayConstant (name : Name) : ReplayM Unit := do
     let some ci := newConstants[name]? | unreachable!
     replayConstants ci.getUsedConstantsAsSet
     if (← get).pending.contains name then
+      let env ← getEnv
       match ci with
       | .defnInfo info =>
-        try
-          Lean.addDecl (Declaration.defnDecl info)
-        catch _ =>
-          let ty' ← adaptCrossToolchainExpr info.type
-          let val' ← adaptCrossToolchainExpr info.value
-          Lean.addDecl (Declaration.defnDecl { info with type := ty', value := val' })
-      | .thmInfo info =>
-        let env ← getEnv
-        let mut skip := false
-        if let some (.thmInfo info') := env.find? ci.name then
-          if info.name == info'.name && info.type == info'.type &&
-             info.levelParams == info'.levelParams && info.all == info'.all then
-            skip := true
-        if !skip then
-          try
-            Lean.addDecl (Declaration.thmDecl info)
-          catch _ =>
+        if !env.contains info.name then
+          if !(← tryAddDeclRollback (Declaration.defnDecl info)) then
             let ty' ← adaptCrossToolchainExpr info.type
             let val' ← adaptCrossToolchainExpr info.value
-            Lean.addDecl (Declaration.thmDecl { info with type := ty', value := val' })
+            addDeclRollbackOnThrow (Declaration.defnDecl { info with type := ty', value := val' })
+      | .thmInfo info =>
+        if !env.contains info.name then
+          if !(← tryAddDeclRollback (Declaration.thmDecl info)) then
+            let ty' ← adaptCrossToolchainExpr info.type
+            let val' ← adaptCrossToolchainExpr info.value
+            addDeclRollbackOnThrow (Declaration.thmDecl { info with type := ty', value := val' })
       | .axiomInfo info =>
-        try
-          Lean.addDecl (Declaration.axiomDecl info)
-        catch _ =>
-          let ty' ← adaptCrossToolchainExpr info.type
-          Lean.addDecl (Declaration.axiomDecl { info with type := ty' })
+        if !env.contains info.name then
+          if !(← tryAddDeclRollback (Declaration.axiomDecl info)) then
+            let ty' ← adaptCrossToolchainExpr info.type
+            addDeclRollbackOnThrow (Declaration.axiomDecl { info with type := ty' })
       | .opaqueInfo info =>
-        try
-          Lean.addDecl (Declaration.opaqueDecl info)
-        catch _ =>
-          let ty' ← adaptCrossToolchainExpr info.type
-          let val' ← adaptCrossToolchainExpr info.value
-          Lean.addDecl (Declaration.opaqueDecl { info with type := ty', value := val' })
+        if !env.contains info.name then
+          if !(← tryAddDeclRollback (Declaration.opaqueDecl info)) then
+            let ty' ← adaptCrossToolchainExpr info.type
+            let val' ← adaptCrossToolchainExpr info.value
+            addDeclRollbackOnThrow (Declaration.opaqueDecl { info with type := ty', value := val' })
       | .inductInfo info =>
         let lparams := info.levelParams
         let nparams := info.numParams
@@ -344,18 +420,17 @@ partial def replayConstant (name : Name) : ReplayM Unit := do
         for (_, ctors) in ctorInfo do
           for ctor in ctors do
             replayConstants ctor.getUsedConstantsAsSet
-        let rawTypes := ctorInfo.map fun (ci, ctors) => mkInductiveType ci ctors
-        try
-          Lean.addDecl (Declaration.inductDecl lparams nparams rawTypes false)
-        catch _ =>
-          let types ← ctorInfo.mapM fun (ci, ctors) => do
-            let ciTy ← adaptCrossToolchainExpr ci.type
-            let ctors' ← ctors.mapM fun c => do
-              let cTy ← adaptCrossToolchainExpr c.type
-              pure (match c with | .ctorInfo cv => .ctorInfo { cv with type := cTy } | other => other)
-            let ci' := match ci with | .inductInfo iv => .inductInfo { iv with type := ciTy } | other => other
-            pure (mkInductiveType ci' ctors')
-          Lean.addDecl (Declaration.inductDecl lparams nparams types false)
+        if !(info.all.all env.contains) then
+          let rawTypes := ctorInfo.map fun (ci, ctors) => mkInductiveType ci ctors
+          if !(← tryAddDeclRollback (Declaration.inductDecl lparams nparams rawTypes false)) then
+            let types ← ctorInfo.mapM fun (ci, ctors) => do
+              let ciTy ← adaptCrossToolchainExpr ci.type
+              let ctors' ← ctors.mapM fun c => do
+                let cTy ← adaptCrossToolchainExpr c.type
+                pure (match c with | .ctorInfo cv => .ctorInfo { cv with type := cTy } | other => other)
+              let ci' := match ci with | .inductInfo iv => .inductInfo { iv with type := ciTy } | other => other
+              pure (mkInductiveType ci' ctors')
+            addDeclRollbackOnThrow (Declaration.inductDecl lparams nparams types false)
       | .ctorInfo info =>
         modify fun s => { s with postponedConstructors := s.postponedConstructors.insert info.name }
       | .recInfo info =>

@@ -382,20 +382,31 @@ def gate2bCheck (oldN newN : Name) : CommandElabM Unit := do
             let oldType ← liftCoreM (TengokuImport.adaptCrossToolchainExpr oldTypeRaw)
             let result ← liftTermElabM <| Term.withoutErrToSorry <| observing do
               peelSharedBinders newCi.type oldType #[] fun fvars newBody oldBody => do
-                let goalType := Expr.forallE `h newBody oldBody BinderInfo.default
-                let finalType ← Meta.mkForallFVars fvars goalType
-                let proofTerm ← Elab.Term.elabTermEnsuringType stx (some goalType)
-                Elab.Term.synthesizeSyntheticMVarsNoPostponing
-                let proofTerm ← instantiateMVars proofTerm
-                if proofTerm.hasSorry then throwError "contains_sorry"
-                if proofTerm.hasExprMVar then throwError "unresolved_metavariables"
-                let finalValue ← Meta.mkLambdaFVars fvars proofTerm
-                Lean.addDecl (Declaration.thmDecl {
-                  name := `_gate2b_bridge
-                  levelParams := newCi.levelParams
-                  type := finalType
-                  value := finalValue
-                })
+                if (← Meta.isProp newBody) && (← Meta.isProp oldBody) then
+                  let goalType := Expr.forallE `h newBody oldBody BinderInfo.default
+                  let finalType ← Meta.mkForallFVars fvars goalType
+                  let proofTerm ← Elab.Term.elabTermEnsuringType stx (some goalType)
+                  Elab.Term.synthesizeSyntheticMVarsNoPostponing
+                  let proofTerm ← instantiateMVars proofTerm
+                  if proofTerm.hasSorry then throwError "contains_sorry"
+                  if proofTerm.hasExprMVar then throwError "unresolved_metavariables"
+                  let finalValue ← Meta.mkLambdaFVars fvars proofTerm
+                  Lean.addDecl (Declaration.thmDecl {
+                    name := `_gate2b_bridge
+                    levelParams := newCi.levelParams
+                    type := finalType
+                    value := finalValue
+                  })
+                else
+                  let u ← Meta.getLevel newBody
+                  let eqTy ← Meta.mkForallFVars fvars (mkApp3 (mkConst ``Eq [u.succ]) (Expr.sort u) newBody oldBody)
+                  let eqVal ← Meta.mkLambdaFVars fvars (mkApp2 (mkConst ``Eq.refl [u.succ]) (Expr.sort u) newBody)
+                  Lean.addDecl (Declaration.thmDecl {
+                    name := `_gate2b_bridge
+                    levelParams := newCi.levelParams
+                    type := eqTy
+                    value := eqVal
+                  })
             match result with
             | .ok _ => logInfo m!"GATE2B_PASS old={oldN} new={newN} via=entails"
             | .error e =>
@@ -412,28 +423,53 @@ elab "#gate2_batch " names:str : command => do
     gate2bCheck n n
 
 /-- A control: the original statement of `oldS` against the native declaration `newS` (unrelated: must fail).
-Two distinct theorems whose statements are genuinely definitionally equal in Lean's kernel (for example,
-`zeroSatakeEigensystem_a` and `zeroSatakeEigensystem_b`, both reducing to `∀ v, (0 : ℂ) = 0`) are not a
-negative control and are skipped, mirroring `#gate2_defcontrols`. -/
+If `newS` already natively entails (or is definitionally equal to) `oldS`'s native declaration inside the
+target environment alone — with zero reference to `importedConstantsRef` or `ReplayCore` (for example,
+`TwoSidedIdeal.ringCon_inj : ∀ {I J}, I.ringCon = J.ringCon ↔ I = J` specializing `{J := ⊤}` to prove
+`TwoSidedIdeal.ringCon_eq_top : ∀ {I}, I.ringCon = ⊤ ↔ I = ⊤`, or `zeroSatakeEigensystem_a/b`) — then the pair
+is a genuine mathematical implication rather than a negative control and is skipped, mirroring `#gate2_defcontrols`. -/
 elab "#gate2_cross " oldS:str newS:str : command => do
   let oldN := parseDottedName oldS.getString
   let newN := parseDottedName newS.getString
-  let all ← importedConstantsRef.get
   let env ← getEnv
-  let sameStmt ← match all[oldN]?, env.find? newN with
-    | some oldCi, some newCi =>
-      if oldCi.levelParams.length == newCi.levelParams.length then
+  let nativeEntails ← match env.find? oldN, env.find? newN with
+    | some nativeOldCi, some newCi =>
+      if nativeOldCi.levelParams.length == newCi.levelParams.length then
         withoutModifyingEnv do
           try
             let lvls := newCi.levelParams.map Level.param
-            let oldTy ← liftCoreM (TengokuImport.adaptCrossToolchainExpr (oldCi.type.instantiateLevelParams oldCi.levelParams lvls))
+            let natOldTy := nativeOldCi.type.instantiateLevelParams nativeOldCi.levelParams lvls
             let newTy := newCi.type.instantiateLevelParams newCi.levelParams lvls
-            liftTermElabM (Meta.isDefEq oldTy newTy)
+            if (← liftTermElabM (Meta.isDefEq natOldTy newTy)) then
+              pure true
+            else
+              match Lean.Parser.runParserCategory (← getEnv) `term "fun h => h" "gate2b_ctrl" with
+              | .error _ => pure false
+              | .ok stx =>
+                let r ← liftTermElabM <| Term.withoutErrToSorry <| observing do
+                  peelSharedBinders newTy natOldTy #[] fun fvars newBody oldBody => do
+                    if !(← Meta.isProp newBody) || !(← Meta.isProp oldBody) then
+                      throwError "not_prop"
+                    let goalType := Expr.forallE `h newBody oldBody BinderInfo.default
+                    let finalType ← Meta.mkForallFVars fvars goalType
+                    let proofTerm ← Elab.Term.elabTermEnsuringType stx (some goalType)
+                    Elab.Term.synthesizeSyntheticMVarsNoPostponing
+                    let proofTerm ← instantiateMVars proofTerm
+                    if proofTerm.hasSorry || proofTerm.hasExprMVar then
+                      throwError "incomplete"
+                    let finalValue ← Meta.mkLambdaFVars fvars proofTerm
+                    Lean.addDecl (Declaration.thmDecl {
+                      name := `_gate2b_native_ctrl
+                      levelParams := newCi.levelParams
+                      type := finalType
+                      value := finalValue
+                    })
+                pure r.isOk
           catch _ => pure false
       else pure false
     | _, _ => pure false
-  if sameStmt then
-    logInfo m!"GATE2B_CONTROL_SKIP old={oldN} new={newN} reason=defeq_statements"
+  if nativeEntails then
+    logInfo m!"GATE2B_CONTROL_SKIP old={oldN} new={newN} reason=native_entails"
   else
     gate2bCheck oldN newN
 

@@ -218,6 +218,7 @@ def cmd_apply(a: argparse.Namespace) -> None:
     bundle_dir = Path(a.bundle)
     evo_marker = bundle_dir / "evo-tree-draft.json"
     if evo_marker.is_file():
+        import os
         import shutil
 
         files = bl.read_bundle(bundle_dir)
@@ -239,7 +240,11 @@ def cmd_apply(a: argparse.Namespace) -> None:
                     rel_f = src_f.relative_to(oleans_src)
                     dst_f = olean_dst_root / rel_f
                     dst_f.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_f, dst_f)
+                    dst_f.unlink(missing_ok=True)
+                    try:
+                        os.link(src_f, dst_f)
+                    except OSError:
+                        shutil.copy2(src_f, dst_f)
             precompiled = True
         (out / "targets.txt").write_text("" if precompiled else "".join(m + "\n" for m in sorted(new)))
         (out / "new.json").write_text(

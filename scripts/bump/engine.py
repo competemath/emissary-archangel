@@ -39,7 +39,9 @@ INVALID_FIELD_AT = re.compile(
     r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid field `([^`]+)`: The environment does not contain `([^`]+)`"
 )
 UNHANDLED_ZERO_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid alternative name `zero`: There are no unhandled alternatives")
-DFUNLIKE_NAMED_F_AT = re.compile(r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid argument name `f` for function `DFunLike\.coe`")
+DFUNLIKE_NAMED_F_AT = re.compile(
+    r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid argument name `([A-Za-z_][\w']*)` for function `DFunLike\.coe`"
+)
 NONCOMPUTABLE_ERR_AT = re.compile(
     r"^error: (?:\./)*(.+?\.lean):(\d+):\d+: failed to compile definition, consider marking it as 'noncomputable'"
 )
@@ -320,7 +322,12 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
     edits_by_file: dict[Path, list[tuple[int, int, str]]] = {}
     for sp, lno, col, body in blocks_log:
         if "Application type mismatch" in body and ("→+*" in body or "RingHom" in body):
-            edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_ringhom"))
+            if re.search(r"has type\s+(?:Type|Sort)\b", body):
+                edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_ringhom"))
+            elif re.search(r"expected to have type\s+[\s\S]*?(?:→\+\*|\bRingHom\b)", body):
+                edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_or_to_ringhom"))
+            else:
+                edits_by_file.setdefault(sp, []).append((lno, col, "multilinear_ringhom"))
         elif (
             "Type mismatch" in body
             and re.search(r"has type\s+[\s\S]*?(?:→|->)\s*Prop\b", body)
@@ -335,6 +342,12 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
             edits_by_file.setdefault(sp, []).append((lno, col, "mvpoly_coeff_short"))
         elif "Function expected at" in body and re.search(r"term has type\s+Set\b", body):
             edits_by_file.setdefault(sp, []).append((lno, col, "set_pred_app"))
+        elif m_om := re.search(r"cannot omit referenced section variable `([^`]+)`", body):
+            edits_by_file.setdefault(sp, []).append((lno, col, f"cannot_omit:{m_om.group(1)}"))
+        elif re.search(r"Invalid argument name `α` for function `(?:_root_\.)?Metric\.[A-Za-z_][\w']*`", body):
+            edits_by_file.setdefault(sp, []).append((lno, col, "metric_alpha_to_X"))
+        elif "`commutes'` is not a field of structure `AlgEquiv`" in body:
+            edits_by_file.setdefault(sp, []).append((lno, col, "algequiv_of_commutes"))
 
     prod_re = re.compile(
         r"\b((?:Finset\.)?(?:prod_le_prod_of_subset_of_one_le|prod_le_prod|prod_le_one|one_le_prod))\b(?!₀)"
@@ -354,13 +367,24 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
             txt = lines[lno - 1]
             eol = "\r\n" if txt.endswith("\r\n") else ("\n" if txt.endswith("\n") else "")
             core = txt[: len(txt) - len(eol)] if eol else txt
-            if kind == "multilinear_ringhom":
+            if kind in ("multilinear_ringhom", "multilinear_or_to_ringhom"):
                 if 0 <= col < len(core) and re.search(r"\bMultilinearMap[ \t]+$", core[:col]):
                     if not core[col:].startswith("(RingHom.id ") and not core[col:].startswith("(_root_.RingHom.id "):
                         end_atom = _consume_lean_atom(core, col)
                         if end_atom > col:
                             atom = core[col:end_atom]
                             lines[lno - 1] = core[:col] + f"(RingHom.id {atom})" + core[end_atom:] + eol
+                            changed = True
+                            total += 1
+                elif kind == "multilinear_or_to_ringhom" and 0 <= col < len(core):
+                    end_atom = _consume_lean_atom(core, col)
+                    if end_atom > col:
+                        atom = core[col:end_atom]
+                        inner = atom.lstrip("(")
+                        if not inner.startswith(
+                            ("RingHomClass.toRingHom", "_root_.RingHomClass.toRingHom", "RingHom.id", "_root_.RingHom.id")
+                        ):
+                            lines[lno - 1] = core[:col] + f"(RingHomClass.toRingHom {atom})" + core[end_atom:] + eol
                             changed = True
                             total += 1
             elif kind == "set_of_pred":
@@ -402,6 +426,35 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
                         lines[lno - 1] = core[:col] + f"{atom}.mem" + core[end_atom:] + eol
                         changed = True
                         total += 1
+            elif kind.startswith("cannot_omit:"):
+                var_n = kind.split(":", 1)[1]
+                m_line = re.match(r"^([ \t]*)omit\b(.*)\bin([ \t]*(?:--.*)?)$", core)
+                if m_line:
+                    indent_s, mid_s, tail_s = m_line.group(1), m_line.group(2), m_line.group(3)
+                    cleaned_mid = re.sub(rf"\[[ \t]*{re.escape(var_n)}\b[^\]]*\]|(?<![\w.']){re.escape(var_n)}(?![\w.'])", " ", mid_s)
+                    if cleaned_mid != mid_s:
+                        if cleaned_mid.strip():
+                            norm_mid = " ".join(cleaned_mid.split())
+                            lines[lno - 1] = f"{indent_s}omit {norm_mid} in{tail_s}{eol}"
+                        else:
+                            lines[lno - 1] = eol
+                        changed = True
+                        total += 1
+            elif kind == "metric_alpha_to_X":
+                m_ax = re.search(r"\bα([ \t]*:=)", core[max(0, col - 4) : min(len(core), col + 16)])
+                if m_ax:
+                    base_off = max(0, col - 4) + m_ax.start()
+                    lines[lno - 1] = core[:base_off] + "X" + core[base_off + 1 :] + eol
+                    changed = True
+                    total += 1
+            elif kind == "algequiv_of_commutes":
+                m_ae = re.search(r"\{[ \t]*([^{};,\n]+?)[ \t]+with[ \t]+commutes'[ \t]*:=[ \t]*([^{};\n]+?)[ \t]*\}", core)
+                if m_ae:
+                    e_expr, c_expr = m_ae.group(1).strip(), m_ae.group(2).strip()
+                    repl_ae = f"AlgEquiv.ofCommutes ({e_expr}) ({c_expr})"
+                    lines[lno - 1] = core[: m_ae.start()] + repl_ae + core[m_ae.end() :] + eol
+                    changed = True
+                    total += 1
         if changed:
             path.write_text("".join(lines), encoding="utf-8")
             files += 1
@@ -409,26 +462,26 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
 
 
 def fix_dfunlike_named_f(lib: Path, log: str) -> tuple[int, int]:
-    """Strip `(f := ...)` -> `(...)` at exact positions where Lean >= v4.36 reports `Invalid argument name 'f' for function 'DFunLike.coe'`."""
-    by_file: dict[Path, set[tuple[int, int]]] = {}
+    """Strip `(<arg> := ...)` -> `(...)` at exact positions where Lean >= v4.36 reports `Invalid argument name '<arg>' for function 'DFunLike.coe'`."""
+    by_file: dict[Path, set[tuple[int, int, str]]] = {}
     for ln in log.splitlines():
         m = DFUNLIKE_NAMED_F_AT.match(ln)
         if m:
             safe_path = _safe_lib_file(lib, m.group(1))
             if safe_path is not None:
-                by_file.setdefault(safe_path, set()).add((int(m.group(2)), int(m.group(3))))
+                by_file.setdefault(safe_path, set()).add((int(m.group(2)), int(m.group(3)), m.group(4)))
     total = files = 0
-    named_f_re = re.compile(r"\bf[ \t]*:=[ \t]*")
     for path, locs in sorted(by_file.items()):
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         changed = False
-        for line_no, col in sorted(locs, reverse=True):
+        for line_no, col, arg_name in sorted(locs, reverse=True):
             idx = line_no - 1
             if idx < 0 or idx >= len(lines):
                 continue
             txt = lines[idx]
+            named_re = re.compile(rf"\b{re.escape(arg_name)}[ \t]*:=[ \t]*")
             win_start = max(0, col - 4)
-            m_f = named_f_re.search(txt, win_start, min(len(txt), col + 16))
+            m_f = named_re.search(txt, win_start, min(len(txt), col + len(arg_name) + 16))
             if m_f and m_f.start() > 0 and txt[m_f.start() - 1] in "(, \t":
                 lines[idx] = txt[: m_f.start()] + txt[m_f.end() :]
                 changed = True
@@ -476,7 +529,7 @@ def fix_declaration_options(lib: Path, log: str, include_defeq_compat: bool = Fa
     all_paths = sorted(set(hb_by_file) | set(rd_by_file) | set(nc_by_file) | set(de_by_file))
     total = files = 0
     nc_decl_kw = re.compile(
-        r"^([ \t]*(?:@\[[^\]]*\][ \t]*)*)((?:(?:private|protected|nonrec|public|scoped|local)[ \t]+)*)(def|abbrev|instance)\b",
+        r"^([ \t]*(?:@\[[^\]]*\][ \t]*)*)((?:(?:public|private|protected)[ \t]+)*)((?:(?:unsafe|partial|nonrec|scoped|local)[ \t]+)*)(def|abbrev|instance)\b",
         re.M,
     )
     for path in all_paths:
@@ -496,7 +549,7 @@ def fix_declaration_options(lib: Path, log: str, include_defeq_compat: bool = Fa
             b = next((b for b in bl if b[0] <= err_ln <= b[1]), None)
             if b is not None:
                 edits_by_block.setdefault(b, []).extend(
-                    ["set_option maxHeartbeats 1600000 in", "set_option synthInstance.maxHeartbeats 1600000 in"]
+                    ["set_option maxHeartbeats 6400000 in", "set_option synthInstance.maxHeartbeats 1600000 in"]
                 )
         for err_ln in rd_by_file.get(path, ()):
             b = next((b for b in bl if b[0] <= err_ln <= b[1]), None)
@@ -518,19 +571,30 @@ def fix_declaration_options(lib: Path, log: str, include_defeq_compat: bool = Fa
                 continue
             if b in nc_blocks and "noncomputable" not in b_txt:
                 for rel_i in range(s - 1, e):
-                    new_ln, cnt = nc_decl_kw.subn(r"\1noncomputable \2\3", plain[rel_i], count=1)
+                    new_ln, cnt = nc_decl_kw.subn(r"\1\2noncomputable \3\4", plain[rel_i], count=1)
                     if cnt:
                         plain[rel_i] = new_ln
                         changed = True
                         total += 1
                         break
             if b in edits_by_block:
-                ctx_above = "\n".join(plain[max(0, s - 6) : min(len(plain), s + 3)])
+                ctx_lo, ctx_hi = max(0, s - 6), min(len(plain), s + 4)
+                ctx_above = "\n".join(plain[ctx_lo:ctx_hi])
                 to_add: list[str] = []
                 for opt_line in edits_by_block[b]:
-                    opt_key = opt_line.split()[1]
+                    parts_opt = opt_line.split()
+                    opt_key, opt_val = parts_opt[1], parts_opt[2]
                     if opt_key not in ctx_above and opt_line not in to_add:
                         to_add.append(opt_line)
+                    elif opt_val.isdigit():
+                        want_num = int(opt_val)
+                        up_re = re.compile(rf"^([ \t]*set_option[ \t]+{re.escape(opt_key)}[ \t]+)(\d+)\b")
+                        for ci in range(ctx_lo, ctx_hi):
+                            mu = up_re.match(plain[ci])
+                            if mu and int(mu.group(2)) < want_num:
+                                plain[ci] = mu.group(1) + str(want_num) + plain[ci][mu.end(2) :]
+                                changed = True
+                                total += 1
                 if to_add:
                     plain[s - 1 : s - 1] = to_add
                     changed = True
