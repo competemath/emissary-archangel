@@ -176,36 +176,104 @@ def internal_missing_imports(lib: Path, mods: dict, imports: dict[str, list[str]
     return out
 
 
+def _proc_group_footprint_kb(group_leader: int) -> int:
+    """Own anonymous heap + swap footprint (`RssAnon + VmSwap`, excluding shared mmapped `.olean` `RssFile`)
+    of process group `group_leader` in KB."""
+    out = subprocess.run(["ps", "-o", "pid=,rss=", "-g", str(group_leader)], capture_output=True, text=True).stdout
+    total = 0
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) != 2 or not all(x.isdigit() for x in parts):
+            continue
+        try:
+            fields: dict[str, int] = {}
+            for sln in Path(f"/proc/{parts[0]}/status").read_text().splitlines():
+                name, _, rest = sln.partition(":")
+                if name in ("VmRSS", "RssAnon", "VmSwap") and rest.split():
+                    fields[name] = int(rest.split()[0])
+            own = fields["RssAnon"] if "RssAnon" in fields else fields.get("VmRSS", 0)
+            total += own + fields.get("VmSwap", 0)
+            continue
+        except OSError:
+            pass
+        total += int(parts[1])
+    return total
+
+
 def _run_pgroup(
     cmd: list[str],
     cwd: Path,
     env: dict[str, str],
     timeout: float,
+    max_mem_kb: int = 0,
+    out_file: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run `cmd` in its own process group so timeouts kill all descendants (e.g. `lake build` under `lake_module.py`)."""
-    p = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    """Run `cmd` in its own process group so timeouts and memory limits kill all descendants cleanly."""
+    if max_mem_kb <= 0 and out_file is None:
+        p = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            p.communicate(timeout=10)
+            stdout, stderr = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            p.kill()
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            raise
+        return subprocess.CompletedProcess(cmd, p.returncode, stdout, stderr)
+
+    tmp_out = out_file or (cwd / f".tb-run-{os.getpid()}-{threading.get_ident()}.out")
+    tmp_out.parent.mkdir(parents=True, exist_ok=True)
+    t_start = time.monotonic()
+    timed_out = False
+    mem_killed = False
+    try:
+        with open(tmp_out, "wb") as f:
+            p = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdout=f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            while p.poll() is None:
+                if max_mem_kb > 0 and _proc_group_footprint_kb(p.pid) > max_mem_kb:
+                    mem_killed = True
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    break
+                if time.monotonic() - t_start > timeout:
+                    timed_out = True
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    break
+                time.sleep(0.25)
             p.wait()
-        raise
-    return subprocess.CompletedProcess(cmd, p.returncode, stdout, stderr)
+        combined = tmp_out.read_text(encoding="utf-8", errors="replace") if tmp_out.is_file() else ""
+    finally:
+        if out_file is None:
+            tmp_out.unlink(missing_ok=True)
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=combined)
+    rc = -9 if mem_killed else p.returncode
+    return subprocess.CompletedProcess(cmd, rc, combined, "")
 
 
 class Builder:
@@ -229,6 +297,9 @@ class Builder:
         raw_frugal_bin = str(getattr(a, "frugal_bin", "") or os.environ.get("FRUGAL_BIN", ""))
         self.frugal_bin = str(Path(raw_frugal_bin).expanduser().resolve()) if raw_frugal_bin else ""
         self.frugal_lock = threading.Lock()
+        self.max_worker_mem_kb = max(0, int(getattr(a, "max_worker_mem_mb", 0) or 0)) * 1024
+        self.mem_lock = threading.Lock()
+        self.active_pids: set[int] = set()
         self.jobs = a.jobs or os.cpu_count() or 2
         self.mods = module_files(self.lib, self.roots, follow_imports=True)
         if a.modules:  # a shard: only these (a dependency-closed set: everything they import is in it)
@@ -348,8 +419,65 @@ class Builder:
             limit = min(self.timeout, left)
             t0 = time.time()
             try:
-                r = subprocess.run(["lean", "--run", str(DRIVER), rel, mod, str(olean)], cwd=self.lib, env=self.env, capture_output=True, text=True, timeout=limit)
-                code, out = r.returncode, r.stdout + r.stderr
+                if self.max_worker_mem_kb > 0:
+                    # Throttle launching another heavy Lean process while active workers already exceed `max_worker_mem_kb`
+                    while self.time_left() > 0:
+                        with self.mem_lock:
+                            pids_now = list(self.active_pids)
+                        if not pids_now or sum(_proc_group_footprint_kb(pid) for pid in pids_now) < self.max_worker_mem_kb:
+                            break
+                        time.sleep(0.5)
+                    if self.time_left() <= 0:
+                        self.stopped(mod, olean, kf)
+                        return
+                    limit = min(self.timeout, self.time_left())
+                    tmp_log = self.cache / f".tb-{mod}.{threading.get_ident()}.out"
+                    t_start = time.monotonic()
+                    mem_killed = False
+                    timed_out = False
+                    try:
+                        with open(tmp_log, "wb") as f_out:
+                            p = subprocess.Popen(
+                                ["lean", "--run", str(DRIVER), rel, mod, str(olean)],
+                                cwd=self.lib,
+                                env=self.env,
+                                stdout=f_out,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                            )
+                            with self.mem_lock:
+                                self.active_pids.add(p.pid)
+                            try:
+                                while p.poll() is None:
+                                    if _proc_group_footprint_kb(p.pid) > self.max_worker_mem_kb:
+                                        mem_killed = True
+                                        try:
+                                            os.killpg(p.pid, signal.SIGKILL)
+                                        except ProcessLookupError:
+                                            pass
+                                        break
+                                    if time.monotonic() - t_start > limit:
+                                        timed_out = True
+                                        try:
+                                            os.killpg(p.pid, signal.SIGKILL)
+                                        except ProcessLookupError:
+                                            pass
+                                        break
+                                    time.sleep(0.25)
+                                p.wait()
+                            finally:
+                                with self.mem_lock:
+                                    self.active_pids.discard(p.pid)
+                        combined_out = tmp_log.read_text(encoding="utf-8", errors="replace") if tmp_log.is_file() else ""
+                    finally:
+                        tmp_log.unlink(missing_ok=True)
+                    if timed_out:
+                        raise subprocess.TimeoutExpired(["lean", "--run", str(DRIVER)], limit, output=combined_out)
+                    code = -9 if mem_killed else p.returncode
+                    out = combined_out
+                else:
+                    r = subprocess.run(["lean", "--run", str(DRIVER), rel, mod, str(olean)], cwd=self.lib, env=self.env, capture_output=True, text=True, timeout=limit)
+                    code, out = r.returncode, r.stdout + r.stderr
             except subprocess.TimeoutExpired as e:
                 if limit < self.timeout:  # the deadline stopped it, not the module's own time limit
                     self.stopped(mod, olean, kf)
@@ -402,6 +530,7 @@ class Builder:
                             cwd=self.lib,
                             env=self.env,
                             timeout=rescue_limit,
+                            max_mem_kb=(self.max_worker_mem_kb * 2) if self.max_worker_mem_kb > 0 else 0,
                         )
                         if fr.returncode == 0 and olean.exists():
                             ranges_p = Path(f"{olean}.ranges.json")
@@ -505,6 +634,7 @@ def main() -> None:
     ap.add_argument("--own", default="", help="file with one module per line: a build-once job builds only these; the other --modules were built by earlier jobs and restored (wave_pack.py)")
     ap.add_argument("--frugal-fallback", default="off", help="OOM-only bounded-memory rescue via frugal (off | auto | on)")
     ap.add_argument("--frugal-bin", default="", help="path to compiled frugal binary (defaults to $FRUGAL_BIN)")
+    ap.add_argument("--max-worker-mem-mb", type=int, default=0, help="per-worker RssAnon+VmSwap limit in MB before killing worker for serialized frugal rescue (0: unlimited)")
     a = ap.parse_args()
     b = Builder(a)
     res = b.run()

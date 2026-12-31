@@ -203,8 +203,10 @@ def main() -> None:
 
     def build(name: str, deadline_override: float | None = None) -> int:
         dl = rounds_deadline if deadline_override is None else deadline_override
+        n_jobs = "3" if a.key == "__evolution_tree__" else "4"
+        mem_args = ["--max-worker-mem-mb", "11264"] if a.key == "__evolution_tree__" else []
         cmd = [py, str(HERE / "tolerant_build.py"), "--lib", a.lib, "--roots", a.roots, "--modules", a.modules, "--log", f"build-{name}.log", "--report", f"tb-{name}.json",
-               "--jobs", "4", "--cache", str(lib / ".bump-cache"), "--timeout", a.timeout, "--deadline", str(dl), "--frugal-fallback", a.frugal_fallback, *frugal_bin_args, *own]
+               "--jobs", n_jobs, *mem_args, "--cache", str(lib / ".bump-cache"), "--timeout", a.timeout, "--deadline", str(dl), "--frugal-fallback", a.frugal_fallback, *frugal_bin_args, *own]
         return subprocess.run(cmd).returncode
 
     def bounded(cmd: list[str], deadline_override: float | None = None) -> None:
@@ -260,6 +262,8 @@ def main() -> None:
             import in_tree_bump as _itb
 
             qmods_p = Path("qualified-roots-modules.txt")
+            qextra = [*extra, in_tree_mf_p]
+            save(lib, paths, qextra, snap)
             _itb.cmd_qualify_roots(
                 argparse.Namespace(
                     evo_tree=a.lib,
@@ -269,10 +273,13 @@ def main() -> None:
                 )
             )
             if qmods_p.is_file() and qmods_p.read_text(encoding="utf-8").strip():
-                rc_qr = build("qroots", deadline_override=a.deadline)
+                rc_qr = build("qroots", deadline_override=rounds_deadline)
                 if rc_qr == 0:
                     res["last"] = "qroots"
                     res["qualified_roots_rebuilt"] = True
+                else:
+                    put_back(lib, snap)
+                    res["stopped"] = res.get("stopped") or "qualify_roots rebuild ran out of time and was undone"
     if a.colab_patch:
         import hashlib as _hashlib
         import re as _re

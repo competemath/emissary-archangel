@@ -1256,6 +1256,220 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             rew_txt = "\n".join(rew[0])
             self.assertIn("letI := inst1\n    haveI : Fact True := ⟨trivial⟩\n    x = x := by\n  first", rew_txt)
 
+    def test_wave3_pack_closure_import_all_typechanged_and_scoping(self) -> None:
+        import engine as eng_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. remap_header_imports_for_seed preserves both `import all X` and `public import X`
+            hdr_txt = (
+                "module\n\n"
+                "import all Tengoku.Compply.CompPoly.Univariate.Raw.Core\n"
+                "public import Tengoku.Compply.CompPoly.Univariate.Raw.Core\n\n"
+                "public section\n"
+            )
+            remapped = itb.remap_header_imports_for_seed(hdr_txt, set(), {})
+            self.assertIn("import all Tengoku.Compply.CompPoly.Univariate.Raw.Core", remapped)
+            self.assertIn("public import Tengoku.Compply.CompPoly.Univariate.Raw.Core", remapped)
+
+            # 2. _scope_unscoped_notations_in_shard uses TengokuScope_<Ns> instead of pasting broken `local notation`
+            s_tree = root / "scope-tree"
+            dm_rel = Path("Tengoku/LeanPool/DirectedMap.lean")
+            cn_rel = Path("Tengoku/LeanPool/Constructions.lean")
+            (s_tree / dm_rel).parent.mkdir(parents=True)
+            (s_tree / dm_rel).write_text(
+                "module\n@[expose] public section\n"
+                "namespace Tengoku.LeanPool end Tengoku.LeanPool open Tengoku.LeanPool\n"
+                "structure _root_.Tengoku.LeanPool.DirectedMap (α β : Type) where\n  val : α → β\n"
+                'notation "D("α","β")" => DirectedMap α β\n',
+                encoding="utf-8",
+            )
+            (s_tree / cn_rel).write_text(
+                "module\npublic import Tengoku.LeanPool.DirectedMap\n@[expose] public section\n"
+                "namespace Tengoku.LeanPool end Tengoku.LeanPool open Tengoku.LeanPool\n"
+                "def idD (α : Type) (f : D(α, α)) : D(α, α) := f\n",
+                encoding="utf-8",
+            )
+            itb._scope_unscoped_notations_in_shard(
+                s_tree,
+                ["Tengoku.LeanPool.DirectedMap", "Tengoku.LeanPool.Constructions"],
+                ["lean-pool"],
+            )
+            self.assertIn("scoped notation", (s_tree / dm_rel).read_text(encoding="utf-8"))
+            self.assertNotIn("local notation", (s_tree / cn_rel).read_text(encoding="utf-8"))
+            self.assertIn("open scoped TengokuScope_LeanPool", (s_tree / cn_rel).read_text(encoding="utf-8"))
+
+            # 3. fix_deprecations skips +typeChanged warnings and cross-namespace dot projections;
+            #    fix_v438_api_migrations fixes omit lines above theorem headers; fix_dfunlike_named_f handles α / E
+            elib = root / "elib"
+            elib.mkdir()
+            f_dep = elib / "Dep.lean"
+            f_dep.write_text(
+                "import Mathlib\n"
+                "def keep_tc (M p) := M.toSquareBlockProp p\n"
+                "def keep_dot (p) := p.toFinsupp\n"
+                "def safe_dot (s) := s.oldSameNs\n"
+                "omit hp in\n"
+                "@[simp] theorem om1 : True := trivial\n"
+                "omit [Module A M] in\n"
+                "lemma om2 : True := trivial\n"
+                "def ucomp := ⇑(UniformCompletion.completeEquivSelf (α := S))\n"
+                "def clm := (ContinuousLinearMap.apply ℝ ℝ (E := J)).flip\n",
+                encoding="utf-8",
+            )
+            dlog = (
+                "warning: Dep.lean:2:23: `Matrix.toSquareBlockProp` has been deprecated: Use `Matrix.toBlock` instead\n\n"
+                "Note: The updated constant has a different type:\n  A\ninstead of\n  B\n"
+                "warning: Dep.lean:3:22: `Polynomial.toFinsupp` has been deprecated: Use `id` instead\n"
+                "warning: Dep.lean:4:22: `Finset.oldSameNs` has been deprecated: Use `Finset.newSameNs` instead\n"
+                "error: Dep.lean:6:0: cannot omit referenced section variable `hp`\n"
+                "error: Dep.lean:8:0: cannot omit referenced section variable `inst✝¹`\n"
+                "error: Dep.lean:9:52: Invalid argument name `α` for function `DFunLike.coe`\n"
+                "error: Dep.lean:10:43: Invalid argument name `E` for function `DFunLike.coe`\n"
+            )
+            n_d, _ = eng_mod.fix_deprecations(elib, dlog)
+            n_df, _ = eng_mod.fix_dfunlike_named_f(elib, dlog)
+            n_m, _ = eng_mod.fix_v438_api_migrations(elib, dlog)
+            self.assertEqual(n_d, 1)
+            self.assertEqual(n_df, 2)
+            self.assertEqual(n_m, 2)
+            dep_out = f_dep.read_text(encoding="utf-8")
+            self.assertIn("M.toSquareBlockProp p", dep_out)
+            self.assertIn("p.toFinsupp", dep_out)
+            self.assertIn("s.newSameNs", dep_out)
+            self.assertNotIn("omit hp in", dep_out)
+            self.assertNotIn("omit [Module A M] in", dep_out)
+            self.assertIn("UniformCompletion.completeEquivSelf (X := S)", dep_out)
+            self.assertIn("(ContinuousLinearMap.apply ℝ ℝ).flip", dep_out)
+
+            # 4. cmd_pack_shard on a 0-theorem `"errors"` support module (`Degree.lean`) referenced by a clean
+            #    downstream module (`RiemannRoch.lean`) does not raise KeyError and preserves both modules!
+            m_tree = root / "main-tree"
+            e_tree = root / "evo-tree"
+            m_tree.mkdir()
+            for mod_rel, body in [
+                (
+                    "Tengoku/Tauceti/Degree.lean",
+                    "import Tengoku\n\ndef placeDegree : Nat := 7\n\ndef ncHelper : Nat := 9\n\ntheorem broken_deg : False := sorry\n",
+                ),
+                (
+                    "Tengoku/Tauceti/RiemannRoch.lean",
+                    "import Tengoku.Tauceti.Degree\n\ntheorem rr_thm : placeDegree + ncHelper = 16 := rfl\n",
+                ),
+            ]:
+                p = e_tree / mod_rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+            lean_dir = e_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "Tauceti"
+            lean_dir.mkdir(parents=True)
+            (lean_dir / "Degree.olean").write_bytes(b"olean")
+            (lean_dir / "Degree.olean.ranges.json").write_text(
+                json.dumps([["placeDegree", 3, 3], ["ncHelper", 5, 5], ["broken_deg", 7, 7]]),
+                encoding="utf-8",
+            )
+            (lean_dir / "RiemannRoch.olean").write_bytes(b"olean")
+            (lean_dir / "RiemannRoch.olean.ranges.json").write_text(
+                json.dumps([["rr_thm", 3, 3]]),
+                encoding="utf-8",
+            )
+            meta_p = root / "shard-meta.json"
+            meta_p.write_text(
+                json.dumps(
+                    {
+                        "shard": 10,
+                        "targets": ["Tengoku.Tauceti.Degree", "Tengoku.Tauceti.RiemannRoch"],
+                        "build": ["Tengoku.Tauceti.Degree", "Tengoku.Tauceti.RiemannRoch"],
+                        "target_libraries": ["tauceti"],
+                        "build_libraries": ["tauceti"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mf_p = root / "in-tree-mf.jsonl"
+            mf_p.write_text(
+                json.dumps(
+                    {
+                        "name": "rr_thm",
+                        "statement": "theorem rr_thm : placeDegree + ncHelper = 16",
+                        "module": "Tengoku.Tauceti.RiemannRoch",
+                        "library": "tauceti",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tb_p = root / "tb.json"
+            tb_p.write_text(
+                json.dumps(
+                    {
+                        "status": {
+                            "Tengoku.Tauceti.Degree": {"state": "errors"},
+                            "Tengoku.Tauceti.RiemannRoch": {"state": "clean"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            passed_p = root / "passed.json"
+            passed_p.write_text(json.dumps({"Tengoku.Tauceti.RiemannRoch": ["rr_thm"]}), encoding="utf-8")
+            g2_p = root / "gate2.log"
+            g2_p.write_text(
+                "GATE2B_PASS old=rr_thm new=rr_thm via=equal\n"
+                "GATE2B_FAIL old=broken_deg new=broken_deg reason=uses_sorry\n",
+                encoding="utf-8",
+            )
+            gk_p = root / "gk.json"
+            gk_p.write_text("[]\n", encoding="utf-8")
+            keep_p = root / "keep.log"
+            keep_p.write_text('BUNDLE_KEEP [["Tengoku.Tauceti.RiemannRoch", "rr_thm"]] BUNDLE_END\n', encoding="utf-8")
+            drops_p = root / "drops.txt"
+            drops_p.write_text("", encoding="utf-8")
+            err_p = root / "build-final.log"
+            err_p.write_text(
+                "error: Tengoku/Tauceti/Degree.lean:5:0: failed to compile definition, consider marking it as 'noncomputable'\n"
+                "error: Tengoku/Tauceti/Degree.lean:7:29: unsolved goals\n",
+                encoding="utf-8",
+            )
+            pack_out = root / "pack-out"
+            rc_pk = itb.main(
+                [
+                    "pack-shard",
+                    "--main-tree",
+                    str(m_tree),
+                    "--evo-tree",
+                    str(e_tree),
+                    "--shard-meta",
+                    str(meta_p),
+                    "--in-tree-manifest",
+                    str(mf_p),
+                    "--tb-report",
+                    str(tb_p),
+                    "--passed",
+                    str(passed_p),
+                    "--gate2-log",
+                    str(g2_p),
+                    "--gate2-killed",
+                    str(gk_p),
+                    "--keep-log",
+                    str(keep_p),
+                    "--keep-drops",
+                    str(drops_p),
+                    "--errors-log",
+                    str(err_p),
+                    "--toolchain",
+                    "leanprover/lean4:v4.38.0-rc2",
+                    "--out",
+                    str(pack_out),
+                ]
+            )
+            self.assertEqual(rc_pk, 0)
+            surv_mods = (pack_out / "surviving-modules.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(surv_mods, ["Tengoku.Tauceti.Degree", "Tengoku.Tauceti.RiemannRoch"])
+            pruned_deg = (e_tree / "Tengoku/Tauceti/Degree.lean").read_text(encoding="utf-8")
+            self.assertIn("def placeDegree : Nat := 7", pruned_deg)
+            self.assertIn("noncomputable def ncHelper : Nat := 9", pruned_deg)
+            self.assertNotIn("broken_deg", pruned_deg)
+
 
 if __name__ == "__main__":
     unittest.main()

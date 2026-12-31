@@ -283,9 +283,21 @@ elab "#gate2_defcontrols " n:num : command => do
       let some (.defnInfo av) := all[a]? | continue
       let some (.defnInfo bv) := env.find? b | continue
       if (all[a]!).type.eqv bv.type && !(av.value.eqv bv.value) && av.levelParams.isEmpty && bv.levelParams.isEmpty then
-        -- two names for the same thing are not a control (`recOn`/`casesOn` of a structure, `IsRegularPrime := IsRegularNumber`):
-        -- only a pair the elaborator itself cannot identify is expected to be refused
+        -- two names for the same thing are not a control (`recOn`/`casesOn` of a structure, `IsRegularPrime := IsRegularNumber`,
+        -- or `NodeKind.code` vs `NodeKind.ctorIdx` where `smartUnfolding` hides native kernel definitional equality from `Meta.isDefEq`):
+        -- only a pair the native kernel itself distinguishes is expected to be refused
         if (← liftTermElabM (Meta.isDefEq (mkConst a) (mkConst b))) then continue
+        let natKernelEq ← withoutModifyingEnv do
+          let r ← liftTermElabM <| withOptions (Elab.async.set · false) <| observing do
+            let u ← Meta.getLevel bv.type
+            Lean.addDecl (Declaration.thmDecl {
+              name := `_gate2b_nat_defctrl
+              levelParams := []
+              type := mkApp3 (mkConst ``Eq [u]) bv.type (mkConst a) (mkConst b)
+              value := mkApp2 (mkConst ``Eq.refl [u]) bv.type (mkConst a)
+            })
+          pure r.isOk
+        if natKernelEq then continue
         let (ok, msg) ← gate2bSameDefCore all a b
         logInfo m!"GATE2B_DEFCONTROL {a} {b} result={if ok then "WRONGLY_PASSED" else "rejected"} GATE2B_DEFMSG {msg.take 120} GATE2B_END"
         done := done + 1

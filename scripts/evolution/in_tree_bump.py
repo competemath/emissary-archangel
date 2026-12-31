@@ -177,7 +177,7 @@ def remap_header_imports_for_seed(
     """Remap moved/deleted `Tengoku.Seed.*` imports using `moves` or fallback `import Tengoku`."""
     lines = text.split("\n")
     out: list[str] = []
-    seen_imports: set[str] = set()
+    seen_imports: set[tuple[str, str]] = set()
     in_block_comment = 0
     header_done = False
 
@@ -203,6 +203,7 @@ def remap_header_imports_for_seed(
                 out.append(ln)
                 continue
             prefix, mod, suffix = m.group(1), m.group(2), m.group(3)
+            imp_kind = " ".join(prefix.split())
             plain_mod = mod.replace("\u00ab", "").replace("\u00bb", "")
             if (
                 mod.startswith("Tengoku.Seed.")
@@ -223,12 +224,12 @@ def remap_header_imports_for_seed(
                 if not replacements:
                     replacements = ["Tengoku"]
                 for rmod in replacements:
-                    if rmod not in seen_imports:
-                        seen_imports.add(rmod)
+                    if (imp_kind, rmod) not in seen_imports:
+                        seen_imports.add((imp_kind, rmod))
                         out.append(f"{prefix}{rmod}{suffix}")
                 continue
-            if mod not in seen_imports:
-                seen_imports.add(mod)
+            if (imp_kind, mod) not in seen_imports:
+                seen_imports.add((imp_kind, mod))
                 out.append(ln)
             continue
         out.append(ln)
@@ -802,7 +803,7 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
     already_decl_re = re.compile(r"`([^`]+)` has already been declared")
     homonym_decl_re = re.compile(
         r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec|public|scoped|local)[ \t]+)*"
-        r"(?:theorem|lemma|def|abbrev|instance)\b"
+        r"(?:theorem|lemma|def|abbrev|instance|structure|class|inductive)\b"
     )
     dotted_ident_re = re.compile(
         r"(?:\u00ab[^\u00bb]+\u00bb|[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w']*)"
@@ -863,6 +864,32 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
                 if pw == pf or pf.endswith("." + pw):
                     qual_name = f"Tengoku.{ns}.{full_name}"
                     lines[lno - 1] = raw_line[:col] + f"_root_.{qual_name}" + raw_line[col + len(written) :]
+                    # Also redirect downstream in-file references below `lno` so proofs in the same file
+                    # refer to this qualified declaration rather than Mathlib's newly added homonym
+                    full_ref_re = re.compile(rf"(?<![.\w'«])(?:_root_\.)?{re.escape(full_name)}(?![\w'»])")
+                    short_n = full_name.rsplit(".", 1)[-1] if "." in full_name else ""
+                    short_ref_re = (
+                        re.compile(rf"(?<![.\w'«]){re.escape(short_n)}(?![\w'»])(?![ \t]*:=)")
+                        if len(short_n) >= 6
+                        else None
+                    )
+                    code_after = allowlist.code_only("\n".join(lines[lno:])).split("\n")
+                    for rel_k, cl_k in enumerate(code_after):
+                        abs_k = lno + rel_k
+                        if not cl_k.strip() or homonym_decl_re.match(lines[abs_k]):
+                            continue
+                        orig_ln_k = lines[abs_k]
+                        # Apply only when the match exists in `cl_k` (outside comments/strings) and line has no comment before match
+                        if full_ref_re.search(cl_k):
+                            code_part, sep_c, cmt_part = orig_ln_k.partition("--")
+                            new_cp = full_ref_re.sub(f"_root_.{qual_name}", code_part)
+                            if new_cp != code_part:
+                                lines[abs_k] = new_cp + sep_c + cmt_part
+                        if short_ref_re is not None and short_ref_re.search(cl_k):
+                            code_part, sep_c, cmt_part = lines[abs_k].partition("--")
+                            new_cp = short_ref_re.sub(f"_root_.{qual_name}", code_part)
+                            if new_cp != code_part:
+                                lines[abs_k] = new_cp + sep_c + cmt_part
                     qualified_map[(mod_plain, full_name)] = qual_name
                     homonym_done_lines.add(lno)
                     qualified_homonyms += 1
@@ -1270,26 +1297,14 @@ def _scope_module_notations_via_subns(text: str, ns: str) -> tuple[str, list[str
 def _scope_unscoped_notations_in_shard(
     evo_tree: Path, build_mods: list[str], build_libs: list[str]
 ) -> int:
-    """Ensure every staged module in `evo_tree` passes `allowlist.unscoped_violations` before Round 1 build,
-    first via `scope_bundle.scope_dir` and then via dedicated `TengokuScope_<Ns>` child scopes for any
-    notation `scope_bundle` skipped (e.g. inside `Matrix` or root namespace after `open`)."""
-    libs_needing_scope: set[str] = set()
-    ns_to_lib = {pascal(lib): lib for lib in build_libs}
-    for mod in build_mods:
-        parts = unquote_mod_parts(mod)
-        if len(parts) < 3 or parts[0] != "Tengoku":
-            continue
-        lib = ns_to_lib.get(parts[1], "")
-        if not lib:
-            continue
-        fp = evo_tree / mod_to_rel_lean(mod)
-        if fp.is_file() and allowlist.unscoped_matches(fp.read_text(encoding="utf-8", errors="replace"), macro=False):
-            libs_needing_scope.add(lib)
+    """Ensure every staged module in `evo_tree` passes `allowlist.unscoped_violations` before Round 1 build
+    via dedicated `TengokuScope_<Ns>` child scopes + transitive intra-library `open scoped` imports.
 
-    for lib in sorted(libs_needing_scope):
-        scope_bundle.scope_dir(evo_tree, lib)
-
-    # Check if any module STILL has unscoped notations after `scope_bundle.scope_dir`
+    Unlike `scope_bundle.scope_dir` (which turns root-namespace notations into `local notation` and pastes
+    them at the top of importers before `open Tengoku.<Ns>`, failing Lean v4.38 quotation precheck on
+    `DirectedTopologyLean4`), `TengokuScope_<Ns>` scopes each notation in place where its surrounding `open`s
+    are already active and activates it via `open scoped` in intra-library importers."""
+    _ = build_libs
     build_set = set(build_mods)
     plain_to_mod = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in build_set}
     scopes_by_mod: dict[str, list[str]] = {}
@@ -1446,6 +1461,7 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
         keep_graph, keep_tainted = keep_closure.parse_graph(klog)
 
     err_lines_by_rel: dict[str, set[int]] = defaultdict(set)
+    codegen_lines_by_rel: dict[str, set[int]] = defaultdict(set)
     err_log_arg = getattr(a, "errors_log", "") or ""
     if err_log_arg and Path(err_log_arg).is_file():
         for ln in Path(err_log_arg).read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1453,7 +1469,11 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
             if me and ".." not in Path(me.group(1)).parts:
                 cand_e = (evo_tree / me.group(1)).resolve()
                 if cand_e.is_relative_to(evo_tree):
-                    err_lines_by_rel[cand_e.relative_to(evo_tree).as_posix()].add(int(me.group(2)))
+                    rel_e = cand_e.relative_to(evo_tree).as_posix()
+                    if "consider marking it as 'noncomputable'" in me.group(4):
+                        codegen_lines_by_rel[rel_e].add(int(me.group(2)))
+                    else:
+                        err_lines_by_rel[rel_e].add(int(me.group(2)))
 
     allowed_opts = set(json.loads((LINT_DIR / "allowed-options.json").read_text(encoding="utf-8"))["allowed"])
     cmd_keywords = set(json.loads((LINT_DIR / "command-keywords.json").read_text(encoding="utf-8"))["commands"])
@@ -1466,7 +1486,7 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
     mod_ranges: dict[str, dict[str, tuple[int, int]]] = {}
     kept_blocks_by_mod: dict[str, set[tuple[int, int]]] = {}
     state_by_mod: dict[str, str] = {}
-    raw_keep_ranges: dict[str, set[tuple[int, int]]] = {}
+    raw_keep_ranges: dict[str, set[tuple[int, int]]] = defaultdict(set)
     failed_blocks_by_mod: dict[str, set[tuple[int, int]]] = {}
 
     for mod in targets:
@@ -1508,6 +1528,7 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
         state_by_mod[mod] = state
 
         rel_posix = rel.as_posix()
+        m_obj.codegen_lines = set(codegen_lines_by_rel.get(rel_posix, ()))
         f_blks = {b for b in m_obj.blocks if any(b[0] <= L <= b[1] for L in err_lines_by_rel.get(rel_posix, ()))}
         for sname in sorry_names & set(rmap):
             if blk_s := m_obj.block_of(rmap[sname][0]):
@@ -1534,9 +1555,8 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
                     blk = m_obj.block_of(rng[0])
                     if blk:
                         blocks.add(rng)
-            if not blocks:
-                dropped[mod] = "no clean verified block survived pruning"
-                continue
+            # Do NOT mark `mod` dropped yet when `blocks` is empty: `mod` may be a 0-theorem support module
+            # (`Place.Degree`, definitions/structures only) whose clean blocks `keep_closure.close` pulls in below!
             raw_keep_ranges[mod] = blocks
 
     # Close `raw_keep_ranges` across textual references (unfolded `simp only [foo]` lemmas, `attribute [fun_prop]` glue)

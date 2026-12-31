@@ -22,16 +22,21 @@ the `_mathlib` spelling is absent from `env`. -/
 def resolveMissingConstName (env : Environment) (c : Name) : Name :=
   if (env.find? c).isSome then c
   else
-    match c with
-    | .str pre s =>
-      if s.endsWith "_mathlib" then
-        let cTengoku := Name.str pre (s.replace "_mathlib" "_tengoku")
-        if (env.find? cTengoku).isSome then cTengoku
-        else
-          let cBare := Name.str pre (s.replace "_mathlib" "")
-          if (env.find? cBare).isSome then cBare else c
-      else c
-    | _ => c
+    let sFull := c.toString
+    if sFull.startsWith "PresheafOfModules." then
+      let cPm := ("PresheafOfModulesOfCommRing." ++ sFull.drop "PresheafOfModules.".length).toName
+      if (env.find? cPm).isSome then cPm else c
+    else
+      match c with
+      | .str pre s =>
+        if s.endsWith "_mathlib" then
+          let cTengoku := Name.str pre (s.replace "_mathlib" "_tengoku")
+          if (env.find? cTengoku).isSome then cTengoku
+          else
+            let cBare := Name.str pre (s.replace "_mathlib" "")
+            if (env.find? cBare).isSome then cBare else c
+        else c
+      | _ => c
 
 private def metaChecksOk (e : Expr) : MetaM Bool := do
   try
@@ -71,11 +76,36 @@ private def tryCoerceArg (env : Environment) (a : Expr) (bty : Expr) : MetaM (Op
     | _ => none
   match coercer? with
   | some fnName =>
-    if env.contains fnName then
-      try
+    if let some fnCi := env.find? fnName then
+      let fast ← try
         let aCo ← Meta.mkAppM fnName #[a]
         let aCoTy ← Meta.inferType aCo
         if (← Meta.isDefEq aCoTy bty) then pure (some aCo) else pure none
+      catch _ => pure none
+      if fast.isSome then return fast
+      -- Fallback: unify `fnName`'s return type against `bty` first so `outParam` domain/codomain types
+      -- (e.g. `R` and `S` in `RingHomClass.toRingHom` on `BialgHom`/`AlgHom`) come directly from `bty`!
+      try
+        Meta.withNewMCtxDepth do
+          let fnLvls ← Meta.mkFreshLevelMVars fnCi.levelParams.length
+          let fnTy := fnCi.instantiateTypeLevelParams fnLvls
+          let (xs, bis, retTy) ← Meta.forallMetaTelescope fnTy
+          if xs.isEmpty then return none
+          let lastX := xs.back!
+          if !(← Meta.isDefEq retTy bty) then return none
+          let aTy ← Meta.inferType a
+          let lastTy ← Meta.inferType lastX
+          if !(← Meta.isDefEq lastTy aTy) then return none
+          if !(← Meta.isDefEq lastX a) then return none
+          for idx in [:xs.size - 1] do
+            let xm := xs[idx]!
+            if bis[idx]! == .instImplicit && !(← xm.mvarId!.isAssigned) then
+              let clsTy ← instantiateMVars (← Meta.inferType xm)
+              let some iv ← Meta.synthInstance? clsTy | return none
+              xm.mvarId!.assign iv
+          let term ← instantiateMVars (mkAppN (.const fnName fnLvls) xs)
+          if term.hasExprMVar || term.hasLevelMVar then return none
+          pure (some term)
       catch _ => pure none
     else pure none
   | none => pure none
@@ -200,6 +230,22 @@ private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Ex
                   ty := body.instantiate1 prf
                   vIdx := vIdx + 1
                 | none => aborted := true
+            else if binfo != .default && rem.size > 0 && outArgs.size < args.size + 4 then
+              -- Newly generalized trailing implicit scalar type (e.g. `{S}` added after `{R A₁}` in v4.38
+              -- `AlgEquiv.apply_smulCommClass` / `LinearEquiv.apply_smulCommClass`): try defaulting `{S}` to `rem[0]`
+              let bIsSort ← try pure (← Meta.whnfD bty).isSort catch _ => pure false
+              if bIsSort then
+                match rem[0]!.2 with
+                | some r0Ty =>
+                  let ok0 ← try Meta.isDefEq r0Ty bty catch _ => pure false
+                  if ok0 then
+                    outArgs := outArgs.push rem[0]!.1
+                    ty := body.instantiate1 rem[0]!.1
+                  else
+                    break
+                | none => break
+              else
+                break
             else
               break
         | _ => break
@@ -289,7 +335,12 @@ partial def adaptExprM (e : Expr) : MetaM Expr := do
           if (← metaChecksOk appSet) then return appSet
         return app0
   | .const c us =>
-    let c' := resolveMissingConstName (← getEnv) c
+    let env ← getEnv
+    let c' := resolveMissingConstName env c
+    if let some ci := env.find? c' then
+      if ci.levelParams.length != us.length then
+        if let some adapted ← tryAdaptGeneralApp c' us #[] then
+          return adapted
     return if c' == c then e else .const c' us
   | _ => return e
 

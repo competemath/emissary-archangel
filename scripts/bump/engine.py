@@ -43,7 +43,7 @@ RENAMED_ALT_AT = re.compile(
     r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid alternative name `([A-Za-z_][\w']*)`: Expected `([A-Za-z_][\w']*)`\s*$"
 )
 DFUNLIKE_NAMED_F_AT = re.compile(
-    r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid argument name `([A-Za-z_][\w']*)` for function `DFunLike\.coe`"
+    r"^error: (?:\./)*(.+?\.lean):(\d+):(\d+): Invalid argument name `([A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w']*)` for function `DFunLike\.coe`"
 )
 NONCOMPUTABLE_ERR_AT = re.compile(
     r"^error: (?:\./)*(.+?\.lean):(\d+):\d+: failed to compile definition, consider marking it as 'noncomputable'"
@@ -97,11 +97,25 @@ def rewrite_imports(path: Path, replace: dict[str, list[str]]) -> dict[str, list
 
 def fix_deprecations(lib: Path, log: str, only_files: set[str] | None = None) -> tuple[int, int]:
     """Mathlib's scripts/fix_deprecations.py, on a log: at each `file:line:col` of a deprecation warning, the deprecated name
-    (as written, qualified or with namespace prefixes dropped) is replaced by the one the message names. Returns (rewrites, files)."""
+    (as written, qualified or with namespace prefixes dropped) is replaced by the one the message names.
+
+    Skips `+typeChanged` warnings (`Note: The updated constant has a different type`) and cross-namespace dot-projections
+    (`p.toFinsupp` -> `id`, where replacing `.toFinsupp` with `.id` breaks working code with `Invalid field 'id'`)."""
     by_file: dict[str, list[tuple[int, int, str, str]]] = {}
-    for ln in log.splitlines():
+    log_lines = log.splitlines()
+    msg_hdr = re.compile(r"^(?:error|warning|info): (?:\./)*\S+?\.lean:\d+:\d+:")
+    for idx, ln in enumerate(log_lines):
         m = DEPRECATED_AT.match(ln)
-        if m and (only_files is None or m.group(1) in only_files) and (lib / m.group(1)).exists():
+        if not m or (only_files is not None and m.group(1) not in only_files) or not (lib / m.group(1)).exists():
+            continue
+        type_changed = False
+        for nxt in log_lines[idx + 1 : idx + 6]:
+            if msg_hdr.match(nxt):
+                break
+            if "The updated constant has a different type" in nxt:
+                type_changed = True
+                break
+        if not type_changed:
             by_file.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)))
     total = files = 0
     for f, ws in sorted(by_file.items()):
@@ -117,6 +131,8 @@ def fix_deprecations(lib: Path, log: str, only_files: set[str] | None = None) ->
                 o = ".".join(op[i:])
                 n = ".".join(np[i:]) if i < len(np) else new
                 if text[col : col + len(o)] == o:
+                    if i > 0 and col > 0 and text[col - 1] == "." and (len(np) <= i or op[:i] != np[:i]):
+                        break
                     lines[line_no - 1] = text[:col] + n + text[col + len(o) :]
                     changed = True
                     total += 1
@@ -532,7 +548,7 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
             edits_by_file.setdefault(sp, []).append((lno, col, "of_set_like_or_linear_equiv"))
         elif m_om := re.search(r"cannot omit referenced section variable `([^`]+)`", body):
             edits_by_file.setdefault(sp, []).append((lno, col, f"cannot_omit:{m_om.group(1)}"))
-        elif re.search(r"Invalid argument name `α` for function `(?:_root_\.)?Metric\.[A-Za-z_][\w']*`", body):
+        elif re.search(r"Invalid argument name `α` for function `(?:_root_\.)?(?:Metric|UniformCompletion)\.[A-Za-z_][\w']*`", body):
             edits_by_file.setdefault(sp, []).append((lno, col, "metric_alpha_to_X"))
         elif "`commutes'` is not a field of structure `AlgEquiv`" in body:
             edits_by_file.setdefault(sp, []).append((lno, col, "algequiv_of_commutes"))
@@ -694,18 +710,35 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
                         total += 1
             elif kind.startswith("cannot_omit:"):
                 var_n = kind.split(":", 1)[1]
-                m_line = re.match(r"^([ \t]*)omit\b(.*)\bin([ \t]*(?:--.*)?)$", core)
-                if m_line:
+                # Lean v4.38 reports `cannot omit referenced section variable` on the `omit ... in` line OR on the
+                # declaration line right below it; scan `lno - 1` up to `max(0, lno - 6)`.
+                for om_idx in range(lno - 1, max(-1, lno - 7), -1):
+                    om_raw = lines[om_idx]
+                    om_eol = "\r\n" if om_raw.endswith("\r\n") else ("\n" if om_raw.endswith("\n") else "")
+                    om_core = om_raw[: len(om_raw) - len(om_eol)] if om_eol else om_raw
+                    m_line = re.match(r"^([ \t]*)omit\b(.*)\bin([ \t]*(?:--.*)?)$", om_core)
+                    if not m_line:
+                        continue
                     indent_s, mid_s, tail_s = m_line.group(1), m_line.group(2), m_line.group(3)
-                    cleaned_mid = re.sub(rf"\[[ \t]*{re.escape(var_n)}\b[^\]]*\]|(?<![\w.']){re.escape(var_n)}(?![\w.'])", " ", mid_s)
+                    if "✝" in var_n:
+                        lines[om_idx] = om_eol
+                        changed = True
+                        total += 1
+                        break
+                    cleaned_mid = re.sub(
+                        rf"\[[ \t]*{re.escape(var_n)}\b[^\]]*\]|(?<![\w.']){re.escape(var_n)}(?![\w.'])",
+                        " ",
+                        mid_s,
+                    )
                     if cleaned_mid != mid_s:
                         if cleaned_mid.strip():
                             norm_mid = " ".join(cleaned_mid.split())
-                            lines[lno - 1] = f"{indent_s}omit {norm_mid} in{tail_s}{eol}"
+                            lines[om_idx] = f"{indent_s}omit {norm_mid} in{tail_s}{om_eol}"
                         else:
-                            lines[lno - 1] = eol
+                            lines[om_idx] = om_eol
                         changed = True
                         total += 1
+                        break
             elif kind == "metric_alpha_to_X":
                 m_ax = re.search(r"\bα([ \t]*:=)", core[max(0, col - 4) : min(len(core), col + 16)])
                 if m_ax:
@@ -760,7 +793,19 @@ def fix_dfunlike_named_f(lib: Path, log: str) -> tuple[int, int]:
             win_start = max(0, col - 4)
             m_f = named_re.search(txt, win_start, min(len(txt), col + len(arg_name) + 16))
             if m_f and m_f.start() > 0 and txt[m_f.start() - 1] in "(, \t":
-                lines[idx] = txt[: m_f.start()] + txt[m_f.end() :]
+                if arg_name == "α" and "UniformCompletion." in txt[: m_f.start()]:
+                    lines[idx] = txt[: m_f.start()] + "X := " + txt[m_f.end() :]
+                elif "DFunLike.coe" not in txt and txt[m_f.start() - 1] == "(":
+                    end_grp = _consume_lean_atom(txt, m_f.start() - 1)
+                    if end_grp > m_f.end():
+                        pre_s = m_f.start() - 1
+                        while pre_s > 0 and txt[pre_s - 1] in " \t" and (end_grp >= len(txt) or txt[end_grp] in " \t).,\r\n"):
+                            pre_s -= 1
+                        lines[idx] = txt[:pre_s] + txt[end_grp:]
+                    else:
+                        lines[idx] = txt[: m_f.start()] + txt[m_f.end() :]
+                else:
+                    lines[idx] = txt[: m_f.start()] + txt[m_f.end() :]
                 changed = True
                 total += 1
         if changed:
