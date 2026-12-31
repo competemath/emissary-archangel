@@ -310,6 +310,7 @@ jobs:
           fi
           # a build-once: the modules of earlier jobs are not built here and their errors are not repaired here. Every build stops at the deadline, and a repair or
           # portfolio round that runs out of time is undone (build_rounds.py): flt-anthropic's job 28 ended 2 minutes inside the limit on 10 Nov 2026
+          if [ "$KEY" = "__evolution_tree__" ]; then export TENGOKU_PORTFOLIO_TERM_PROOFS=1; fi
           python3 scripts/bump/build_rounds.py --lib lib --roots "$ROOTS" --modules build.txt $([ "$BUILD_ONCE" != true ] || echo --own own.txt) \
             --deadline "$(( JOB_T0 + (JOB_MIN - ROUND_RESERVE_MIN) * 60 ))" --timeout "$BUILD_TIMEOUT_MIN" --repair-rounds 4 --portfolio-rounds 3 --frugal-fallback "$FRUGAL_FALLBACK" --frugal-bin "$FRUGAL_BIN" --colab-patch "$COLAB_PATCH" --colab-reserve-min 15 --key "$KEY" --toolchain "$TOOLCHAIN"
       - name: This job's work, for the jobs after it (a build-once; before Gate 2, so that a Gate 2 that dies does not cost the waves after it their build)
@@ -418,18 +419,25 @@ jobs:
               --toolchain "$TOOLCHAIN" \
               --out ../shard-pack
             cp gate2-killed.json ../shard-pack/gate2-killed.json
+            if [ -f build-final.log ]; then grep '^error: ' build-final.log > ../shard-pack/errors.log || : > ../shard-pack/errors.log; fi
             fin_args=()
+            : > "$W/isnad-tag.log"
             if [ -s ../shard-pack/surviving-modules.txt ]; then
-              if [ -s ../shard-pack/pruned-modules.txt ]; then
+              tb_filter=()
+              if [ -s ../shard-pack/pruned-modules.txt ] && [ -s ../shard-pack/postprune-build-modules.txt ]; then
                 python3 -c 'import subprocess, sys; subprocess.run([sys.executable, "scripts/bump/tolerant_build.py", "--lib", "../evo-tree", "--roots", sys.argv[1], "--modules", "../shard-pack/postprune-build-modules.txt", "--jobs", "4", "--cache", "../evo-tree/.bump-cache", "--report", "tb-postprune.json", "--log", "postprune.log"], check=True)' "$ROOTS"
                 fin_args+=(--clean-tb-report tb-postprune.json)
+                tb_filter+=(--clean-tb-report tb-postprune.json)
               fi
               (cd "$W/../evo-tree" && timeout -k 30 15m lake env lean --run "$W/scripts/bump/ModuleClashes.lean" .lake/build/lib/lean "$W/../shard-pack/surviving-modules.txt" Tengoku > "$W/shard-clashes.log" 2>&1 || true)
-              python3 scripts/evolution/in_tree_bump.py filter-clashes --evo-tree ../evo-tree --pack-dir ../shard-pack --clashes-log shard-clashes.log
+              python3 scripts/evolution/in_tree_bump.py filter-clashes --evo-tree ../evo-tree --pack-dir ../shard-pack --clashes-log shard-clashes.log "${tb_filter[@]}"
             fi
             if [ -s ../shard-pack/surviving-modules.txt ]; then
               (cd "$W/../evo-tree" && timeout -k 30 20m lake env lean --run "$W/scripts/bump/ModuleAxioms.lean" "$W/../shard-pack/surviving-modules.txt" > "$W/axioms.log" 2>&1)
               fin_args+=(--axioms-log axioms.log)
+              python3 scripts/evolution/in_tree_bump.py filter-clashes --evo-tree ../evo-tree --pack-dir ../shard-pack --axioms-log axioms.log
+            fi
+            if [ -s ../shard-pack/surviving-modules.txt ]; then
               (
                 cd "$W/../evo-tree"
                 lake build tengoku-isnad 2>&1 | tail -2
@@ -438,16 +446,17 @@ jobs:
                   [ -n "$mod" ] || continue
                   batch+=(--module "$mod")
                   if [ "${#batch[@]}" -ge 800 ]; then
-                    python3 scripts/isnad.py tag "${batch[@]}" --write 2>&1 | tail -3
-                    python3 scripts/isnad.py check-tags "${batch[@]}" 2>&1 | tail -3
+                    python3 scripts/isnad.py tag "${batch[@]}" --write --jobs 2 >> "$W/isnad-tag.log" 2>&1
+                    tail -3 "$W/isnad-tag.log"
                     batch=()
                   fi
                 done < "$W/../shard-pack/surviving-modules.txt"
                 if [ "${#batch[@]}" -gt 0 ]; then
-                  python3 scripts/isnad.py tag "${batch[@]}" --write 2>&1 | tail -3
-                  python3 scripts/isnad.py check-tags "${batch[@]}" 2>&1 | tail -3
+                  python3 scripts/isnad.py tag "${batch[@]}" --write --jobs 2 >> "$W/isnad-tag.log" 2>&1
+                  tail -3 "$W/isnad-tag.log"
                 fi
               )
+              fin_args+=(--isnad-log "$W/isnad-tag.log")
             fi
             python3 scripts/evolution/in_tree_bump.py finalize-shard \
               --evo-tree ../evo-tree \

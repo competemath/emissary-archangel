@@ -138,15 +138,14 @@ def gate2bSameDefCore (all : Std.HashMap Name ConstantInfo) (oldC c : Name) : Co
   withoutModifyingEnv do
     try
       liftCoreM (TengokuImport.replayIntoCoreEnv copies)
-      let oldTyRaw := gate2bRename own (oldCi.type.instantiateLevelParams oldCi.levelParams lvls)
-      let oldTy ← liftCoreM (TengokuImport.adaptCrossToolchainExpr oldTyRaw)
+      let newTy := newCi.type.instantiateLevelParams newCi.levelParams lvls
       let r ← liftTermElabM <| observing do
-        let u ← Meta.getLevel oldTy
+        let u ← Meta.getLevel newTy
         Lean.addDecl (Declaration.thmDecl {
           name := Name.mkStr c "_gate2b_defeq"
           levelParams := newCi.levelParams
-          type := mkApp3 (mkConst ``Eq [u]) oldTy (mkConst c lvls) (mkConst (gate2bCopyName oldC) lvls)
-          value := mkApp2 (mkConst ``Eq.refl [u]) oldTy (mkConst c lvls)
+          type := mkApp3 (mkConst ``Eq [u]) newTy (mkConst c lvls) (mkConst (gate2bCopyName oldC) lvls)
+          value := mkApp2 (mkConst ``Eq.refl [u]) newTy (mkConst c lvls)
         })
       match r with
       | .ok _ => return (true, "defeq")
@@ -412,9 +411,31 @@ elab "#gate2_batch " names:str : command => do
     let n := parseDottedName s
     gate2bCheck n n
 
-/-- A control: the original statement of `oldS` against the native declaration `newS` (unrelated: must fail). -/
+/-- A control: the original statement of `oldS` against the native declaration `newS` (unrelated: must fail).
+Two distinct theorems whose statements are genuinely definitionally equal in Lean's kernel (for example,
+`zeroSatakeEigensystem_a` and `zeroSatakeEigensystem_b`, both reducing to `∀ v, (0 : ℂ) = 0`) are not a
+negative control and are skipped, mirroring `#gate2_defcontrols`. -/
 elab "#gate2_cross " oldS:str newS:str : command => do
-  gate2bCheck (parseDottedName oldS.getString) (parseDottedName newS.getString)
+  let oldN := parseDottedName oldS.getString
+  let newN := parseDottedName newS.getString
+  let all ← importedConstantsRef.get
+  let env ← getEnv
+  let sameStmt ← match all[oldN]?, env.find? newN with
+    | some oldCi, some newCi =>
+      if oldCi.levelParams.length == newCi.levelParams.length then
+        withoutModifyingEnv do
+          try
+            let lvls := newCi.levelParams.map Level.param
+            let oldTy ← liftCoreM (TengokuImport.adaptCrossToolchainExpr (oldCi.type.instantiateLevelParams oldCi.levelParams lvls))
+            let newTy := newCi.type.instantiateLevelParams newCi.levelParams lvls
+            liftTermElabM (Meta.isDefEq oldTy newTy)
+          catch _ => pure false
+      else pure false
+    | _, _ => pure false
+  if sameStmt then
+    logInfo m!"GATE2B_CONTROL_SKIP old={oldN} new={newN} reason=defeq_statements"
+  else
+    gate2bCheck oldN newN
 
 partial def gate2bMapExprNames (rn : Name → Name) (e : Expr) : Expr :=
   e.replace fun sub =>
@@ -716,7 +737,7 @@ def generate(a: argparse.Namespace) -> None:
             by_module[mod_name].append(r["name"])
             parts = mod_name.split(".")
             if len(parts) >= 2 and parts[0] == "Tengoku":
-                in_tree_pfxs_by_mod[mod_name] = f"Tengoku.{parts[1]},Tengoku.{parts[1]}Fork"
+                in_tree_pfxs_by_mod[mod_name] = f"Tengoku.{parts[1]},{parts[1]}Fork,Tengoku.{parts[1]}Fork"
         built = built_modules(lib, roots)
     else:
         entries = ledger_latest(Path(a.ledger)) if Path(a.ledger).exists() else {}

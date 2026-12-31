@@ -43,6 +43,7 @@ import root_lines
 import roots_tree
 import safe_patch
 import scope_bundle
+import strip_attrs
 import tolerant_build as tb
 import tree_verify as tv
 
@@ -697,7 +698,7 @@ def cmd_stage_shard(a: argparse.Namespace) -> int:
         dst.write_text(remapped_txt, encoding="utf-8")
         staged_files += 1
 
-    # Apply optional verified zero-trust dead-drop patches (`<dead_drop_dir>/patches/<bump_id>/<lib>.patch`)
+        # Apply optional verified zero-trust dead-drop patches (`<dead_drop_dir>/patches/<bump_id>/<lib>.patch`)
     patched_libs: list[str] = []
     if a.dead_drop_dir and a.bump_id and BUMP_ID_RE.fullmatch(a.bump_id):
         patch_root = Path(a.dead_drop_dir).resolve() / "patches" / a.bump_id
@@ -708,6 +709,11 @@ def cmd_stage_shard(a: argparse.Namespace) -> int:
                     applied_n = _apply_dead_drop_patch_to_in_tree_lib(pfile.read_bytes(), evo_tree, lib)
                     if applied_n > 0:
                         patched_libs.append(lib)
+
+    # Scope any legacy global notations across staged shard modules before Round 1 build
+    scoped_notation_files = _scope_unscoped_notations_in_shard(
+        evo_tree, list(meta["build"]), list(meta["build_libraries"])
+    )
 
     # Link exports under `exports_out/Tengoku.<Ns>.<SubMod>.{ndjson,names.json}` and write `manifest_out`
     target_set = set(meta["targets"])
@@ -771,6 +777,7 @@ def cmd_stage_shard(a: argparse.Namespace) -> int:
                 "target_manifest_theorems": len(manifest_rows),
                 "linked_export_files": linked_exports,
                 "patched_libraries": patched_libs,
+                "scoped_notation_files": scoped_notation_files,
             }
         )
     )
@@ -1083,17 +1090,282 @@ def _parse_axioms_bad_modules(axioms_log: Path) -> set[str]:
     return bad
 
 
+_NS_SCOPE_TOK_RE = re.compile(
+    r"(?<![\w.'])(?:(namespace)\s+([\w.\u00ab\u00bb']+)|(section)(?:\s+([\w.\u00ab\u00bb']+))?|"
+    r"(mutual)\b|(end)(?:\s+([\w.\u00ab\u00bb']+))?)(?!\s+in\b)"
+)
+_BORN_THM_RE = re.compile(
+    r"^(?:@\[[^\]\n]*\][ \t]*)*(?:protected[ \t]+)?(?:theorem|lemma)[ \t]+(\S+)", re.M
+)
+_BORN_NAME_PART_RE = re.compile(r"\u00ab[^\u00bb]*\u00bb|[^.\u00ab\u00bb]+")
+_BORN_TAG_RE = re.compile(
+    r"^@isnad1 id=[a-z0-9]{1,8}\.\d+h\d+v\.s\d+\.[0-9a-f]{12} "
+    r"from=translated src=(?:-|[0-9a-f]{12}) shape=[0-9a-f]{8} vocab=[0-9a-f]{8}$"
+)
+
+
+def _born_left_out(name: str) -> bool:
+    parts = [c.strip("\u00ab\u00bb") for c in _BORN_NAME_PART_RE.findall(name)]
+    if parts[:1] == ["_root_"]:
+        parts = parts[1:]
+    return (
+        not parts
+        or any(c.startswith("_") for c in parts)
+        or parts[-1] == "injEq"
+        or parts[-1].startswith(("eq_", "proof_", "match_", "sizeOf_"))
+    )
+
+
+def _born_tagged_error(tagged_txt: str, canonical_txt: str, require_tags: bool = True) -> str:
+    """Validate `tagged_txt` against Tengoku's `born_tagged.py` (`TENGOKU_ISNAD_REQUIRED=1`, `from=translated`)
+    and `isnad_tag.equivalent` rules. Returns `""` when valid or a concise failure reason."""
+    if not isnad_tag.equivalent(canonical_txt, tagged_txt):
+        return "tagged text is not equivalent to canonical text"
+    tags = 0
+    for kind, a, b in isnad_tag.scan(tagged_txt):
+        if kind != "doc":
+            continue
+        body = tagged_txt[a + 3 : b - 2]
+        lines = body.split("\n")
+        tag_idxs = [i for i, ln in enumerate(lines) if "@isnad" in ln]
+        if not tag_idxs:
+            continue
+        if len(tag_idxs) > 1:
+            return "multiple @isnad lines in one docstring"
+        nonblank = [i for i, ln in enumerate(lines) if ln.strip()]
+        if not nonblank or tag_idxs[0] != nonblank[-1]:
+            return "@isnad tag is not the last non-blank line of its docstring"
+        tline = lines[tag_idxs[0]].strip()
+        if not _BORN_TAG_RE.fullmatch(tline):
+            return f"malformed or non-translated @isnad1 tag: {tline[:60]}"
+        tags += 1
+    if require_tags:
+        code = allowlist.code_only(tagged_txt)
+        if tags == 0 and any(not _born_left_out(m.group(1)) for m in _BORN_THM_RE.finditer(code)):
+            return "declares taggable theorems and carries no @isnad1 tag"
+    return ""
+
+
+def _insert_open_scoped_after_imports(text: str, scopes: list[str]) -> str:
+    if not scopes:
+        return text
+    code_lines = allowlist.code_only(text).split("\n")
+    lines = text.split("\n")
+    insert_at = 0
+    for idx, cl in enumerate(code_lines):
+        if IMPORT_LINE_RE.match(cl) or MODULE_LINE_RE.match(cl):
+            insert_at = idx + 1
+    existing = set(re.findall(r"^\s*open\s+scoped\s+([\w.\u00ab\u00bb']+)", text, re.M))
+    add_lines = [f"open scoped {sc}" for sc in scopes if sc not in existing]
+    if not add_lines:
+        return text
+    lines[insert_at:insert_at] = add_lines
+    return "\n".join(lines)
+
+
+def _scope_module_notations_via_subns(text: str, ns: str) -> tuple[str, list[str]]:
+    """Wrap any remaining unscoped global `notation`/`infix`/`prefix`/`postfix` commands in
+    `namespace TengokuScope_<Ns> ... scoped <cmd> ... end TengokuScope_<Ns> / open scoped <FullScope>`."""
+    code = allowlist.code_only(text)
+    matches = list(allowlist._NOTATION_KW.finditer(code))
+    unscoped_offsets: list[int] = []
+    for m in matches:
+        start = max(0, m.start() - 160)
+        if not allowlist._SCOPED_BEFORE.search(code[start : m.start()]):
+            unscoped_offsets.append(m.start())
+    if not unscoped_offsets:
+        return text, []
+
+    lines = text.split("\n")
+    code_lines = code.split("\n")
+    # Precompute active namespace stack at start of each 0-based line
+    ns_before_line: list[list[str]] = []
+    stack: list[list[str]] = []
+    for cl in code_lines:
+        ns_before_line.append([seg for frame in stack for seg in frame])
+        for tm in _NS_SCOPE_TOK_RE.finditer(cl):
+            if tm.group(1):  # namespace X
+                stack.append(tm.group(2).split("."))
+            elif tm.group(3) or tm.group(5):  # section or mutual
+                stack.append([])
+            elif tm.group(6):  # end
+                if stack:
+                    stack.pop()
+
+    # Map character offsets in `code` to `(0_based_line, col)`
+    line_starts: list[int] = []
+    acc = 0
+    for cl in code_lines:
+        line_starts.append(acc)
+        acc += len(cl) + 1
+
+    import bisect
+
+    by_line: dict[int, list[int]] = defaultdict(list)
+    for off in unscoped_offsets:
+        lidx = bisect.bisect_right(line_starts, off) - 1
+        col = off - line_starts[lidx]
+        by_line[lidx].append(col)
+
+    sub_ns = f"TengokuScope_{ns}"
+    scopes_created: list[str] = []
+
+    # Group lines into non-overlapping command spans `[start_l, end_l]` and edit bottom-up
+    spans: list[tuple[int, int, int, list[int]]] = []
+    used_lines: set[int] = set()
+    for lidx in sorted(by_line):
+        if lidx in used_lines:
+            continue
+        start_l = lidx
+        in_doc = False
+        while start_l > 0:
+            prev_s = lines[start_l - 1].strip()
+            prev_c = code_lines[start_l - 1].strip()
+            if in_doc:
+                start_l -= 1
+                if prev_s.startswith("/--"):
+                    in_doc = False
+                continue
+            if prev_s.endswith("-/"):
+                # Check if this closes a `/--` docstring (not `/-!`)
+                j = start_l - 1
+                while j >= 0 and "/-" not in lines[j]:
+                    j -= 1
+                if j >= 0 and lines[j].lstrip().startswith("/--") and not lines[j].lstrip().startswith("/--/"):
+                    start_l = j
+                    continue
+                break
+            if prev_c.startswith("@[") or re.search(r"\bin\s*$", prev_c):
+                start_l -= 1
+                continue
+            break
+        end_l = lidx
+        while end_l + 1 < len(lines) and "=>" not in "\n".join(code_lines[lidx : end_l + 1]):
+            if not lines[end_l + 1].strip():
+                break
+            end_l += 1
+        for k in range(start_l, end_l + 1):
+            used_lines.add(k)
+        spans.append((start_l, end_l, lidx, sorted(by_line[lidx], reverse=True)))
+
+    for start_l, end_l, kw_l, cols_desc in sorted(spans, key=lambda x: -x[0]):
+        ln_edit = lines[kw_l]
+        for col in cols_desc:
+            ln_edit = ln_edit[:col] + "scoped " + ln_edit[col:]
+        lines[kw_l] = ln_edit
+        active_ns = ns_before_line[start_l]
+        full_scope = ".".join([*active_ns, sub_ns]) if active_ns else sub_ns
+        if full_scope not in scopes_created:
+            scopes_created.append(full_scope)
+        lines[end_l + 1 : end_l + 1] = [f"end {sub_ns}", f"open scoped {full_scope}"]
+        lines[start_l:start_l] = [f"namespace {sub_ns}"]
+
+    scopes_created.reverse()
+    return "\n".join(lines), scopes_created
+
+
+def _scope_unscoped_notations_in_shard(
+    evo_tree: Path, build_mods: list[str], build_libs: list[str]
+) -> int:
+    """Ensure every staged module in `evo_tree` passes `allowlist.unscoped_violations` before Round 1 build,
+    first via `scope_bundle.scope_dir` and then via dedicated `TengokuScope_<Ns>` child scopes for any
+    notation `scope_bundle` skipped (e.g. inside `Matrix` or root namespace after `open`)."""
+    libs_needing_scope: set[str] = set()
+    ns_to_lib = {pascal(lib): lib for lib in build_libs}
+    for mod in build_mods:
+        parts = unquote_mod_parts(mod)
+        if len(parts) < 3 or parts[0] != "Tengoku":
+            continue
+        lib = ns_to_lib.get(parts[1], "")
+        if not lib:
+            continue
+        fp = evo_tree / mod_to_rel_lean(mod)
+        if fp.is_file() and allowlist.unscoped_matches(fp.read_text(encoding="utf-8", errors="replace"), macro=False):
+            libs_needing_scope.add(lib)
+
+    for lib in sorted(libs_needing_scope):
+        scope_bundle.scope_dir(evo_tree, lib)
+
+    # Check if any module STILL has unscoped notations after `scope_bundle.scope_dir`
+    build_set = set(build_mods)
+    plain_to_mod = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in build_set}
+    scopes_by_mod: dict[str, list[str]] = {}
+    edited_files = 0
+
+    for mod in build_mods:
+        parts = unquote_mod_parts(mod)
+        if len(parts) < 3 or parts[0] != "Tengoku":
+            continue
+        fp = evo_tree / mod_to_rel_lean(mod)
+        if not fp.is_file():
+            continue
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+        if not allowlist.unscoped_matches(txt, macro=False):
+            continue
+        new_txt, scopes = _scope_module_notations_via_subns(txt, parts[1])
+        if scopes and new_txt != txt:
+            fp.write_text(new_txt, encoding="utf-8")
+            scopes_by_mod[mod] = scopes
+            edited_files += 1
+
+    if not scopes_by_mod:
+        return edited_files
+
+    # Propagate `open scoped <FullScope>` to intra-library transitive importers in `build_mods`
+    importers_of: dict[str, list[str]] = defaultdict(list)
+    mod_ns = {m: unquote_mod_parts(m)[1] for m in build_mods if len(unquote_mod_parts(m)) >= 3}
+    for mod in build_mods:
+        ns_m = mod_ns.get(mod, "")
+        if not ns_m:
+            continue
+        fp = evo_tree / mod_to_rel_lean(mod)
+        if not fp.is_file():
+            continue
+        for raw_d in tb.header_imports(fp.read_text(encoding="utf-8", errors="replace")):
+            cd = raw_d if raw_d in build_set else plain_to_mod.get(raw_d.replace("\u00ab", "").replace("\u00bb", ""), "")
+            if cd and mod_ns.get(cd) == ns_m:
+                importers_of[cd].append(mod)
+
+    needed_scopes_by_importer: dict[str, list[str]] = defaultdict(list)
+    for src_mod, sc_list in scopes_by_mod.items():
+        visited: set[str] = {src_mod}
+        queue = list(importers_of.get(src_mod, ()))
+        while queue:
+            imp = queue.pop()
+            if imp in visited:
+                continue
+            visited.add(imp)
+            cur_list = needed_scopes_by_importer[imp]
+            for sc in sc_list:
+                if sc not in cur_list:
+                    cur_list.append(sc)
+            queue.extend(importers_of.get(imp, ()))
+
+    for imp_mod, sc_list in needed_scopes_by_importer.items():
+        fp = evo_tree / mod_to_rel_lean(imp_mod)
+        if not fp.is_file():
+            continue
+        old_t = fp.read_text(encoding="utf-8", errors="replace")
+        new_t = _insert_open_scoped_after_imports(old_t, sc_list)
+        if new_t != old_t:
+            fp.write_text(new_t, encoding="utf-8")
+            edited_files += 1
+    return edited_files
+
+
 def _lint_tree_lean_text(text: str, allowed_opts: set[str], cmd_keywords: set[str]) -> list[str]:
     errs: list[str] = []
     body: list[str] = []
     lines = text.split("\n")
-    for ln in lines:
-        m = IMPORT_LINE_RE.match(ln)
-        if m and not ln.lstrip().startswith(("--", "/-")):
+    code_lines = allowlist.code_only(text).split("\n")
+    for idx, ln in enumerate(lines):
+        cl = code_lines[idx] if idx < len(code_lines) else ""
+        m = IMPORT_LINE_RE.match(cl)
+        if m:
             if not TREE_IMPORT_RE.match(m.group(2)):
                 errs.append(f"imports {m.group(2)}, which is not the tree")
             body.append("")
-        elif MODULE_LINE_RE.match(ln):
+        elif MODULE_LINE_RE.match(cl):
             body.append("")
         else:
             body.append(ln)
@@ -1251,15 +1523,23 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
             kept_blocks_by_mod[mod] = m_obj.kept_blocks(blocks)
             pruned_mods.append(mod)
 
-        # Scope any newly-exposed notation and check Tengoku's content allowlist (`proposed` mode)
+        # Strip any PORTFOLIO-OK trace markers left by portfolio.py, scope newly-exposed notation, and check Tengoku's content allowlist
         cur_txt = fpath.read_text(encoding="utf-8")
+        stripped_txt, n_traces = strip_attrs.strip_portfolio_traces(cur_txt)
+        if n_traces:
+            cur_txt = stripped_txt
+            fpath.write_text(cur_txt, encoding="utf-8")
+            mod_objs[mod] = records.Module(evo_tree, mod, list(rmap.values()))
+            if mod not in pruned_mods:
+                pruned_mods.append(mod)
         lint_errs = _lint_tree_lean_text(cur_txt, allowed_opts, cmd_keywords)
         if lint_errs:
             # Try `scope_bundle` once on the module's library namespace if global notation was the only issue
             lib_ns = unquote_mod_parts(mod)[1]
-            scoped_map, unscoped_map = scope_bundle.dry_run({rel.as_posix(): cur_txt}, lib_ns)
-            if not unscoped_map and rel.as_posix() in scoped_map:
-                cand_txt = scoped_map[rel.as_posix()]
+            inner_rel = Path(*rel.parts[2:]).as_posix() if len(rel.parts) > 2 else rel.as_posix()
+            scoped_map, unscoped_map = scope_bundle.dry_run({inner_rel: cur_txt}, lib_ns)
+            if not unscoped_map and inner_rel in scoped_map:
+                cand_txt = scoped_map[inner_rel]
                 lint_errs2 = _lint_tree_lean_text(cand_txt, allowed_opts, cmd_keywords)
                 if not lint_errs2:
                     fpath.write_text(cand_txt, encoding="utf-8")
@@ -1270,31 +1550,54 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
         if lint_errs:
             dropped[mod] = "lint: " + "; ".join(lint_errs[:3])
 
-    # Intra-shard importer cascade over `targets`
-    imports_by_mod: dict[str, list[str]] = {}
+    # Intra-shard importer cascade across full `build_list` (not just `targets`), so `A (target) -> B (build-only) -> C (dropped target)`
+    # cascades to `A` and `postprune-build-modules.txt` is always 100% closed under intra-root imports.
+    build_list: list[str] = list(meta.get("build") or targets)
+    build_set = set(build_list)
+    plain_to_build = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in build_set}
     plain_to_target = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in target_set}
-    for mod in targets:
-        if mod in dropped:
+
+    dropped_build: dict[str, str] = dict(dropped)
+    for bmod in build_list:
+        if bmod in target_set or bmod in dropped_build:
             continue
-        rel = mod_to_rel_lean(mod)
-        txt = (evo_tree / rel).read_text(encoding="utf-8")
+        rel_b = mod_to_rel_lean(bmod)
+        if not (evo_tree / rel_b).is_file():
+            dropped_build[bmod] = "missing staged build dependency"
+            continue
+        bparts = unquote_mod_parts(bmod)
+        bolean = evo_tree.joinpath(".lake", "build", "lib", "lean", *bparts[:-1], bparts[-1] + ".olean")
+        if not bolean.is_file():
+            dropped_build[bmod] = "unbuilt dependency in shard"
+
+    imports_by_build: dict[str, list[str]] = {}
+    for bmod in build_list:
+        if bmod in dropped_build:
+            continue
+        rel_b = mod_to_rel_lean(bmod)
+        fp_b = evo_tree / rel_b
+        if not fp_b.is_file():
+            dropped_build[bmod] = "missing staged module file"
+            continue
+        txt = fp_b.read_text(encoding="utf-8", errors="replace")
         deps: list[str] = []
         for d in tb.header_imports(txt):
-            if d in target_set:
-                deps.append(d)
-            else:
-                pd = d.replace("\u00ab", "").replace("\u00bb", "")
-                if pd in plain_to_target:
-                    deps.append(plain_to_target[pd])
-        imports_by_mod[mod] = deps
+            cd = d if d in build_set else plain_to_build.get(d.replace("\u00ab", "").replace("\u00bb", ""), "")
+            if cd:
+                deps.append(cd)
+        imports_by_build[bmod] = deps
 
     changed = True
     while changed:
         changed = False
-        for mod in targets:
-            if mod not in dropped and any(d in dropped for d in imports_by_mod.get(mod, ())):
-                dropped[mod] = "imports a dropped module in shard"
+        for bmod in build_list:
+            if bmod not in dropped_build and any(d in dropped_build for d in imports_by_build.get(bmod, ())):
+                dropped_build[bmod] = "imports a dropped module in shard"
                 changed = True
+
+    for mod in targets:
+        if mod in dropped_build and mod not in dropped:
+            dropped[mod] = dropped_build[mod]
 
     surviving = [m for m in targets if m not in dropped]
     pruned_surviving = [m for m in pruned_mods if m not in dropped]
@@ -1382,20 +1685,12 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
                 missing_by_lib[brow["library"]] += 1
 
     # Compute dependency-closed intra-shard module set for post-prune rebuild (`postprune-build-modules.txt`)
-    build_list: list[str] = list(meta.get("build") or targets)
-    build_set = set(build_list)
-    plain_to_build = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in build_set}
     needed_build: set[str] = set(surviving)
     stack_b = list(surviving)
     while stack_b:
         cur_m = stack_b.pop()
-        rel_b = mod_to_rel_lean(cur_m)
-        fp_b = evo_tree / rel_b
-        if not fp_b.is_file():
-            continue
-        for raw_d in tb.header_imports(fp_b.read_text(encoding="utf-8", errors="replace")):
-            cd = raw_d if raw_d in build_set else plain_to_build.get(raw_d.replace("\u00ab", "").replace("\u00bb", ""), "")
-            if cd and cd not in dropped and cd not in needed_build:
+        for cd in imports_by_build.get(cur_m, ()):
+            if cd not in dropped_build and cd not in needed_build:
                 needed_build.add(cd)
                 stack_b.append(cd)
     postprune_build = [m for m in build_list if m in needed_build]
@@ -1428,23 +1723,66 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
     return 0
 
 
+def _cascade_in_evo_tree(evo_tree: Path, surviving: list[str], initial_dropped: dict[str, str], reason_fmt: str) -> dict[str, str]:
+    """Cascade `initial_dropped` across `surviving` including transitive paths through non-target `build` modules staged in `evo_tree`."""
+    if not initial_dropped or not surviving:
+        return dict(initial_dropped)
+    surv_set = set(surviving)
+    plain_surv = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in surv_set}
+    dropped_out = dict(initial_dropped)
+    tainted_plain: set[str] = {m.replace("\u00ab", "").replace("\u00bb", "") for m in dropped_out}
+
+    # Discover all staged non-Seed Tengoku modules reachable from `surviving`
+    imports_plain: dict[str, list[str]] = {}
+    todo = [m for m in surviving if m not in dropped_out]
+    seen: set[str] = set()
+    while todo:
+        cur = todo.pop()
+        pcur = cur.replace("\u00ab", "").replace("\u00bb", "")
+        if pcur in seen:
+            continue
+        seen.add(pcur)
+        fp = evo_tree / mod_to_rel_lean(cur)
+        if not fp.is_file():
+            continue
+        deps_p: list[str] = []
+        for raw_d in tb.header_imports(fp.read_text(encoding="utf-8", errors="replace")):
+            if raw_d.startswith("Tengoku.Seed.") or raw_d in ("Tengoku", "Tengoku.Seed"):
+                continue
+            if raw_d.startswith("Tengoku.") and raw_d.count(".") >= 2:
+                pd = raw_d.replace("\u00ab", "").replace("\u00bb", "")
+                deps_p.append(pd)
+                if pd not in seen and pd not in tainted_plain:
+                    todo.append(plain_surv.get(pd, raw_d))
+        imports_plain[pcur] = deps_p
+
+    changed = True
+    while changed:
+        changed = False
+        for pmod, ds in imports_plain.items():
+            if pmod not in tainted_plain and any(d in tainted_plain for d in ds):
+                tainted_plain.add(pmod)
+                changed = True
+
+    for mod in surviving:
+        if mod not in dropped_out and mod.replace("\u00ab", "").replace("\u00bb", "") in tainted_plain:
+            dropped_out[mod] = reason_fmt
+    return dropped_out
+
+
 def cmd_filter_clashes(a: argparse.Namespace) -> int:
-    """Filter modules reported by `ModuleClashes.lean` (+ their intra-shard importers) out of `surviving-modules.txt`
-    before `ModuleAxioms.lean` and `isnad.py tag` load surviving modules into a single Lean environment."""
+    """Filter post-prune build failures, `ModuleClashes.lean` offenders, and/or `ModuleAxioms.lean` offenders
+    (+ their intra-shard importers) out of `surviving-modules.txt` before downstream single-env checks and `isnad.py tag`."""
     evo_tree = Path(a.evo_tree).resolve()
     pack_dir = Path(a.pack_dir).resolve()
-    clashes_path = Path(a.clashes_log)
-    if not clashes_path.is_file():
-        print(json.dumps({"clash_dropped": 0}))
-        return 0
-    clashes_txt = clashes_path.read_text(encoding="utf-8", errors="replace")
-    if "clashes:" not in clashes_txt:
+    surv_file = pack_dir / "surviving-modules.txt"
+    if not surv_file.is_file():
         print(json.dumps({"clash_dropped": 0}))
         return 0
 
     surviving = [
         ln.strip()
-        for ln in (pack_dir / "surviving-modules.txt").read_text(encoding="utf-8").splitlines()
+        for ln in surv_file.read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
     surv_set = set(surviving)
@@ -1452,40 +1790,47 @@ def cmd_filter_clashes(a: argparse.Namespace) -> int:
         print(json.dumps({"clash_dropped": 0}))
         return 0
 
-    offenders = tv.clash_offenders(clashes_txt, surv_set)
-    if not offenders:
-        print(json.dumps({"clash_dropped": 0}))
+    dropped_now: dict[str, str] = {}
+    clean_tb_arg = getattr(a, "clean_tb_report", "") or ""
+    if clean_tb_arg and Path(clean_tb_arg).is_file():
+        ctb = json.loads(Path(clean_tb_arg).read_text(encoding="utf-8")).get("status") or {}
+        for mod in surviving:
+            st = ctb.get(mod) or ctb.get(mod.replace("\u00ab", "").replace("\u00bb", "")) or {}
+            if st and st.get("state") != "clean":
+                dropped_now[mod] = "failed post-prune clean build"
+
+    clashes_arg = getattr(a, "clashes_log", "") or ""
+    if clashes_arg and Path(clashes_arg).is_file():
+        clashes_txt = Path(clashes_arg).read_text(encoding="utf-8", errors="replace")
+        if "clashes:" in clashes_txt:
+            rem_set = surv_set - set(dropped_now)
+            if rem_set:
+                for m, whys in tv.clash_offenders(clashes_txt, rem_set).items():
+                    dropped_now[m] = f"clash: {whys[0]}"
+
+    axioms_arg = getattr(a, "axioms_log", "") or ""
+    if axioms_arg and Path(axioms_arg).is_file():
+        ax_txt = Path(axioms_arg).read_text(encoding="utf-8", errors="replace")
+        rem_set = surv_set - set(dropped_now)
+        if rem_set:
+            for m, whys in tv.axiom_offenders(ax_txt, rem_set).items():
+                dropped_now[m] = f"axiom: {whys[0]}"
+
+    if not dropped_now:
+        print(json.dumps({"clash_dropped": 0, "remaining": len(surviving)}))
         return 0
 
-    plain_map = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in surv_set}
-    dropped_clash: dict[str, str] = {m: f"clash: {whys[0]}" for m, whys in offenders.items()}
-    changed = True
-    while changed:
-        changed = False
-        for mod in surviving:
-            if mod in dropped_clash:
-                continue
-            rel = mod_to_rel_lean(mod)
-            fp = evo_tree / rel
-            if not fp.is_file():
-                continue
-            for d in tb.header_imports(fp.read_text(encoding="utf-8", errors="replace")):
-                cd = d if d in surv_set else plain_map.get(d.replace("\u00ab", "").replace("\u00bb", ""), "")
-                if cd and cd in dropped_clash:
-                    dropped_clash[mod] = f"imports clashing module {cd}"
-                    changed = True
-                    break
-
-    kept = [m for m in surviving if m not in dropped_clash]
-    (pack_dir / "surviving-modules.txt").write_text(
+    dropped_cascaded = _cascade_in_evo_tree(evo_tree, surviving, dropped_now, "imports filtered/clashing module in shard")
+    kept = [m for m in surviving if m not in dropped_cascaded]
+    surv_file.write_text(
         "\n".join(kept) + ("\n" if kept else ""), encoding="utf-8"
     )
     rep_p = pack_dir / "shard-report.json"
     if rep_p.is_file():
         rep = json.loads(rep_p.read_text(encoding="utf-8"))
-        rep.setdefault("dropped_modules", {}).update(dropped_clash)
+        rep.setdefault("dropped_modules", {}).update(dropped_cascaded)
         rep_p.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"clash_dropped": len(dropped_clash), "remaining": len(kept)}))
+    print(json.dumps({"clash_dropped": len(dropped_cascaded), "remaining": len(kept)}))
     return 0
 
 
@@ -1517,29 +1862,41 @@ def cmd_finalize_shard(a: argparse.Namespace) -> int:
     if a.axioms_log and Path(a.axioms_log).is_file():
         ax_txt = Path(a.axioms_log).read_text(encoding="utf-8", errors="replace")
         bad_clean |= set(tv.axiom_offenders(ax_txt, surv_set))
+    isnad_log_arg = getattr(a, "isnad_log", "") or ""
+    if isnad_log_arg and Path(isnad_log_arg).is_file():
+        for ln in Path(isnad_log_arg).read_text(encoding="utf-8", errors="replace").splitlines():
+            m_sk = re.match(r"^skipped\s+(.+?\.lean):\s+(?:tagging would change more than tags|.+does not exist)", ln.strip())
+            if m_sk:
+                sk_p = Path(m_sk.group(1)).resolve()
+                if sk_p.is_relative_to(evo_tree):
+                    bad_clean.add(rel_lean_to_mod(sk_p.relative_to(evo_tree)))
 
     plain_map = {m.replace("\u00ab", "").replace("\u00bb", ""): m for m in surv_set}
     dropped_post: dict[str, str] = {}
     for b in bad_clean:
         cm = b if b in surv_set else plain_map.get(b.replace("\u00ab", "").replace("\u00bb", ""), "")
         if cm:
-            dropped_post[cm] = "failed post-prune clean build or ModuleAxioms check"
+            dropped_post[cm] = "failed post-prune clean build, ModuleAxioms, or isnad tagger check"
 
-    # Cascade post-prune failures within shard
-    changed = True
-    while changed:
-        changed = False
+    # Verify `born_tagged.py` (`TENGOKU_ISNAD_REQUIRED=1`) + `isnad_tag.equivalent` invariant on every surviving module
+    # before cascading, so no untagged or malformed module can ever trip `born_tagged.py` in `evolution-wave-open.yml`.
+    if not getattr(a, "skip_born_tagged_check", False):
         for mod in surviving:
             if mod in dropped_post:
                 continue
             rel = mod_to_rel_lean(mod)
-            txt = (evo_tree / rel).read_text(encoding="utf-8")
-            for d in tb.header_imports(txt):
-                cd = d if d in surv_set else plain_map.get(d.replace("\u00ab", "").replace("\u00bb", ""), "")
-                if cd and cd in dropped_post:
-                    dropped_post[mod] = "imports module that failed post-prune clean check"
-                    changed = True
-                    break
+            fp = evo_tree / rel
+            if not fp.is_file():
+                dropped_post[mod] = "missing staged module file in finalize-shard"
+                continue
+            t_txt = fp.read_text(encoding="utf-8")
+            c_txt = isnad_tag.canonical_text(t_txt)
+            bt_err = _born_tagged_error(t_txt, c_txt, require_tags=bool(isnad_log_arg))
+            if bt_err:
+                dropped_post[mod] = f"born_tagged: {bt_err}"
+
+    # Cascade post-prune failures within shard (including paths through non-target build modules)
+    dropped_post = _cascade_in_evo_tree(evo_tree, surviving, dropped_post, "imports module that failed post-prune clean check")
 
     final_mods = [m for m in surviving if m not in dropped_post]
     final_set = set(final_mods)
@@ -1898,7 +2255,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_clsh = sub.add_parser("filter-clashes")
     p_clsh.add_argument("--evo-tree", required=True)
     p_clsh.add_argument("--pack-dir", required=True)
-    p_clsh.add_argument("--clashes-log", required=True)
+    p_clsh.add_argument("--clashes-log", default="")
+    p_clsh.add_argument("--clean-tb-report", default="")
+    p_clsh.add_argument("--axioms-log", default="")
 
     p_fin = sub.add_parser("finalize-shard")
     p_fin.add_argument("--evo-tree", required=True)
@@ -1906,6 +2265,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--clean-failures", default="")
     p_fin.add_argument("--clean-tb-report", default="")
     p_fin.add_argument("--axioms-log", default="")
+    p_fin.add_argument("--isnad-log", default="")
+    p_fin.add_argument("--skip-born-tagged-check", action="store_true")
     p_fin.add_argument("--pack-oleans", action="store_true")
 
     p_comp = sub.add_parser("compose-all")

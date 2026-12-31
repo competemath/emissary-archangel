@@ -165,9 +165,10 @@ def fix_expired_deprecations(lib: Path, log: str, table_path: Path = EXPIRED_DEP
             target_n = qual.get(full_n)
             if target_n and "." in full_n and "." in target_n:
                 old_pfx, _ = full_n.rsplit(".", 1)
-                new_pfx, new_field = target_n.rsplit(".", 1)
-                if old_pfx == new_pfx and new_field != field_short:
-                    by_file.setdefault(safe_path, []).append((int(mf.group(2)), int(mf.group(3)), field_short, new_field))
+                if target_n.startswith(old_pfx + "."):
+                    new_field = target_n[len(old_pfx) + 1 :]
+                    if new_field and new_field != field_short:
+                        by_file.setdefault(safe_path, []).append((int(mf.group(2)), int(mf.group(3)), field_short, new_field))
     total = files = 0
     ident_tail = re.compile(r"[\w']")
     for path, items in sorted(by_file.items()):
@@ -328,13 +329,22 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
             edits_by_file.setdefault(sp, []).append((lno, col, "set_of_pred"))
         elif "failed to synthesize" in body and "MulLeftMono" in body:
             edits_by_file.setdefault(sp, []).append((lno, col, "finset_prod_mono0"))
+        elif "Unknown constant `MvPolynomial.coeff`" in body or "Unknown identifier `MvPolynomial.coeff`" in body:
+            edits_by_file.setdefault(sp, []).append((lno, col, "mvpoly_coeff_qual"))
+        elif "Unknown identifier `coeff`" in body:
+            edits_by_file.setdefault(sp, []).append((lno, col, "mvpoly_coeff_short"))
+        elif "Function expected at" in body and re.search(r"term has type\s+Set\b", body):
+            edits_by_file.setdefault(sp, []).append((lno, col, "set_pred_app"))
 
     prod_re = re.compile(
         r"\b((?:Finset\.)?(?:prod_le_prod_of_subset_of_one_le|prod_le_prod|prod_le_one|one_le_prod))\b(?!₀)"
     )
+    ident_tail = re.compile(r"[\w']")
     total = files = 0
     for path, items in sorted(edits_by_file.items()):
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        raw_file = path.read_text(encoding="utf-8", errors="replace")
+        has_mvpoly = "MvPolynomial" in raw_file
+        lines = raw_file.splitlines(keepends=True)
         changed = False
         seen_line_kind: set[tuple[int, int, str]] = set()
         for lno, col, kind in sorted(set(items), reverse=True):
@@ -373,6 +383,25 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
                     lines[lno - 1] = core[: mp.end(1)] + "₀" + core[mp.end(1) :] + eol
                     changed = True
                     total += 1
+            elif kind in ("mvpoly_coeff_qual", "mvpoly_coeff_short"):
+                if kind == "mvpoly_coeff_short" and not has_mvpoly:
+                    continue
+                for tok in ("MvPolynomial.coeff", "coeff") if kind == "mvpoly_coeff_qual" else ("coeff",):
+                    end_c = col + len(tok)
+                    if 0 <= col and core[col:end_c] == tok and not ident_tail.match(core[end_c : end_c + 1]):
+                        if col == 0 or core[col - 1] != ".":
+                            lines[lno - 1] = core[:col] + "(fun m p => AddMonoidAlgebra.coeff p m)" + core[end_c:] + eol
+                            changed = True
+                            total += 1
+                            break
+            elif kind == "set_pred_app":
+                if 0 <= col < len(core):
+                    end_atom = _consume_lean_atom(core, col)
+                    if end_atom > col and not core[end_atom:].startswith(".mem"):
+                        atom = core[col:end_atom]
+                        lines[lno - 1] = core[:col] + f"{atom}.mem" + core[end_atom:] + eol
+                        changed = True
+                        total += 1
         if changed:
             path.write_text("".join(lines), encoding="utf-8")
             files += 1
@@ -635,7 +664,13 @@ def repair(a: argparse.Namespace) -> None:
         summary["unhandled_zero_alts_fixed"] = nz
         if nzfiles:
             summary["files_changed"].append(f"({nzfiles} files by fix_unhandled_zero_alternatives)")
-        no, nofiles = fix_declaration_options(lib, log, include_defeq_compat=(a.round >= 2), skip_paths=zero_paths if nzfiles else set())
+        prior_edits = n + ne + nf + nm + nz
+        no, nofiles = fix_declaration_options(
+            lib,
+            log,
+            include_defeq_compat=(a.round >= 2 or prior_edits == 0),
+            skip_paths=zero_paths if nzfiles else set(),
+        )
         summary["decl_options_added"] = no
         if nofiles:
             summary["files_changed"].append(f"({nofiles} files by fix_declaration_options)")

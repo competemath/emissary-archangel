@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -841,6 +842,216 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             )
             res_io = io_mod.tick(args_io, RazedGh())
             self.assertEqual(res_io["opened"], ["openai-math"])
+
+    def test_pack_shard_build_closure_and_v438_repairs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main_tree = root / "main-tree"
+            evo_tree = root / "evo-tree"
+            for tr in (main_tree, evo_tree):
+                (tr / "schemas").mkdir(parents=True)
+            for fn in ("allowed-options.json", "command-keywords.json"):
+                shutil.copyfile(itb.LINT_DIR / fn, evo_tree / "schemas" / fn)
+
+            # 1. A (target) -> B (non-target build dependency) -> C (dropped target):
+            #    pack-shard MUST cascade C's drop through B to A so postprune-build-modules.txt is closed!
+            mod_a = "Tengoku.Tau.A"
+            mod_b = "Tengoku.Tau.B"
+            mod_c = "Tengoku.Tau.C"
+            mod_d = "Tengoku.Tau.D"
+            for m, body in (
+                (mod_a, f"import Tengoku\nimport {mod_b}\ntheorem thmA : True := trivial\n"),
+                (mod_b, f"import Tengoku\nimport {mod_c}\ndef helperB : Nat := 1\n"),
+                (mod_c, "import Tengoku\ntheorem thmC : True := trivial\n"),
+                (mod_d, "import Tengoku\ntheorem thmD : True := trivial\n"),
+            ):
+                p = evo_tree / itb.mod_to_rel_lean(m)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+                op = evo_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "Tau" / f"{m.rsplit('.', 1)[-1]}.olean"
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_bytes(b"olean")
+                rp = evo_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "Tau" / f"{m.rsplit('.', 1)[-1]}.olean.ranges.json"
+                thm_n = f"thm{m.rsplit('.', 1)[-1]}"
+                rp.write_text(json.dumps([[thm_n, 2, 3]]), encoding="utf-8")
+
+            smeta = root / "shard-meta.json"
+            smeta.write_text(
+                json.dumps(
+                    {
+                        "shard": 6,
+                        "targets": [mod_c, mod_a, mod_d],
+                        "build": [mod_c, mod_b, mod_a, mod_d],
+                        "target_libraries": ["tau"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            in_mf = root / "in-mf.jsonl"
+            in_mf.write_text(
+                "\n".join(
+                    json.dumps({"name": n, "statement": f"theorem {n} : True", "module": m, "library": "tau"})
+                    for m, n in ((mod_a, "thmA"), (mod_c, "thmC"), (mod_d, "thmD"))
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tb_rep = root / "tb.json"
+            tb_rep.write_text(
+                json.dumps(
+                    {
+                        "status": {
+                            mod_a: {"state": "clean"},
+                            mod_b: {"state": "clean"},
+                            mod_c: {"state": "errors"},  # no passed theorem -> dropped!
+                            mod_d: {"state": "clean"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            passed_p = root / "passed.json"
+            passed_p.write_text(json.dumps({mod_a: ["thmA"], mod_d: ["thmD"]}), encoding="utf-8")
+            g2_log = root / "gate2.log"
+            g2_log.write_text(
+                "GATE2B_PASS old=thmA new=thmA via=equal\nGATE2B_PASS old=thmD new=thmD via=equal\n",
+                encoding="utf-8",
+            )
+            g2_k = root / "killed.json"
+            g2_k.write_text("[]", encoding="utf-8")
+            pack_out = root / "pack"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "pack-shard",
+                        "--main-tree",
+                        str(main_tree),
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--shard-meta",
+                        str(smeta),
+                        "--in-tree-manifest",
+                        str(in_mf),
+                        "--tb-report",
+                        str(tb_rep),
+                        "--passed",
+                        str(passed_p),
+                        "--gate2-log",
+                        str(g2_log),
+                        "--gate2-killed",
+                        str(g2_k),
+                        "--toolchain",
+                        "leanprover/lean4:v4.38.0-rc2",
+                        "--out",
+                        str(pack_out),
+                    ]
+                ),
+                0,
+            )
+            surv = (pack_out / "surviving-modules.txt").read_text(encoding="utf-8").splitlines()
+            post_b = (pack_out / "postprune-build-modules.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(surv, [mod_d])
+            self.assertEqual(post_b, [mod_d])
+
+            # 2. filter-clashes with --clean-tb-report and --axioms-log
+            clean_tb = root / "tb-postprune.json"
+            clean_tb.write_text(json.dumps({"status": {mod_d: {"state": "errors"}}}), encoding="utf-8")
+            self.assertEqual(
+                itb.main(
+                    [
+                        "filter-clashes",
+                        "--evo-tree",
+                        str(evo_tree),
+                        "--pack-dir",
+                        str(pack_out),
+                        "--clean-tb-report",
+                        str(clean_tb),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual((pack_out / "surviving-modules.txt").read_text(encoding="utf-8").strip(), "")
+
+            # 3. engine.py MvPolynomial.coeff, Set Function expected at, and CategoryTheory.Aut.hom
+            import engine as eng_mod
+            import portfolio as pf_mod
+
+            elib = root / "elib"
+            elib.mkdir()
+            f_mv = elib / "Poly.lean"
+            f_mv.write_text(
+                "import Mathlib\nopen MvPolynomial\ndef c1 (m) (p : MvPolynomial Nat Int) := MvPolynomial.coeff m p + coeff m p\n"
+                "def s1 (S : Set Nat) (x : Nat) := S x\n"
+                "def a1 (f) := f.hom\n",
+                encoding="utf-8",
+            )
+            elog = (
+                "error: Poly.lean:3:41: Unknown constant `MvPolynomial.coeff`\n"
+                "error: Poly.lean:3:66: Unknown identifier `coeff`\n"
+                "error: Poly.lean:4:34: Function expected at\n  S\nbut this term has type\n  Set Nat\n"
+                "error: Poly.lean:5:16: Invalid field `hom`: The environment does not contain `CategoryTheory.Aut.hom`\n"
+            )
+            n_exp, _ = eng_mod.fix_expired_deprecations(elib, elog)
+            n_mig, _ = eng_mod.fix_v438_api_migrations(elib, elog)
+            self.assertEqual(n_exp, 1)
+            self.assertEqual(n_mig, 3)
+            fixed_poly = f_mv.read_text(encoding="utf-8")
+            self.assertEqual(fixed_poly.count("(fun m p => AddMonoidAlgebra.coeff p m)"), 2)
+            self.assertIn("S.mem x", fixed_poly)
+            self.assertIn("f.asIso.hom", fixed_poly)
+
+            # 4. portfolio.py let-in-statement & proof-body Type mismatch rewrite vs statement-header skip
+            pfile = elib / "Pf.lean"
+            pfile.write_text(
+                "public lemma rfl_broke (x : Nat) : let y := x; y = x :=\n  rfl\n\n"
+                "theorem bad_stmt (x : BadType) : x = x :=\n  rfl\n",
+                encoding="utf-8",
+            )
+            plog = root / "pf.log"
+            plog.write_text(
+                "error: Pf.lean:2:2: Type mismatch\n"
+                "error: Pf.lean:4:22: Unknown identifier `BadType`\n",
+                encoding="utf-8",
+            )
+            pout = root / "pf-out.json"
+            pf_mod.apply(
+                itb.argparse.Namespace(
+                    lib=str(elib),
+                    log=str(plog),
+                    out=str(pout),
+                    tactics="grind,(ext; rfl)",
+                    include_term_proofs=True,
+                )
+            )
+            rewritten_pf = pfile.read_text(encoding="utf-8")
+            self.assertIn("public lemma rfl_broke (x : Nat) : let y := x; y = x := by", rewritten_pf)
+            self.assertIn('all_goals (ext; rfl); done; trace "PORTFOLIO-OK ext_rfl"', rewritten_pf)
+            stripped_pf, n_tr = itb.strip_attrs.strip_portfolio_traces(rewritten_pf)
+            self.assertEqual(n_tr, 2)
+            self.assertNotIn("PORTFOLIO-OK", stripped_pf)
+            self.assertIn("theorem bad_stmt (x : BadType) : x = x :=\n  rfl", rewritten_pf)
+
+            # 5. Sub-namespace notation scoping + comment-safe import linting + born-tagged check
+            raw_not = (
+                "/-!\nWe import each helper below.\n-/\n"
+                "namespace Matrix\n"
+                "/-- A theorem-like notation doc. -/\n"
+                'infixr:70 " :> " => vecCons\n'
+                "end Matrix\n"
+            )
+            scoped_not, sc_list = itb._scope_module_notations_via_subns(raw_not, "LeanPool")
+            self.assertEqual(sc_list, ["Matrix.TengokuScope_LeanPool"])
+            opts = set(json.loads((itb.LINT_DIR / "allowed-options.json").read_text(encoding="utf-8"))["allowed"])
+            cmds = set(json.loads((itb.LINT_DIR / "command-keywords.json").read_text(encoding="utf-8"))["commands"])
+            self.assertEqual(itb._lint_tree_lean_text(scoped_not, opts, cmds), [])
+            self.assertIn(
+                "no @isnad1 tag",
+                itb._born_tagged_error(
+                    "theorem untagged_demo : True := trivial\n",
+                    "theorem untagged_demo : True := trivial\n",
+                    require_tags=True,
+                ),
+            )
 
 
 if __name__ == "__main__":

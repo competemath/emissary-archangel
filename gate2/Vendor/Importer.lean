@@ -37,34 +37,11 @@ def applyRename (n : Name) : Name :=
   renameTable.getD n n
 
 vendor_if_const Lean.Literal.byteArrayVal then
-/-- Cross-toolchain Mathlib signatures whose binder count or universe parameter arity changed in v4.35..v4.38.
-Guarded behind `Lean.Literal.byteArrayVal` (Lean >= v4.38) so pre-v4.38 environments remain untouched, and
-applied only at `Expr.const` construction (`handleExpr`) so hierarchical child names (`AlgEquiv.symm`,
-`Ideal.map_mono`, ...) keep their original prefix while references redirect to `#gate2_install_compat` bridges. -/
+/-- Cross-toolchain Mathlib signatures whose universe parameter arity unconditionally changed across all
+pre-v4.38 toolchains (`MultilinearMap`: 4 -> 5 universe parameters in Mathlib v4.38). Guarded behind
+`Lean.Literal.byteArrayVal` (Lean >= v4.38) and applied at `Expr.const` construction (`handleExpr`). -/
 def constRenameTable : Std.HashMap Name Name :=
   Std.HashMap.ofList [
-    (`AlgEquiv, `Gate2Compat.AlgEquiv),
-    (`AlgEquiv.aut, `Gate2Compat.AlgEquiv_aut),
-    (`AlgEquiv.symm, `Gate2Compat.AlgEquiv_symm),
-    (`AlgEquiv.toRingEquiv, `Gate2Compat.AlgEquiv_toRingEquiv),
-    (`AlgEquiv.toLinearMap, `Gate2Compat.AlgEquiv_toLinearMap),
-    (`AlgEquiv.instFunLike, `Gate2Compat.AlgEquiv_instFunLike),
-    (`AlgEquiv.instEquivLike, `Gate2Compat.AlgEquiv_instEquivLike),
-    (`AlgEquiv.instAlgEquivClass, `Gate2Compat.AlgEquiv_instAlgEquivClass),
-    (`AlgEquiv.applyMulSemiringAction, `Gate2Compat.AlgEquiv_applyMulSemiringAction),
-    (`Monoid.mk, `Gate2Compat.Monoid_mk),
-    (`AddMonoid.mk, `Gate2Compat.AddMonoid_mk),
-    (`instSMulZeroClass, `Gate2Compat.instSMulZeroClass),
-    (`Subgroup.instMulAction, `Gate2Compat.Subgroup_instMulAction),
-    (`Semiring.mk, `Gate2Compat.Semiring_mk),
-    (`NonUnitalNonAssocRing.mk, `Gate2Compat.NonUnitalNonAssocRing_mk),
-    (`RingEquiv.mapMatrix, `Gate2Compat.RingEquiv_mapMatrix),
-    (`Set.Icc.instZero, `Gate2Compat.Set_Icc_instZero),
-    (`Set.Icc.instOne, `Gate2Compat.Set_Icc_instOne),
-    (`KaehlerDifferential.map, `Gate2Compat.KaehlerDifferential_map),
-    (`FractionalIdeal.spanSingleton, `Gate2Compat.FractionalIdeal_spanSingleton),
-    (`Ideal.map, `Gate2Compat.Ideal_map),
-    (`Ideal.comap, `Gate2Compat.Ideal_comap),
     (`MultilinearMap, `Gate2Compat.MultilinearMap),
     (`MultilinearMap.mk, `Gate2Compat.MultilinearMap_mk),
     (`MultilinearMap.toFun, `Gate2Compat.MultilinearMap_toFun),
@@ -90,6 +67,39 @@ def constRenameTable : Std.HashMap Name Name :=
   ]
 else
 def constRenameTable : Std.HashMap Name Name := {}
+
+vendor_if_const Lean.Literal.byteArrayVal then
+/-- Fallback compatibility bridges for signatures that changed between v4.14..v4.28 and v4.34..v4.38
+(e.g. `Monoid.mk`, `AddMonoid.mk`, `Ideal.comap`, `AlgEquiv`): consulted by `ReplayCore` ONLY when the
+native v4.38 constant does not typecheck directly, so v4.34 exports that already match v4.38 natively are
+never rewritten to older v4.24 signatures. -/
+def compatFallbackTable : Std.HashMap Name Name :=
+  Std.HashMap.ofList [
+    (`AlgEquiv, `Gate2Compat.AlgEquiv),
+    (`AlgEquiv.aut, `Gate2Compat.AlgEquiv_aut),
+    (`AlgEquiv.symm, `Gate2Compat.AlgEquiv_symm),
+    (`AlgEquiv.toRingEquiv, `Gate2Compat.AlgEquiv_toRingEquiv),
+    (`AlgEquiv.toLinearMap, `Gate2Compat.AlgEquiv_toLinearMap),
+    (`AlgEquiv.instFunLike, `Gate2Compat.AlgEquiv_instFunLike),
+    (`AlgEquiv.instEquivLike, `Gate2Compat.AlgEquiv_instEquivLike),
+    (`AlgEquiv.instAlgEquivClass, `Gate2Compat.AlgEquiv_instAlgEquivClass),
+    (`AlgEquiv.applyMulSemiringAction, `Gate2Compat.AlgEquiv_applyMulSemiringAction),
+    (`Monoid.mk, `Gate2Compat.Monoid_mk),
+    (`AddMonoid.mk, `Gate2Compat.AddMonoid_mk),
+    (`instSMulZeroClass, `Gate2Compat.instSMulZeroClass),
+    (`Subgroup.instMulAction, `Gate2Compat.Subgroup_instMulAction),
+    (`Semiring.mk, `Gate2Compat.Semiring_mk),
+    (`NonUnitalNonAssocRing.mk, `Gate2Compat.NonUnitalNonAssocRing_mk),
+    (`RingEquiv.mapMatrix, `Gate2Compat.RingEquiv_mapMatrix),
+    (`Set.Icc.instZero, `Gate2Compat.Set_Icc_instZero),
+    (`Set.Icc.instOne, `Gate2Compat.Set_Icc_instOne),
+    (`KaehlerDifferential.map, `Gate2Compat.KaehlerDifferential_map),
+    (`FractionalIdeal.spanSingleton, `Gate2Compat.FractionalIdeal_spanSingleton),
+    (`Ideal.map, `Gate2Compat.Ideal_map),
+    (`Ideal.comap, `Gate2Compat.Ideal_comap)
+  ]
+else
+def compatFallbackTable : Std.HashMap Name Name := {}
 
 structure ImportState where
   names   : Array Name := #[Name.anonymous]

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -43,14 +44,18 @@ PROOF_ERROR = re.compile(
     r"extensionality tactic|No applicable extensionality theorem|not a positivity goal|gcongr|linear_combination|field_simp|fun_prop|measurability|continuity",
     re.I,
 )
-TACTICS = ["grind", "simp_all", "aesop", "omega", "norm_num", "positivity", "linarith", "decide", "tauto"]
+TACTICS = ["grind", "simp_all", "aesop", "omega", "norm_num", "positivity", "linarith", "decide", "tauto", "(ext; rfl)", "(ext; simp)"]
 COMMAND_START = re.compile(
     r"^(?:@\[|/--|/-!|/-|--|theorem\b|lemma\b|def\b|abbrev\b|instance\b|structure\b|class\b|inductive\b|opaque\b|axiom\b|example\b|namespace\b|section\b|end\b|open\b|variable\b|"
     r"universe\b|set_option\b|attribute\b|#|macro\b|macro_rules\b|syntax\b|notation\b|infix|prefix\b|postfix\b|elab\b|mutual\b|noncomputable\b|private\b|protected\b|"
     r"local\b|scoped\b|omit\b|include\b|deriving\b|export\b|initialize\b|unsafe\b|partial\b|nonrec\b|public\b|meta\b|import\b|module\b|compile_inductive\b|alias\b|irreducible_def\b|"
     r"lemma\b|proof_wanted\b|assert_not_exists\b|run_cmd\b|add_decl_doc\b)"
 )
-DECL_KW = re.compile(r"^(?:(?:private|protected|noncomputable|nonrec|public|meta)\s+)*(theorem|lemma)\s+")
+DECL_KW = re.compile(r"^(?:(?:private|protected|noncomputable|nonrec|public|scoped|local|meta)\s+)*(theorem|lemma)\s+")
+BLOCK_THM_RE = re.compile(
+    r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec|public|scoped|local|meta)[ \t]+)*(theorem|lemma)[ \t]+",
+    re.M,
+)
 
 
 def header_end(text: str, start: int = 0) -> int:
@@ -122,6 +127,47 @@ def statement_end(text: str, start: int = 0) -> int:
     return -1
 
 
+def _is_lead_in_segment(lines: list[str], s: int, e: int) -> bool:
+    """Whether `lines[s-1:e]` is a standalone `/-- … -/` docstring or `@[…]` attribute segment that belongs to the command below it."""
+    first = lines[s - 1]
+    if first.startswith("/--") and not first.startswith("/--/"):
+        seg = "\n".join(lines[s - 1 : e])
+        close = seg.find("-/", 3)
+        return close < 0 or not seg[close + 2 :].strip()
+    if first.startswith("@["):
+        seg = "\n".join(lines[s - 1 : e]).strip()
+        i, n, end = 0, len(seg), 0
+        while i < n:
+            if seg[i].isspace():
+                i += 1
+                continue
+            if not seg.startswith("@[", i):
+                break
+            depth, in_str = 0, False
+            while i < n:
+                ch = seg[i]
+                if in_str:
+                    if ch == "\\":
+                        i += 1
+                    elif ch == '"':
+                        in_str = False
+                elif ch == '"':
+                    in_str = True
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            else:
+                return False
+            end = i
+        return end > 0 and not seg[end:].strip()
+    return False
+
+
 def blocks(lines: list[str]) -> list[tuple[int, int]]:
     """(first, last) 1-based lines of every top-level command: a column-0 line that starts a command ends the previous one."""
     starts = [i + 1 for i, ln in enumerate(lines) if ln and not ln[0].isspace() and COMMAND_START.match(ln)]
@@ -132,25 +178,40 @@ def blocks(lines: list[str]) -> list[tuple[int, int]]:
     # a docstring or attribute line belongs to the declaration after it: merge a `/--`/`@[` block into the next one
     merged, carry = [], None
     for s, e in out:
-        first = lines[s - 1]
-        if first.startswith(("/--", "@[")) and (s == e or not DECL_KW.match(first)) and not re.search(r"\b(?:theorem|lemma|def)\b", first):
+        if _is_lead_in_segment(lines, s, e):
             carry = s if carry is None else carry
             continue
         merged.append((carry if carry is not None else s, e))
         carry = None
+    if carry is not None and out:
+        merged.append((carry, out[-1][1]))
     return merged
+
+
+def _theorem_assign_pos(lines: list[str], block: tuple[int, int]) -> tuple[int, int, int] | None:
+    """Return `(offset_in_block_text, 1_based_line, 0_based_col)` of a theorem/lemma's top-level `:=` (skipping `let`/`have` inside the statement), or None."""
+    s, e = block
+    text = "\n".join(lines[s - 1 : e])
+    m = BLOCK_THM_RE.search(text)
+    if not m:
+        return None
+    he = statement_end(text, m.start())
+    if he < 0 or text[he : he + 2] != ":=":
+        return None
+    prefix = text[:he]
+    he_line = s + prefix.count("\n")
+    last_nl = prefix.rfind("\n")
+    he_col = he if last_nl < 0 else (he - last_nl - 1)
+    return he, he_line, he_col
 
 
 def rewrite(lines: list[str], block: tuple[int, int], tactics: list[str]) -> tuple[list[str], str] | None:
     s, e = block
+    pos = _theorem_assign_pos(lines, block)
+    if pos is None:
+        return None
+    he, _, _ = pos
     text = "\n".join(lines[s - 1 : e])
-    # the declaration keyword may follow doc comments / attributes / modifiers
-    m = re.search(r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec)[ \t]+)*(theorem|lemma)[ \t]+", text, re.M)
-    if not m:
-        return None
-    he = header_end(text, m.start())
-    if he < 0:
-        return None
     body = text[he + 2 :].strip()
     if body.startswith("by") is False and "\n" not in body and len(body) > 200:
         return None
@@ -163,11 +224,15 @@ def rewrite(lines: list[str], block: tuple[int, int], tactics: list[str]) -> tup
     return lines[: s - 1] + new.split("\n")[: -trailing or None] + ([""] * trailing if trailing else []) + lines[e:], text[he:].strip()
 
 
+def _trace_tag(tactic: str) -> str:
+    return re.sub(r"\W+", "_", tactic).strip("_") or "tac"
+
+
 def alternatives(ind: str, tactics: list[str]) -> str:
     """`first | … | …` at indentation `ind`. Each alternative must CLOSE every remaining goal (`all_goals … ; done`): a `simp_all` or
     `norm_num` that merely makes progress would otherwise be taken by `first` and starve the alternatives after it, and a
     goal left behind by a split would fail the proof. The `trace` (printed only when the alternative succeeded) says which one did."""
-    return f"{ind}first\n" + "\n".join(f'{ind}  | (all_goals {t}; done; trace "PORTFOLIO-OK {t}")' for t in tactics)
+    return f"{ind}first\n" + "\n".join(f'{ind}  | (all_goals {t}; done; trace "PORTFOLIO-OK {_trace_tag(t)}")' for t in tactics)
 
 
 def indent_of(s: str) -> int:
@@ -178,17 +243,14 @@ def _block_is_tactic_theorem(lines: list[str], block: tuple[int, int] | None, er
     """True when `block` is a `theorem`/`lemma` whose top-level `:=` precedes `err_line` and enters tactic mode (`by`)."""
     if block is None:
         return True
-    s, e = block
-    text = "\n".join(lines[s - 1 : e])
-    m = re.search(r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec)[ \t]+)*(theorem|lemma)[ \t]+", text, re.M)
-    if not m:
+    pos = _theorem_assign_pos(lines, block)
+    if pos is None:
         return False
-    he = header_end(text, m.start())
-    if he < 0:
-        return False
-    he_line = s + text[:he].count("\n")
+    he, he_line, _ = pos
     if err_line < he_line:
         return False
+    s, e = block
+    text = "\n".join(lines[s - 1 : e])
     body = text[he + 2 :].lstrip()
     return bool(re.match(r"by(?![\w'])", body))
 
@@ -315,26 +377,44 @@ def apply(a: argparse.Namespace) -> None:
                 proof_errs[b].append((line, col, msg))
         changed = False
         locals_done = 0
-        plan = []
+        include_term = bool(
+            getattr(a, "include_term_proofs", False)
+            or os.environ.get("TENGOKU_PORTFOLIO_TERM_PROOFS") == "1"
+        )
+        plan: list[tuple[tuple[int, int], list[tuple[int, int, str]], bool]] = []
         for b, es in proof_errs.items():
-            if not all(PROOF_ERROR.search(m) for _, _, m in es):
-                report["skipped"]["not_a_proof_error"] += 1
-                continue
-            plan.append((b, es))
-        for b, es in sorted(plan, reverse=True):  # bottom first: earlier line numbers stay valid
-            trial = list(lines)
-            ok = True
-            for line, col, msg in sorted(es, reverse=True):
-                if not local_edit(trial, line, col, msg, tactics, block=b):
-                    ok = False
-                    break
-            if ok:
-                lines = trial
-                locals_done += len(es)
-                report["theorems_rewritten"] += 1
-                report["rewritten"].append({"file": f, "line": b[0], "how": "in place", "errors": len(es)})
-                changed = True
-                continue
+            all_proof_kind = all(PROOF_ERROR.search(m) for _, _, m in es)
+            if not all_proof_kind:
+                if not include_term:
+                    report["skipped"]["not_a_proof_error"] += 1
+                    continue
+                pos = _theorem_assign_pos(lines, b)
+                last_real = b[1]
+                while last_real > b[0] and not lines[last_real - 1].strip():
+                    last_real -= 1
+                strictly_in_proof = pos is not None and all(
+                    ((ln > pos[1]) or (ln == pos[1] and col >= pos[2] + 2)) and ln <= last_real
+                    for ln, col, _ in es
+                )
+                if not strictly_in_proof:
+                    report["skipped"]["not_a_proof_error"] += 1
+                    continue
+            plan.append((b, es, all_proof_kind))
+        for b, es, allow_local in sorted(plan, reverse=True):  # bottom first: earlier line numbers stay valid
+            if allow_local:
+                trial = list(lines)
+                ok = True
+                for line, col, msg in sorted(es, reverse=True):
+                    if not local_edit(trial, line, col, msg, tactics, block=b):
+                        ok = False
+                        break
+                if ok:
+                    lines = trial
+                    locals_done += len(es)
+                    report["theorems_rewritten"] += 1
+                    report["rewritten"].append({"file": f, "line": b[0], "how": "in place", "errors": len(es)})
+                    changed = True
+                    continue
             r = rewrite(lines, b, tactics)
             if r is None:
                 report["skipped"]["no_header_end_or_not_a_theorem"] += 1
@@ -360,5 +440,6 @@ if __name__ == "__main__":
     for f in ("lib", "log", "out"):
         p.add_argument(f"--{f}", required=True)
     p.add_argument("--tactics", default=",".join(TACTICS))
+    p.add_argument("--include-term-proofs", action="store_true")
     args = ap.parse_args()
     apply(args)
