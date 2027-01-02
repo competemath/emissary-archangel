@@ -95,6 +95,12 @@ class EvolutionOrchestration(unittest.TestCase):
         self.assertIn("parallel=4", big)
         self.assertTrue(any(a.startswith("heavy=") and "target_branch=evolution" in a and "frugal_fallback=auto" in a for a in big))
 
+    def test_active_jobs_for_run_counts_real_non_completed_shards(self):
+        orchestrate.REPO = "competemath/emissary-archangel"
+        fake_jobs = '{"jobs":[{"name":"plan","status":"completed"},{"name":"shard (0) / shard","status":"in_progress"},{"name":"shard (1) / shard","status":"in_progress"}]}'
+        with mock.patch.object(orchestrate, "gh", return_value=fake_jobs):
+            self.assertEqual(orchestrate.active_jobs_for_run(12345, orchestrate.BIG, "flt-anthropic", 6), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

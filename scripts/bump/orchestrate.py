@@ -63,7 +63,7 @@ def size_of(key: str) -> tuple[int, int]:
 def jobs_needed(key: str, parallel: int = 6) -> tuple[str, int]:
     modules, lines = size_of(key)
     if modules >= 350 or lines >= 200_000:
-        return BIG, min(max(1, parallel), max(2, math.ceil(lines / 200_000))) + 2
+        return BIG, min(max(1, parallel), max(2, math.ceil(lines / 200_000)))
     return SMALL, 1
 
 
@@ -82,17 +82,39 @@ def parse_run_title(title: str) -> tuple[str, str | None] | None:
     return m.group("key"), m.group("tag")
 
 
+def active_jobs_for_run(run_id: int, wf: str, key: str, parallel: int) -> int:
+    """Actual non-completed runner slots used by `run_id` (falls back to `jobs_needed` while `plan` is still running)."""
+    if wf == SMALL or run_id <= 0:
+        return 1
+    try:
+        doc = json.loads(gh("api", f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100", check=False) or "{}")
+    except ValueError:
+        return jobs_needed(key, parallel=parallel)[1]
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    if not isinstance(jobs, list) or not jobs:
+        return jobs_needed(key, parallel=parallel)[1]
+    if any(j.get("name") == "plan" and j.get("status") != "completed" for j in jobs if isinstance(j, dict)):
+        return jobs_needed(key, parallel=parallel)[1]
+    active = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") != "completed")
+    return max(1, min(max(1, parallel), active))
+
+
 def in_flight(parallel: int = 6) -> dict[str, int]:
-    """key -> jobs reserved by its runs that have not finished (any target branch consumes runner slots)."""
+    """key -> actual active runner slots reserved by its runs that have not finished."""
     out: dict[str, int] = {}
     for wf in (SMALL, BIG):
         for status in ("in_progress", "queued", "waiting", "pending"):
-            rows = json.loads(gh("run", "list", "-R", REPO, "--workflow", wf, "--status", status, "--limit", "100", "--json", "displayTitle") or "[]")
+            rows = json.loads(
+                gh("run", "list", "-R", REPO, "--workflow", wf, "--status", status, "--limit", "100", "--json", "databaseId,displayTitle")
+                or "[]"
+            )
             for r in rows:
                 parsed = parse_run_title(r.get("displayTitle", ""))
                 if parsed:
                     key, _ = parsed
-                    out[key] = max(out.get(key, 0), jobs_needed(key, parallel=parallel)[1])
+                    rid = int(r.get("databaseId") or 0)
+                    slots = active_jobs_for_run(rid, wf, key, parallel)
+                    out[key] = max(out.get(key, 0), slots)
     return out
 
 
