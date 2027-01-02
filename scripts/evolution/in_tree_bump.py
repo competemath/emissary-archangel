@@ -864,32 +864,81 @@ def cmd_repair_glue(a: argparse.Namespace) -> int:
                 if pw == pf or pf.endswith("." + pw):
                     qual_name = f"Tengoku.{ns}.{full_name}"
                     lines[lno - 1] = raw_line[:col] + f"_root_.{qual_name}" + raw_line[col + len(written) :]
-                    # Also redirect downstream in-file references below `lno` so proofs in the same file
-                    # refer to this qualified declaration rather than Mathlib's newly added homonym
+                    # Also redirect downstream in-file references below `lno` so proofs and signatures in the same file
+                    # refer to this qualified declaration rather than Mathlib's newly added homonym (including receiver
+                    # dot-notation `G.IsBridge e` -> `(_root_.Tengoku.<Ns>.Graph.IsBridge G) e` and projection aliases).
                     full_ref_re = re.compile(rf"(?<![.\w'«])(?:_root_\.)?{re.escape(full_name)}(?![\w'»])")
-                    short_n = full_name.rsplit(".", 1)[-1] if "." in full_name else ""
+                    prefix_ns, short_n = full_name.rsplit(".", 1) if "." in full_name else ("", "")
                     short_ref_re = (
                         re.compile(rf"(?<![.\w'«]){re.escape(short_n)}(?![\w'»])(?![ \t]*:=)")
                         if len(short_n) >= 6
                         else None
                     )
+                    dot_recv_re = (
+                        re.compile(rf"(?<![.\w'«])([A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w']*)\.{re.escape(short_n)}(?![\w'»])")
+                        if len(short_n) >= 6
+                        else None
+                    )
+                    decl_head_re = re.compile(
+                        r"^([ \t]*(?:@\[[^\]]*\][ \t]*)*(?:(?:private|protected|noncomputable|nonrec|public|scoped|local)[ \t]+)*"
+                        r"(?:theorem|lemma|def|abbrev|instance|structure|class|inductive)[ \t]+)"
+                        r"((?:\u00ab[^\u00bb]+\u00bb|[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w']*)"
+                        r"(?:\.(?:\u00ab[^\u00bb]+\u00bb|[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w']*))*)"
+                    )
+                    proj_decls: list[tuple[int, str, str]] = []
                     code_after = allowlist.code_only("\n".join(lines[lno:])).split("\n")
                     for rel_k, cl_k in enumerate(code_after):
                         abs_k = lno + rel_k
-                        if not cl_k.strip() or homonym_decl_re.match(lines[abs_k]):
+                        if not cl_k.strip():
                             continue
                         orig_ln_k = lines[abs_k]
-                        # Apply only when the match exists in `cl_k` (outside comments/strings) and line has no comment before match
-                        if full_ref_re.search(cl_k):
-                            code_part, sep_c, cmt_part = orig_ln_k.partition("--")
-                            new_cp = full_ref_re.sub(f"_root_.{qual_name}", code_part)
-                            if new_cp != code_part:
-                                lines[abs_k] = new_cp + sep_c + cmt_part
-                        if short_ref_re is not None and short_ref_re.search(cl_k):
-                            code_part, sep_c, cmt_part = lines[abs_k].partition("--")
-                            new_cp = short_ref_re.sub(f"_root_.{qual_name}", code_part)
-                            if new_cp != code_part:
-                                lines[abs_k] = new_cp + sep_c + cmt_part
+                        protected_end = 0
+                        if homonym_decl_re.match(orig_ln_k):
+                            mh = decl_head_re.match(orig_ln_k)
+                            if not mh:
+                                continue
+                            protected_end = mh.end(2)
+                            dname = mh.group(2)
+                            if short_n and dname.startswith(short_n + "."):
+                                sub_f = dname[len(short_n) + 1 :]
+                                if sub_f and "." not in sub_f:
+                                    proj_decls.append((abs_k + 1, sub_f, dname))
+                            elif full_name and dname.startswith(full_name + "."):
+                                sub_f = dname[len(full_name) + 1 :]
+                                if sub_f and "." not in sub_f:
+                                    proj_decls.append((abs_k + 1, sub_f, dname))
+                        head_keep = orig_ln_k[:protected_end]
+                        tail_orig = orig_ln_k[protected_end:]
+                        tail_code = cl_k[protected_end:]
+                        if not tail_code.strip():
+                            continue
+                        code_part, sep_c, cmt_part = tail_orig.partition("--")
+                        new_cp = code_part
+                        if full_ref_re.search(tail_code):
+                            new_cp = full_ref_re.sub(f"_root_.{qual_name}", new_cp)
+                        if dot_recv_re is not None and dot_recv_re.search(tail_code):
+                            def _repl_recv(m_r: re.Match[str], pns: str = prefix_ns, qn: str = qual_name) -> str:
+                                recv = m_r.group(1)
+                                if recv in ("_root_", pns, pns.rsplit(".", 1)[-1]):
+                                    return m_r.group(0)
+                                return f"(_root_.{qn} {recv})"
+                            new_cp = dot_recv_re.sub(_repl_recv, new_cp)
+                        if short_ref_re is not None and short_ref_re.search(tail_code):
+                            new_cp = short_ref_re.sub(f"_root_.{qual_name}", new_cp)
+                        if new_cp != code_part:
+                            lines[abs_k] = head_keep + new_cp + sep_c + cmt_part
+                    if proj_decls:
+                        segs = records.segments(lines)
+                        alias_inserts: list[tuple[int, str]] = []
+                        for decl_lno1, sub_f, dname in proj_decls:
+                            seg_end = next((e for s, e in segs if s <= decl_lno1 <= e), decl_lno1)
+                            while seg_end > decl_lno1 and not lines[seg_end - 1].strip():
+                                seg_end -= 1
+                            alias_ln = f"alias _root_.{qual_name}.{sub_f} := {dname} -- tengoku-homonym-alias"
+                            alias_inserts.append((seg_end, alias_ln))
+                        for ins_after1, alias_ln in sorted(alias_inserts, key=lambda x: -x[0]):
+                            if ins_after1 >= len(lines) or lines[ins_after1].strip() != alias_ln:
+                                lines[ins_after1:ins_after1] = [alias_ln]
                     qualified_map[(mod_plain, full_name)] = qual_name
                     homonym_done_lines.add(lno)
                     qualified_homonyms += 1
@@ -1185,7 +1234,17 @@ def _insert_open_scoped_after_imports(text: str, scopes: list[str]) -> str:
     for idx, cl in enumerate(code_lines):
         if IMPORT_LINE_RE.match(cl) or MODULE_LINE_RE.match(cl):
             insert_at = idx + 1
-    existing = set(re.findall(r"^\s*open\s+scoped\s+([\w.\u00ab\u00bb']+)", text, re.M))
+    existing: set[str] = set()
+    for cl in code_lines[insert_at:]:
+        s = cl.strip()
+        if not s:
+            continue
+        if s.startswith("open scoped ") and not s.endswith(" in"):
+            existing.update(s[len("open scoped ") :].split())
+            continue
+        if s.startswith(("open ", "universe ", "set_option ")) and not s.endswith(" in"):
+            continue
+        break
     add_lines = [f"open scoped {sc}" for sc in scopes if sc not in existing]
     if not add_lines:
         return text
@@ -1195,7 +1254,8 @@ def _insert_open_scoped_after_imports(text: str, scopes: list[str]) -> str:
 
 def _scope_module_notations_via_subns(text: str, ns: str) -> tuple[str, list[str]]:
     """Wrap any remaining unscoped global `notation`/`infix`/`prefix`/`postfix` commands in
-    `namespace TengokuScope_<Ns> ... scoped <cmd> ... end TengokuScope_<Ns> / open scoped <FullScope>`."""
+    `namespace TengokuScope_<Ns> ... scoped <cmd> ... end TengokuScope_<Ns> / open scoped <FullScope>`,
+    re-opening `<FullScope>` after any enclosing `section` closes so downstream file commands still see it."""
     code = allowlist.code_only(text)
     matches = list(allowlist._NOTATION_KW.finditer(code))
     unscoped_offsets: list[int] = []
@@ -1208,19 +1268,28 @@ def _scope_module_notations_via_subns(text: str, ns: str) -> tuple[str, list[str
 
     lines = text.split("\n")
     code_lines = code.split("\n")
-    # Precompute active namespace stack at start of each 0-based line
+    # Precompute active namespace stack and active section IDs at start of each 0-based line
     ns_before_line: list[list[str]] = []
-    stack: list[list[str]] = []
-    for cl in code_lines:
-        ns_before_line.append([seg for frame in stack for seg in frame])
+    secs_before_line: list[list[int]] = []
+    sec_end_line: dict[int, int] = {}
+    next_sec_id = 0
+    stack: list[tuple[str, list[str], int]] = []
+    for line_idx, cl in enumerate(code_lines):
+        ns_before_line.append([seg for kind, frame, _ in stack if kind == "ns" for seg in frame])
+        secs_before_line.append([sid for kind, _, sid in stack if kind == "sec"])
         for tm in _NS_SCOPE_TOK_RE.finditer(cl):
             if tm.group(1):  # namespace X
-                stack.append(tm.group(2).split("."))
-            elif tm.group(3) or tm.group(5):  # section or mutual
-                stack.append([])
+                stack.append(("ns", tm.group(2).split("."), -1))
+            elif tm.group(3):  # section
+                stack.append(("sec", [], next_sec_id))
+                next_sec_id += 1
+            elif tm.group(5):  # mutual
+                stack.append(("mut", [], -1))
             elif tm.group(6):  # end
                 if stack:
-                    stack.pop()
+                    popped_kind, _, popped_sid = stack.pop()
+                    if popped_kind == "sec" and popped_sid >= 0:
+                        sec_end_line[popped_sid] = line_idx
 
     # Map character offsets in `code` to `(0_based_line, col)`
     line_starts: list[int] = []
@@ -1278,19 +1347,42 @@ def _scope_module_notations_via_subns(text: str, ns: str) -> tuple[str, list[str
             used_lines.add(k)
         spans.append((start_l, end_l, lidx, sorted(by_line[lidx], reverse=True)))
 
-    for start_l, end_l, kw_l, cols_desc in sorted(spans, key=lambda x: -x[0]):
-        ln_edit = lines[kw_l]
-        for col in cols_desc:
-            ln_edit = ln_edit[:col] + "scoped " + ln_edit[col:]
-        lines[kw_l] = ln_edit
+    post_sec_reopens: dict[int, list[str]] = defaultdict(list)
+    span_by_start: dict[int, tuple[int, int, list[int], str]] = {}
+    for start_l, end_l, kw_l, cols_desc in sorted(spans):
         active_ns = ns_before_line[start_l]
         full_scope = ".".join([*active_ns, sub_ns]) if active_ns else sub_ns
         if full_scope not in scopes_created:
             scopes_created.append(full_scope)
-        lines[end_l + 1 : end_l + 1] = [f"end {sub_ns}", f"open scoped {full_scope}"]
-        lines[start_l:start_l] = [f"namespace {sub_ns}"]
+        span_by_start[start_l] = (end_l, kw_l, cols_desc, full_scope)
+        for sid in secs_before_line[start_l]:
+            end_sec_l = sec_end_line.get(sid)
+            if end_sec_l is not None and end_sec_l > end_l:
+                relist = post_sec_reopens[end_sec_l]
+                if full_scope not in relist:
+                    relist.append(full_scope)
 
-    scopes_created.reverse()
+    # Apply edits bottom-up so 0-based line indices above each edit point never shift
+    events: list[tuple[int, int, Any]] = []
+    for end_sec_l, scs in post_sec_reopens.items():
+        events.append((end_sec_l, 1, ("reopen", scs)))
+    for start_l, (end_l, kw_l, cols_desc, full_scope) in span_by_start.items():
+        events.append((start_l, 0, ("span", start_l, end_l, kw_l, cols_desc, full_scope)))
+
+    for ev_line, _, payload in sorted(events, key=lambda x: (-x[0], -x[1])):
+        if payload[0] == "reopen":
+            _, scs = payload
+            ins_at = ev_line + 1
+            lines[ins_at:ins_at] = [f"open scoped {sc}" for sc in scs]
+        else:
+            _, start_l, end_l, kw_l, cols_desc, full_scope = payload
+            ln_edit = lines[kw_l]
+            for col in cols_desc:
+                ln_edit = ln_edit[:col] + "scoped " + ln_edit[col:]
+            lines[kw_l] = ln_edit
+            lines[end_l + 1 : end_l + 1] = [f"end {sub_ns}", f"open scoped {full_scope}"]
+            lines[start_l:start_l] = [f"namespace {sub_ns}"]
+
     return "\n".join(lines), scopes_created
 
 
@@ -1486,8 +1578,13 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
     mod_ranges: dict[str, dict[str, tuple[int, int]]] = {}
     kept_blocks_by_mod: dict[str, set[tuple[int, int]]] = {}
     state_by_mod: dict[str, str] = {}
+    keep_whole_mods: set[str] = set()
     raw_keep_ranges: dict[str, set[tuple[int, int]]] = defaultdict(set)
     failed_blocks_by_mod: dict[str, set[tuple[int, int]]] = {}
+    tainted_pairs_plain: set[tuple[str, str]] = {
+        (tm.replace("\u00ab", "").replace("\u00bb", ""), tc) for (tm, tc) in (keep_tainted or ())
+    }
+    tainted_mods_plain: set[str] = {tm for (tm, _) in tainted_pairs_plain}
 
     for mod in targets:
         if mod in killed:
@@ -1536,24 +1633,48 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
         if f_blks:
             failed_blocks_by_mod[mod] = f_blks
 
-        if state == "clean":
+        mod_plain = mod.replace("\u00ab", "").replace("\u00bb", "")
+        mod_has_code_sorry = bool(keep_closure.SORRY.search(allowlist.code_only("\n".join(m_obj.lines))))
+        is_keep_whole = (
+            state == "clean"
+            and not f_blks
+            and mod_plain not in tainted_mods_plain
+            and not mod_has_code_sorry
+        )
+        if is_keep_whole:
+            keep_whole_mods.add(mod)
             raw_keep_ranges[mod] = set(m_obj.ranged)
         else:
+            # Blank any `-- tengoku-homonym-alias` glue line pointing at a failed/sorry declaration before closure runs
+            if f_blks and any("-- tengoku-homonym-alias" in ln for ln in m_obj.lines):
+                failed_short_names = {
+                    cname.rsplit(".", 1)[-1]
+                    for cname, crng in rmap.items()
+                    if (cblk := m_obj.block_of(crng[0])) and (cblk in f_blks or cname in sorry_names or (mod_plain, cname) in tainted_pairs_plain)
+                }
+                if failed_short_names:
+                    for l_idx, ln_txt in enumerate(m_obj.lines):
+                        if "-- tengoku-homonym-alias" in ln_txt and ":=" in ln_txt:
+                            rhs_t = ln_txt.split(":=", 1)[1].split("--", 1)[0].strip()
+                            if rhs_t.rsplit(".", 1)[-1] in failed_short_names:
+                                m_obj.lines[l_idx] = f"-- pruned-alias: {ln_txt}"
+                    fpath.write_text("\n".join(m_obj.lines), encoding="utf-8")
             mod_kept_consts = {
                 c
                 for (km, c) in kept_pairs
-                if (km == mod or km == mod.replace("\u00ab", "").replace("\u00bb", ""))
+                if (km == mod or km.replace("\u00ab", "").replace("\u00bb", "") == mod_plain)
                 and c not in sorry_names
+                and (mod_plain, c) not in tainted_pairs_plain
             }
             for pname in passed_by_mod.get(mod, []):
-                if pname not in sorry_names:
+                if pname not in sorry_names and (mod_plain, pname) not in tainted_pairs_plain:
                     mod_kept_consts.add(pname)
             blocks: set[tuple[int, int]] = set()
             for cname in mod_kept_consts:
                 rng = rmap.get(cname)
                 if rng:
                     blk = m_obj.block_of(rng[0])
-                    if blk:
+                    if blk and blk not in f_blks:
                         blocks.add(rng)
             # Do NOT mark `mod` dropped yet when `blocks` is empty: `mod` may be a 0-theorem support module
             # (`Place.Degree`, definitions/structures only) whose clean blocks `keep_closure.close` pulls in below!
@@ -1561,7 +1682,7 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
 
     # Close `raw_keep_ranges` across textual references (unfolded `simp only [foo]` lemmas, `attribute [fun_prop]` glue)
     # and `BUNDLE_GRAPH` term dependencies while refusing `failed_blocks_by_mod` and `sorry`-tainted blocks!
-    if any(st != "clean" for m, st in state_by_mod.items() if m not in dropped):
+    if any(m not in keep_whole_mods for m in state_by_mod if m not in dropped):
         _, unresolved_keep = keep_closure.close(
             mod_objs,
             mod_ranges,
@@ -1583,8 +1704,7 @@ def cmd_pack_shard(a: argparse.Namespace) -> int:
         fpath = evo_tree / rel
         rmap = mod_ranges[mod]
         m_obj = mod_objs[mod]
-        state = state_by_mod[mod]
-        if state != "clean":
+        if mod not in keep_whole_mods:
             blocks = raw_keep_ranges.get(mod, set())
             if not blocks:
                 dropped[mod] = "no clean verified block survived pruning"

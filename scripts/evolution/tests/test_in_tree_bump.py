@@ -1470,6 +1470,265 @@ class TestWholeTreeBatchEvolution(unittest.TestCase):
             self.assertIn("noncomputable def ncHelper : Nat := 9", pruned_deg)
             self.assertNotIn("broken_deg", pruned_deg)
 
+    def test_wave4_clean_taint_pruning_section_scoping_and_homonym_dot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Section-enclosed global notation re-opens after `end <section>`, and mid-file `open scoped`
+            #    does not block `_insert_open_scoped_after_imports` at top of importer!
+            clausen_src = (
+                "module\n"
+                "public import Tengoku\n"
+                "section Field\n"
+                "def genHyp (x : Nat) : Nat := x\n"
+                'notation "₃F₂" => genHyp\n'
+                "end Field\n"
+                "theorem clausen_thm : ₃F₂ 3 = 3 := rfl\n"
+            )
+            scoped_clausen, scopes = itb._scope_module_notations_via_subns(clausen_src, "LeanPool")
+            self.assertEqual(scopes, ["TengokuScope_LeanPool"])
+            end_field_idx = scoped_clausen.index("end Field\n")
+            after_end_field = scoped_clausen[end_field_idx + len("end Field\n") :]
+            self.assertTrue(after_end_field.startswith("open scoped TengokuScope_LeanPool\n"), scoped_clausen)
+
+            importer_with_midfile_scope = (
+                "module\n"
+                "public import Tengoku.LeanPool.Def61\n"
+                "public import Tengoku\n"
+                "namespace Domain.Neighborhood\n"
+                "def earlyUse : Nat := 1\n"
+                "namespace TengokuScope_LeanPool\n"
+                'scoped notation "⊕⊕" => Nat.add\n'
+                "end TengokuScope_LeanPool\n"
+                "open scoped Domain.Neighborhood.TengokuScope_LeanPool\n"
+                "end Domain.Neighborhood\n"
+            )
+            with_top_scope = itb._insert_open_scoped_after_imports(
+                importer_with_midfile_scope, ["Domain.Neighborhood.TengokuScope_LeanPool"]
+            )
+            header_slice = "\n".join(with_top_scope.splitlines()[:6])
+            self.assertIn("open scoped Domain.Neighborhood.TengokuScope_LeanPool", header_slice)
+
+            # 2. `cmd_repair_glue` redirects receiver dot-notation (`G.IsBridge e`) on declaration signatures
+            #    and emits projection aliases (`alias _root_.Tengoku.<Ns>.Graph.IsBridge.not_lies := IsBridge.not_lies`).
+            e_hom = root / "evo-hom"
+            cyc = e_hom / "Tengoku" / "LeanPool" / "Cycle.lean"
+            cyc.parent.mkdir(parents=True)
+            cyc.write_text(
+                "import Tengoku\n"
+                "namespace Graph\n"
+                "def IsBridge (G : Nat) (e : Nat) : Prop := G = e\n"
+                "theorem IsBridge.not_lies (h : G.IsBridge e) : G = e := h\n"
+                "theorem use_proj (h : G.IsBridge e) : G = e :=\n"
+                "  h.not_lies\n"
+                "end Graph\n",
+                encoding="utf-8",
+            )
+            err_hom = root / "hom.log"
+            err_hom.write_text(
+                "error: Tengoku/LeanPool/Cycle.lean:3:4: `Graph.IsBridge` has already been declared\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(itb.main(["repair-glue", "--evo-tree", str(e_hom), "--log", str(err_hom)]), 0)
+            repaired_cyc = cyc.read_text(encoding="utf-8")
+            self.assertIn("def _root_.Tengoku.LeanPool.Graph.IsBridge", repaired_cyc)
+            self.assertIn("theorem IsBridge.not_lies (h : (_root_.Tengoku.LeanPool.Graph.IsBridge G) e)", repaired_cyc)
+            self.assertIn(
+                "alias _root_.Tengoku.LeanPool.Graph.IsBridge.not_lies := IsBridge.not_lies -- tengoku-homonym-alias",
+                repaired_cyc,
+            )
+
+            # 3. `cmd_pack_shard` prunes a `state == "clean"` module when 1 theorem in it uses an upstream `sorry`
+            #    lemma (`sorry_names` / `keep_tainted`), preserving its 2 clean theorems AND downstream `"clean"` importer!
+            m_tree = root / "m-tree"
+            e_tree = root / "e-tree"
+            for tr in (m_tree, e_tree):
+                (tr / "schemas").mkdir(parents=True)
+            for fn in ("allowed-options.json", "command-keywords.json"):
+                shutil.copyfile(itb.LINT_DIR / fn, e_tree / "schemas" / fn)
+
+            liou_p = e_tree / "Tengoku" / "LeanPool" / "Liouville.lean"
+            div_p = e_tree / "Tengoku" / "LeanPool" / "DivisionValues.lean"
+            cm_p = e_tree / "Tengoku" / "LeanPool" / "ComplexMult.lean"
+            liou_p.parent.mkdir(parents=True, exist_ok=True)
+            liou_p.write_text(
+                "import Tengoku\n"
+                "theorem liou_good : True := trivial\n"
+                "theorem liou_bad : True := by exact sorry\n",
+                encoding="utf-8",
+            )
+            div_p.write_text(
+                "import Tengoku\n"
+                "import Tengoku.LeanPool.Liouville\n"
+                "theorem div_good1 : True := liou_good\n"
+                "theorem div_good2 : True := trivial\n"
+                "theorem div_tainted : True := liou_bad\n",
+                encoding="utf-8",
+            )
+            cm_p.write_text(
+                "import Tengoku\n"
+                "import Tengoku.LeanPool.DivisionValues\n"
+                "theorem cm_good : True := div_good1\n",
+                encoding="utf-8",
+            )
+            olean_dir = e_tree / ".lake" / "build" / "lib" / "lean" / "Tengoku" / "LeanPool"
+            olean_dir.mkdir(parents=True, exist_ok=True)
+            for stem, ranges in (
+                ("Liouville", [["liou_good", 2, 2], ["liou_bad", 3, 3]]),
+                ("DivisionValues", [["div_good1", 3, 3], ["div_good2", 4, 4], ["div_tainted", 5, 5]]),
+                ("ComplexMult", [["cm_good", 3, 3]]),
+            ):
+                (olean_dir / f"{stem}.olean").write_bytes(b"olean")
+                (olean_dir / f"{stem}.olean.ranges.json").write_text(json.dumps(ranges), encoding="utf-8")
+
+            meta_p = root / "meta.json"
+            mods = [
+                "Tengoku.LeanPool.Liouville",
+                "Tengoku.LeanPool.DivisionValues",
+                "Tengoku.LeanPool.ComplexMult",
+            ]
+            meta_p.write_text(
+                json.dumps({"shard": 5, "targets": mods, "build": mods, "target_libraries": ["lean-pool"]}),
+                encoding="utf-8",
+            )
+            mf_p = root / "in-mf.jsonl"
+            mf_p.write_text(
+                "\n".join(
+                    json.dumps({"name": n, "statement": f"theorem {n} : True", "module": m, "library": "lean-pool"})
+                    for m, n in (
+                        ("Tengoku.LeanPool.Liouville", "liou_good"),
+                        ("Tengoku.LeanPool.Liouville", "liou_bad"),
+                        ("Tengoku.LeanPool.DivisionValues", "div_good1"),
+                        ("Tengoku.LeanPool.DivisionValues", "div_good2"),
+                        ("Tengoku.LeanPool.DivisionValues", "div_tainted"),
+                        ("Tengoku.LeanPool.ComplexMult", "cm_good"),
+                    )
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tb_p = root / "tb.json"
+            tb_p.write_text(
+                json.dumps(
+                    {
+                        "status": {
+                            "Tengoku.LeanPool.Liouville": {"state": "errors"},
+                            "Tengoku.LeanPool.DivisionValues": {"state": "clean"},
+                            "Tengoku.LeanPool.ComplexMult": {"state": "clean"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            passed_p = root / "passed.json"
+            passed_p.write_text(
+                json.dumps(
+                    {
+                        "Tengoku.LeanPool.Liouville": ["liou_good"],
+                        "Tengoku.LeanPool.DivisionValues": ["div_good1", "div_good2"],
+                        "Tengoku.LeanPool.ComplexMult": ["cm_good"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            g2_p = root / "gate2.log"
+            g2_p.write_text(
+                "GATE2B_PASS old=liou_good new=liou_good via=equal\n"
+                "GATE2B_FAIL old=liou_bad new=liou_bad reason=uses_sorry\n"
+                "GATE2B_PASS old=div_good1 new=div_good1 via=equal\n"
+                "GATE2B_PASS old=div_good2 new=div_good2 via=equal\n"
+                "GATE2B_FAIL old=div_tainted new=div_tainted reason=uses_sorry\n"
+                "GATE2B_PASS old=cm_good new=cm_good via=equal\n",
+                encoding="utf-8",
+            )
+            gk_p = root / "gk.json"
+            gk_p.write_text("[]\n", encoding="utf-8")
+            keep_p = root / "keep.log"
+            keep_p.write_text(
+                'BUNDLE_KEEP [["Tengoku.LeanPool.Liouville", "liou_good"], ["Tengoku.LeanPool.DivisionValues", "div_good1"], ["Tengoku.LeanPool.DivisionValues", "div_good2"], ["Tengoku.LeanPool.ComplexMult", "cm_good"]] BUNDLE_END\n'
+                'BUNDLE_GRAPH {"nodes": [["Tengoku.LeanPool.Liouville", "liou_bad"], ["Tengoku.LeanPool.DivisionValues", "div_tainted"]], "edges": [[1, [0]]], "tainted": [0, 1]} BUNDLE_END\n',
+                encoding="utf-8",
+            )
+            drops_p = root / "drops.txt"
+            drops_p.write_text("", encoding="utf-8")
+            err_p = root / "err.log"
+            err_p.write_text("error: Tengoku/LeanPool/Liouville.lean:3:29: unsolved goals\n", encoding="utf-8")
+            pack_out = root / "pack-out"
+            self.assertEqual(
+                itb.main(
+                    [
+                        "pack-shard",
+                        "--main-tree",
+                        str(m_tree),
+                        "--evo-tree",
+                        str(e_tree),
+                        "--shard-meta",
+                        str(meta_p),
+                        "--in-tree-manifest",
+                        str(mf_p),
+                        "--tb-report",
+                        str(tb_p),
+                        "--passed",
+                        str(passed_p),
+                        "--gate2-log",
+                        str(g2_p),
+                        "--gate2-killed",
+                        str(gk_p),
+                        "--keep-log",
+                        str(keep_p),
+                        "--keep-drops",
+                        str(drops_p),
+                        "--errors-log",
+                        str(err_p),
+                        "--toolchain",
+                        "leanprover/lean4:v4.38.0-rc2",
+                        "--out",
+                        str(pack_out),
+                    ]
+                ),
+                0,
+            )
+            rep = json.loads((pack_out / "shard-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["surviving_modules"], 3, rep)
+            self.assertEqual(rep["preserved_theorems"], 4, rep)
+            self.assertNotIn("div_tainted", div_p.read_text(encoding="utf-8"))
+            self.assertIn("div_good1", div_p.read_text(encoding="utf-8"))
+            self.assertIn("div_good2", div_p.read_text(encoding="utf-8"))
+
+            # 4. `engine.fix_v438_api_migrations` upgrades 3-type `ContinuousLinearMap.smulRightL 𝕜 E F c`
+            #    (both single-line and multi-line) to 5-type `ContinuousLinearMap.smulRightL 𝕜 𝕜 𝕜 E F c`!
+            import engine
+
+            nse_dir = root / "nse"
+            nse_dir.mkdir(parents=True, exist_ok=True)
+            torus_p = nse_dir / "TorusInverse.lean"
+            torus_p.write_text(
+                "def liftX := ContinuousLinearMap.smulRightL ℝ Plane ℂ dx\n"
+                "def paramLift :=\n"
+                "  ContinuousLinearMap.smulRightL ℝ (Point P) ℂ\n"
+                "    ((parameterCoord i).comp fst)\n",
+                encoding="utf-8",
+            )
+            nse_log = (
+                "error: TorusInverse.lean:1:54: Application type mismatch: The argument\n"
+                "  dx\n"
+                "has type\n"
+                "  Plane →L[ℝ] ℝ\n"
+                "but is expected to have type\n"
+                "  Type u_1\n"
+                "error: TorusInverse.lean:4:4: Application type mismatch: The argument\n"
+                "  (parameterCoord i).comp fst\n"
+                "has type\n"
+                "  Point P →L[ℝ] ℝ\n"
+                "but is expected to have type\n"
+                "  Type u_2\n"
+            )
+            n_fix, f_fix = engine.fix_v438_api_migrations(nse_dir, nse_log)
+            self.assertEqual((n_fix, f_fix), (2, 1))
+            fixed_torus = torus_p.read_text(encoding="utf-8")
+            self.assertIn("ContinuousLinearMap.smulRightL ℝ ℝ ℝ Plane ℂ dx", fixed_torus)
+            self.assertIn("ContinuousLinearMap.smulRightL ℝ ℝ ℝ (Point P) ℂ", fixed_torus)
+
 
 if __name__ == "__main__":
     unittest.main()

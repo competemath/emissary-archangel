@@ -21,6 +21,10 @@ reseeded package suffix (`Foo.instBar_tengoku`) or upstreamed Lean core name (`F
 the `_mathlib` spelling is absent from `env`. -/
 def resolveMissingConstName (env : Environment) (c : Name) : Name :=
   if (env.find? c).isSome then c
+  else if c == `integralClosure.AlgebraIsIntegral && (env.find? `integralClosure.algebraIsIntegral).isSome then
+    `integralClosure.algebraIsIntegral
+  else if c == `Abelianization.commGroup && (env.find? `Abelianization.instCommGroup).isSome then
+    `Abelianization.instCommGroup
   else
     let sFull := c.toString
     if sFull.startsWith "PresheafOfModules." then
@@ -110,11 +114,53 @@ private def tryCoerceArg (env : Environment) (a : Expr) (bty : Expr) : MetaM (Op
     else pure none
   | none => pure none
 
+private partial def exprHeadReturnsClass (env : Environment) (e : Expr) (fuel : Nat := 6) : Bool :=
+  if fuel == 0 then false else
+  match e.getAppFn with
+  | .proj structName _ s =>
+    Lean.isClass env structName || exprHeadReturnsClass env s (fuel - 1)
+  | .const fnName _ =>
+    let fn' := resolveMissingConstName env fnName
+    match env.find? fn' with
+    | some ci =>
+      match ci.type.getForallBody.getAppFn with
+      | .const retName _ =>
+        if Lean.isClass env retName then true
+        else match env.find? retName with
+          | some (.defnInfo dv) => exprHeadReturnsClass env dv.value (fuel - 1)
+          | _ => false
+      | _ => false
+    | none => false
+  | .lam _ _ b _ => exprHeadReturnsClass env b (fuel - 1)
+  | .letE _ _ _ b _ => exprHeadReturnsClass env b (fuel - 1)
+  | .mdata _ inner => exprHeadReturnsClass env inner (fuel - 1)
+  | _ => false
+
+private partial def isBrokenClassArg (env : Environment) (e : Expr) : MetaM Bool := do
+  if exprHeadReturnsClass env e then return true
+  match e.getAppFn with
+  | .proj _ _ s =>
+    let sCls ← try pure (← Meta.isClass? (← Meta.inferType s)).isSome catch _ => pure false
+    if sCls then return true
+    isBrokenClassArg env s
+  | _ => return false
+
+private partial def extractClosedLpArg (e : Expr) : Option Expr :=
+  if e.getAppFn.isConstOf `lp && !e.hasLooseBVars then
+    some e
+  else
+    match e with
+    | .app f a => (extractClosedLpArg a).orElse fun _ => extractClosedLpArg f
+    | .lam _ _ b _ => extractClosedLpArg b
+    | .forallE _ d b _ => (extractClosedLpArg d).orElse fun _ => extractClosedLpArg b
+    | .mdata _ inner => extractClosedLpArg inner
+    | _ => none
+
 /-- General cross-toolchain application adapter for Mathlib constants whose typeclass binders
 were relaxed (`CommSemiring -> Semiring`, `AddZeroClass -> Add`), added (`[Fact p.Prime]`, `[SMul R A]`),
-removed/unbundled (`RingHom.ker`, `Ideal.mem_map_of_mem`), reordered, or whose `Set` carrier changed
-from `X → Prop` to `structure Set X` (`Set.ofPred`). Every adapted term is validated by `Meta.check`
-and subsequently kernel-checked by `Lean.addDecl`. -/
+removed/unbundled (`RingHom.ker`, `Ideal.mem_map_of_mem`, `FractionalIdeal.absNorm`), reordered
+(including reordered universe parameters), or whose `Set` carrier changed from `X → Prop` to `structure Set X` (`Set.ofPred`).
+Every adapted term is validated by `Meta.check` and subsequently kernel-checked by `Lean.addDecl`. -/
 private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Expr) : MetaM (Option Expr) := do
   let env ← getEnv
   let some ci := env.find? candC | return none
@@ -122,7 +168,7 @@ private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Ex
     let direct := mkAppN (.const candC us) args
     if (← metaChecksOk direct) then return some direct
   let mut oldInsts : Array (Expr × Expr) := #[]
-  let mut rem : Array (Expr × Option Expr) := #[]
+  let mut remRaw : Array (Expr × Option Expr) := #[]
   for a in args do
     let info ← try
       let aty ← Meta.inferType a
@@ -132,154 +178,171 @@ private def tryAdaptGeneralApp (candC : Name) (us : List Level) (args : Array Ex
       pure none
     match info with
     | some (aty, true) => oldInsts := oldInsts.push (a, aty)
-    | some (aty, false) => rem := rem.push (a, some aty)
-    | none => rem := rem.push (a, none)
-  withOldClassInsts oldInsts 0 #[] #[] fun fvars vals =>
-    Meta.withNewMCtxDepth do
-      let lvls ← if ci.levelParams.length == us.length then pure us else Meta.mkFreshLevelMVars ci.levelParams.length
-      let mut ty := ci.instantiateTypeLevelParams lvls
-      let mut vIdx := 0
-      let mut outArgs : Array Expr := #[]
-      let mut deferred : Array (Expr × Expr) := #[]
-      let mut aborted := false
-      while !aborted do
-        ty ← Meta.whnfD ty
-        match ty with
-        | .forallE _ bty body binfo =>
-          let bIsClass ← if binfo == .instImplicit then pure true else
-            try pure (← Meta.isClass? bty).isSome catch _ => pure false
-          if bIsClass then
-            if vIdx == rem.size && binfo != .instImplicit then
-              break
-            while vIdx < rem.size && rem[vIdx]!.2.isNone do
-              vIdx := vIdx + 1
-            let btyInst ← instantiateMVars bty
-            let imm ← if !btyInst.hasExprMVar then
-              try Meta.synthInstance? btyInst catch _ => pure none
-            else
-              pure none
-            match imm with
-            | some instVal =>
-              outArgs := outArgs.push instVal
-              ty := body.instantiate1 instVal
-            | none =>
-              if vIdx == rem.size && outArgs.size >= args.size then
+    | some (aty, false) => remRaw := remRaw.push (a, some aty)
+    | none =>
+      -- Shifted/removed superclass projections or broken class-instance constructor applications
+      -- (e.g. `.proj `CommSemiring idx inst` or `@Algebra.toModule ... brokenProj`) were typeclass
+      -- instance arguments in v4.34, not value arguments: drop them and re-synthesize in v4.38!
+      if !(← isBrokenClassArg env a) then
+        remRaw := remRaw.push (a, none)
+  let rem : Array (Expr × Option Expr) :=
+    if candC == `ContinuousLinearMap.smulRightL && (remRaw.size == 3 || remRaw.size == 4) then
+      #[remRaw[0]!, remRaw[0]!, remRaw[0]!] ++ remRaw.extract 1 remRaw.size
+    else if (candC == `LinearMap.Nondegenerate || candC == `LinearMap.SeparatingLeft || candC == `LinearMap.SeparatingRight) && remRaw.size == 9 then
+      #[remRaw[2]!, remRaw[3]!, remRaw[0]!, remRaw[1]!, remRaw[2]!, remRaw[4]!, remRaw[5]!, remRaw[6]!, remRaw[7]!, remRaw[8]!]
+    else
+      remRaw
+  withOldClassInsts oldInsts 0 #[] #[] fun fvars vals => do
+    let runAttempt (useFreshLevels : Bool) : MetaM (Option Expr) :=
+      Meta.withNewMCtxDepth do
+        let lvls ← if !useFreshLevels && ci.levelParams.length == us.length then pure us else Meta.mkFreshLevelMVars ci.levelParams.length
+        let mut ty := ci.instantiateTypeLevelParams lvls
+        let mut vIdx := 0
+        let mut outArgs : Array Expr := #[]
+        let mut deferred : Array (Expr × Expr) := #[]
+        let mut aborted := false
+        while !aborted do
+          ty ← Meta.whnfD ty
+          match ty with
+          | .forallE _ bty body binfo =>
+            let bIsClass ← if binfo == .instImplicit then pure true else
+              try pure (← Meta.isClass? bty).isSome catch _ => pure false
+            if bIsClass then
+              if vIdx == rem.size && binfo == .default then
                 break
-              let m ← Meta.mkFreshExprMVar (some bty)
-              deferred := deferred.push (m, bty)
-              outArgs := outArgs.push m
-              ty := body.instantiate1 m
-          else
-            if h : vIdx < rem.size then
-              let (a, atyOpt) := rem[vIdx]
-              match atyOpt with
-              | some aty =>
-                let okDirect ← try Meta.isDefEq aty bty catch _ => pure false
-                if okDirect then
-                  outArgs := outArgs.push a
-                  ty := body.instantiate1 a
-                  vIdx := vIdx + 1
-                else
-                  match (← tryCoerceArg env a bty) with
-                  | some aCo =>
-                    outArgs := outArgs.push aCo
-                    ty := body.instantiate1 aCo
-                    vIdx := vIdx + 1
-                  | none =>
-                    -- Unbundled FunLike carrier type `{F : Type*}` dropped in v4.38: skip `F` if `rem[vIdx + 1]` matches or coerces to `bty`
-                    let aIsSort := (← Meta.whnfD aty).isSort
-                    if aIsSort && vIdx + 1 < rem.size then
-                      let (a2, aty2Opt) := rem[vIdx + 1]!
-                      let a2Adapted ← match aty2Opt with
-                        | some aty2 =>
-                          let ok2 ← try Meta.isDefEq aty2 bty catch _ => pure false
-                          if ok2 then pure (some a2) else tryCoerceArg env a2 bty
-                        | none => pure none
-                      match a2Adapted with
-                      | some a2Final =>
-                        outArgs := outArgs.push a2Final
-                        ty := body.instantiate1 a2Final
-                        vIdx := vIdx + 2
-                      | none =>
-                        if binfo != .default && (← Meta.whnfD bty).isSort then
-                          let m ← Meta.mkFreshExprMVar (some bty)
-                          outArgs := outArgs.push m
-                          ty := body.instantiate1 m
-                        else
-                          aborted := true
-                    else if binfo != .default && (← Meta.whnfD bty).isSort then
-                      let m ← Meta.mkFreshExprMVar (some bty)
-                      outArgs := outArgs.push m
-                      ty := body.instantiate1 m
-                    else
-                      aborted := true
+              while vIdx < rem.size && rem[vIdx]!.2.isNone do
+                vIdx := vIdx + 1
+              let btyInst ← instantiateMVars bty
+              let imm ← if !btyInst.hasExprMVar then
+                try Meta.synthInstance? btyInst catch _ => pure none
+              else
+                pure none
+              match imm with
+              | some instVal =>
+                outArgs := outArgs.push instVal
+                ty := body.instantiate1 instVal
               | none =>
-                -- Broken proof argument (e.g. vanished `Foo._proof_1`): if `bty : Prop` is a definitional equality `lhs = rhs`, close by `Eq.refl`
-                let reflOpt ← try
-                  if (← Meta.inferType bty).isProp then
-                    let btyW ← Meta.whnf (← instantiateMVars bty)
-                    match btyW.eq? with
-                    | some (_, lhs, rhs) =>
-                      if (← Meta.isDefEq lhs rhs) then some <$> Meta.mkEqRefl lhs else pure none
-                    | none => pure none
-                  else pure none
-                catch _ => pure none
-                match reflOpt with
-                | some prf =>
-                  outArgs := outArgs.push prf
-                  ty := body.instantiate1 prf
-                  vIdx := vIdx + 1
-                | none => aborted := true
-            else if binfo != .default && rem.size > 0 && outArgs.size < args.size + 4 then
-              -- Newly generalized trailing implicit scalar type (e.g. `{S}` added after `{R A₁}` in v4.38
-              -- `AlgEquiv.apply_smulCommClass` / `LinearEquiv.apply_smulCommClass`): try defaulting `{S}` to `rem[0]`
-              let bIsSort ← try pure (← Meta.whnfD bty).isSort catch _ => pure false
-              if bIsSort then
-                match rem[0]!.2 with
-                | some r0Ty =>
-                  let ok0 ← try Meta.isDefEq r0Ty bty catch _ => pure false
-                  if ok0 then
-                    outArgs := outArgs.push rem[0]!.1
-                    ty := body.instantiate1 rem[0]!.1
+                if vIdx == rem.size && binfo == .default && outArgs.size >= args.size then
+                  break
+                let m ← Meta.mkFreshExprMVar (some bty)
+                deferred := deferred.push (m, bty)
+                outArgs := outArgs.push m
+                ty := body.instantiate1 m
+            else
+              if h : vIdx < rem.size then
+                let (a, atyOpt) := rem[vIdx]
+                match atyOpt with
+                | some aty =>
+                  let okDirect ← try Meta.isDefEq aty bty catch _ => pure false
+                  if okDirect then
+                    outArgs := outArgs.push a
+                    ty := body.instantiate1 a
+                    vIdx := vIdx + 1
                   else
-                    break
-                | none => break
+                    match (← tryCoerceArg env a bty) with
+                    | some aCo =>
+                      outArgs := outArgs.push aCo
+                      ty := body.instantiate1 aCo
+                      vIdx := vIdx + 1
+                    | none =>
+                      -- Dropped parameter in v4.38 (e.g. unbundled `{F : Type*}` in FunLike or `{S : Submonoid R}` in `FractionalIdeal.absNorm`):
+                      -- skip `rem[vIdx]` if `rem[vIdx + 1]` matches or coerces to `bty`!
+                      if vIdx + 1 < rem.size then
+                        let (a2, aty2Opt) := rem[vIdx + 1]!
+                        let a2Adapted ← match aty2Opt with
+                          | some aty2 =>
+                            let ok2 ← try Meta.isDefEq aty2 bty catch _ => pure false
+                            if ok2 then pure (some a2) else tryCoerceArg env a2 bty
+                          | none => pure none
+                        match a2Adapted with
+                        | some a2Final =>
+                          outArgs := outArgs.push a2Final
+                          ty := body.instantiate1 a2Final
+                          vIdx := vIdx + 2
+                        | none =>
+                          if binfo != .default && (← Meta.whnfD bty).isSort then
+                            let m ← Meta.mkFreshExprMVar (some bty)
+                            outArgs := outArgs.push m
+                            ty := body.instantiate1 m
+                          else
+                            aborted := true
+                      else if binfo != .default && (← Meta.whnfD bty).isSort then
+                        let m ← Meta.mkFreshExprMVar (some bty)
+                        outArgs := outArgs.push m
+                        ty := body.instantiate1 m
+                      else
+                        aborted := true
+                | none =>
+                  -- Broken proof argument (e.g. vanished `Foo._proof_1`): if `bty : Prop` is a definitional equality `lhs = rhs`, close by `Eq.refl`
+                  let reflOpt ← try
+                    if (← Meta.inferType bty).isProp then
+                      let btyW ← Meta.whnf (← instantiateMVars bty)
+                      match btyW.eq? with
+                      | some (_, lhs, rhs) =>
+                        if (← Meta.isDefEq lhs rhs) then some <$> Meta.mkEqRefl lhs else pure none
+                      | none => pure none
+                    else pure none
+                  catch _ => pure none
+                  match reflOpt with
+                  | some prf =>
+                    outArgs := outArgs.push prf
+                    ty := body.instantiate1 prf
+                    vIdx := vIdx + 1
+                  | none => aborted := true
+              else if binfo != .default && rem.size > 0 && outArgs.size < args.size + 4 then
+                -- Newly generalized trailing implicit scalar type (e.g. `{S}` added after `{R A₁}` in v4.38
+                -- `AlgEquiv.apply_smulCommClass` / `LinearEquiv.apply_smulCommClass`): try defaulting `{S}` to `rem[0]`
+                let bIsSort ← try pure (← Meta.whnfD bty).isSort catch _ => pure false
+                if bIsSort then
+                  match rem[0]!.2 with
+                  | some r0Ty =>
+                    let ok0 ← try Meta.isDefEq r0Ty bty catch _ => pure false
+                    if ok0 then
+                      outArgs := outArgs.push rem[0]!.1
+                      ty := body.instantiate1 rem[0]!.1
+                    else
+                      break
+                  | none => break
+                else
+                  break
               else
                 break
-            else
-              break
-        | _ => break
-      while vIdx < rem.size && rem[vIdx]!.2.isNone do
-        vIdx := vIdx + 1
-      -- In Lean <= v4.34, `Set α` was `α → Prop`, so constants returning `Set α` (`Subgroup.carrier`, `Submodule.carrier`, etc.)
-      -- could be applied directly to an element `x : α`. In Lean >= v4.38, `Set α` is a 1-field structure (`Set.mem : Set α → α → Prop`).
-      if !aborted && vIdx + 1 == rem.size then
-        if (← Meta.whnfD ty).isAppOfArity `Set 1 then
-          let (xArg, xTyOpt) := rem[vIdx]!
-          for (m, clsTy) in deferred do
-            if !(← m.mvarId!.isAssigned) then
-              let clsTy' ← instantiateMVars clsTy
-              let some instVal ← (try Meta.synthInstance? clsTy' catch _ => pure none) | return none
-              m.mvarId!.assign instVal
-          let setTerm ← instantiateMVars (mkAppN (.const candC lvls) outArgs)
-          let projApp := mkApp (.proj `Set 0 setTerm) xArg
-          let candSet := (← instantiateMVars projApp).replaceFVars fvars vals
-          let _ := xTyOpt
-          if !candSet.hasExprMVar && !candSet.hasLevelMVar && (← metaChecksOk candSet) then
-            return some candSet
-      if aborted || vIdx != rem.size then
-        return none
-      for (m, clsTy) in deferred do
-        if !(← m.mvarId!.isAssigned) then
-          let clsTy' ← instantiateMVars clsTy
-          let some instVal ← (try Meta.synthInstance? clsTy' catch _ => pure none) | return none
-          m.mvarId!.assign instVal
-      let cand := (← instantiateMVars (mkAppN (.const candC lvls) outArgs)).replaceFVars fvars vals
-      if cand.hasExprMVar || cand.hasLevelMVar then
-        return none
-      if !(← metaChecksOk cand) then
-        return none
-      return some cand
+          | _ => break
+        while vIdx < rem.size && rem[vIdx]!.2.isNone do
+          vIdx := vIdx + 1
+        -- In Lean <= v4.34, `Set α` was `α → Prop`, so constants returning `Set α` (`Subgroup.carrier`, `Submodule.carrier`, etc.)
+        -- could be applied directly to an element `x : α`. In Lean >= v4.38, `Set α` is a 1-field structure (`Set.mem : Set α → α → Prop`).
+        if !aborted && vIdx + 1 == rem.size then
+          if (← Meta.whnfD ty).isAppOfArity `Set 1 then
+            let (xArg, xTyOpt) := rem[vIdx]!
+            for (m, clsTy) in deferred do
+              if !(← m.mvarId!.isAssigned) then
+                let clsTy' ← instantiateMVars clsTy
+                let some instVal ← (try Meta.synthInstance? clsTy' catch _ => pure none) | return none
+                m.mvarId!.assign instVal
+            let setTerm ← instantiateMVars (mkAppN (.const candC lvls) outArgs)
+            let projApp := mkApp (.proj `Set 0 setTerm) xArg
+            let candSet := (← instantiateMVars projApp).replaceFVars fvars vals
+            let _ := xTyOpt
+            if !candSet.hasExprMVar && !candSet.hasLevelMVar && (← metaChecksOk candSet) then
+              return some candSet
+        if aborted || vIdx != rem.size then
+          return none
+        for (m, clsTy) in deferred do
+          if !(← m.mvarId!.isAssigned) then
+            let clsTy' ← instantiateMVars clsTy
+            let some instVal ← (try Meta.synthInstance? clsTy' catch _ => pure none) | return none
+            m.mvarId!.assign instVal
+        let cand := (← instantiateMVars (mkAppN (.const candC lvls) outArgs)).replaceFVars fvars vals
+        if cand.hasExprMVar || cand.hasLevelMVar then
+          return none
+        if !(← metaChecksOk cand) then
+          return none
+        return some cand
+    if ci.levelParams.length == us.length then
+      if let some r ← runAttempt false then
+        return some r
+    runAttempt true
 
 /-- Recursively adapt cross-toolchain `Expr`s under binders (`Meta.withLocalDecl` / `Meta.withLetDecl`)
 so bound variables and local typeclass instances (`[CommRing R]`, `[Algebra R S]`, etc.) are live in `LocalContext`
@@ -302,11 +365,19 @@ partial def adaptExprM (e : Expr) : MetaM Expr := do
     let v' ← adaptExprM v
     Meta.withLetDecl n t' v' (nondep := nonDep) fun fv => do
       let b' ← adaptExprM (b.instantiate1 fv)
-      Meta.mkLetFVars #[fv] b' (usedLetOnly := false)
+      return .letE n t' v' (b'.abstract #[fv]) nonDep
   | .mdata md inner =>
     return .mdata md (← adaptExprM inner)
   | .proj tName idx struct =>
-    return .proj tName idx (← adaptExprM struct)
+    let struct' ← adaptExprM struct
+    let p0 := Expr.proj tName idx struct'
+    if (← metaChecksOk p0) then return p0
+    if tName == ``Subtype && idx <= 1 then
+      let isLp ← try pure ((← Meta.whnfD (← Meta.inferType struct')).getAppFn.isConstOf `lp) catch _ => pure false
+      if isLp then
+        let pLp := Expr.proj `lp idx struct'
+        if (← metaChecksOk pLp) then return pLp
+    return p0
   | .app .. =>
     e.withApp fun fn rawArgs => do
       let args ← rawArgs.mapM adaptExprM
@@ -316,13 +387,43 @@ partial def adaptExprM (e : Expr) : MetaM Expr := do
         let c0 := resolveMissingConstName env c
         let sub0 := mkAppN (.const c0 us) args
         if (← metaChecksOk sub0) then return sub0
+        -- `lp` changed from `AddSubgroup (PreLp E)` (`↥(lp E p)` = `Subtype (· ∈ lp E p)`) to 2-field `structure lp` (`Type*`)
+        if c0 == `SetLike.coe && args.size >= 1 then
+          let lastA := args.back!
+          if lastA.getAppFn.isConstOf `lp && (← metaChecksOk lastA) then
+            return lastA
+        if c0 == ``Subtype && args.size == 2 then
+          if let some lpTerm := extractClosedLpArg args[1]! then
+            if (← metaChecksOk lpTerm) then
+              if (← try pure (← Meta.whnfD (← Meta.inferType lpTerm)).isSort catch _ => pure false) then
+                return lpTerm
+        if (c0 == ``Subtype.val || c0 == ``Subtype.property) && args.size >= 3 then
+          let fArg := args[2]!
+          let isLp ← try pure ((← Meta.whnfD (← Meta.inferType fArg)).getAppFn.isConstOf `lp) catch _ => pure false
+          if isLp then
+            let idxLp := if c0 == ``Subtype.val then 0 else 1
+            let pLp := mkAppN (.proj `lp idxLp fArg) (args.extract 3 args.size)
+            if (← metaChecksOk pLp) then return pLp
+        if c0 == ``Subtype.mk && args.size == 4 then
+          if let some lpTerm := extractClosedLpArg args[1]! then
+            if (← metaChecksOk lpTerm) then
+              let mkOpt ← try
+                let t ← Meta.mkAppM `lp.mk #[args[2]!, args[3]!]
+                if (← metaChecksOk t) then pure (some t) else pure none
+              catch _ => pure none
+              if let some mkLp := mkOpt then return mkLp
+        if c0 != `TruncatedWittVector then
+          if let some altC := compatFallbackTable[c0]? then
+            if let some altCi := env.find? altC then
+              if altCi.levelParams.length == us.length then
+                let altSub := mkAppN (.const altC us) args
+                if (← metaChecksOk altSub) then return altSub
+        if let some adapted ← tryAdaptGeneralApp c0 us args then return adapted
         if let some altC := compatFallbackTable[c0]? then
           if let some altCi := env.find? altC then
             if altCi.levelParams.length == us.length then
               let altSub := mkAppN (.const altC us) args
               if (← metaChecksOk altSub) then return altSub
-        if let some adapted ← tryAdaptGeneralApp c0 us args then return adapted
-        if let some altC := compatFallbackTable[c0]? then
           if let some adaptedAlt ← tryAdaptGeneralApp altC us args then return adaptedAlt
         return sub0
       | _ =>
@@ -444,7 +545,9 @@ partial def replayConstant (name : Name) : ReplayM Unit := do
           if !(← tryAddDeclRollback (Declaration.defnDecl info)) then
             let ty' ← adaptCrossToolchainExpr info.type
             let val' ← adaptCrossToolchainExpr info.value
-            addDeclRollbackOnThrow (Declaration.defnDecl { info with type := ty', value := val' })
+            if !(← tryAddDeclRollback (Declaration.defnDecl { info with type := ty', value := val' })) then
+              let tyInferred ← try Meta.MetaM.run' (Meta.inferType val') catch _ => pure ty'
+              addDeclRollbackOnThrow (Declaration.defnDecl { info with type := tyInferred, value := val' })
       | .thmInfo info =>
         if !env.contains info.name then
           if !(← tryAddDeclRollback (Declaration.thmDecl info)) then

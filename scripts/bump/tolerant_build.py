@@ -300,6 +300,7 @@ class Builder:
         self.max_worker_mem_kb = max(0, int(getattr(a, "max_worker_mem_mb", 0) or 0)) * 1024
         self.mem_lock = threading.Lock()
         self.active_pids: set[int] = set()
+        self.solo_active = False
         self.jobs = a.jobs or os.cpu_count() or 2
         self.mods = module_files(self.lib, self.roots, follow_imports=True)
         if a.modules:  # a shard: only these (a dependency-closed set: everything they import is in it)
@@ -423,8 +424,9 @@ class Builder:
                     # Throttle launching another heavy Lean process while active workers already exceed `max_worker_mem_kb`
                     while self.time_left() > 0:
                         with self.mem_lock:
+                            solo_now = self.solo_active
                             pids_now = list(self.active_pids)
-                        if not pids_now or sum(_proc_group_footprint_kb(pid) for pid in pids_now) < self.max_worker_mem_kb:
+                        if not solo_now and (not pids_now or sum(_proc_group_footprint_kb(pid) for pid in pids_now) < self.max_worker_mem_kb):
                             break
                         time.sleep(0.5)
                     if self.time_left() <= 0:
@@ -501,36 +503,62 @@ class Builder:
                 and self.frugal_bin
                 and Path(self.frugal_bin).is_file()
             ):
-                # OOM rescue: serialize per-module bounded-memory frugal retries (protects shared job file & Lake lock)
+                # OOM rescue: serialize per-module bounded-memory frugal retries (and solo 2x-cap TolerantBuild fallback
+                # for modules with partial errors that strict `frugal` refuses to emit `.olean` on)
                 with self.frugal_lock:
-                    rescue_left = self.time_left()
-                    if rescue_left <= 0:
-                        self.stopped(mod, olean, kf)
-                        return
-                    rescue_limit = min(float(self.timeout), rescue_left)
-                    for f in self.outputs(olean):
-                        f.unlink(missing_ok=True)
-                    lake_mod = HERE.parent / "frugal" / "lake_module.py"
+                    with self.mem_lock:
+                        self.solo_active = True
                     job_file = self.lib / ".lake" / "build" / "emissary-frugal-job.json"
-                    job_file.parent.mkdir(parents=True, exist_ok=True)
-                    job_file.write_text(
-                        json.dumps(
-                            {
-                                "frugal_bin": self.frugal_bin,
-                                "module": mod,
-                                "olean": str(olean.relative_to(self.lib)),
-                                "src_file": rel,
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
                     try:
+                        while self.time_left() > 0:
+                            with self.mem_lock:
+                                rem_pids = list(self.active_pids)
+                            if not rem_pids:
+                                break
+                            time.sleep(0.5)
+                        rescue_left = self.time_left()
+                        if rescue_left <= 0:
+                            self.stopped(mod, olean, kf)
+                            return
+                        rescue_limit = min(float(self.timeout), rescue_left)
+                        for f in self.outputs(olean):
+                            f.unlink(missing_ok=True)
+                        solo_mem_kb = (self.max_worker_mem_kb * 2) if self.max_worker_mem_kb > 0 else 0
+                        if os.environ.get("EMISSARY_FAKE_FRUGAL") == "1":
+                            lake_mod = HERE.parent / "frugal" / "lake_module.py"
+                            job_file.parent.mkdir(parents=True, exist_ok=True)
+                            job_file.write_text(
+                                json.dumps(
+                                    {
+                                        "frugal_bin": self.frugal_bin,
+                                        "module": mod,
+                                        "olean": str(olean.relative_to(self.lib)),
+                                        "src_file": rel,
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                            fr_cmd = [sys.executable, str(lake_mod)]
+                            fr_env = self.env
+                        else:
+                            frugal_drv = HERE.parent / "frugal" / "driver.py"
+                            fr_cmd = [sys.executable, str(frugal_drv)]
+                            fr_env = dict(self.env)
+                            fr_env["FRUGAL_DRIVER_BIN"] = self.frugal_bin
+                            fr_env["FRUGAL_DRIVER_ARGS"] = json.dumps(["-R", ".", "-o", str(olean), rel])
+                            fr_env.setdefault("FRUGAL_PLAIN_BYTES", "0")
+                            fr_env.setdefault("FRUGAL_MAX_MB", "3500")
+                            fr_env.setdefault("FRUGAL_ROLL", "1")
+                            fr_env.setdefault("FRUGAL_PRUNE", "1")
+                            fr_env.setdefault("FRUGAL_WINDOW", "20000")
+                            fr_env.setdefault("FRUGAL_TERM_BYTES", "2000")
+                            fr_env.setdefault("FRUGAL_LAZY_BYTES", "2000")
                         fr = _run_pgroup(
-                            [sys.executable, str(lake_mod)],
+                            fr_cmd,
                             cwd=self.lib,
-                            env=self.env,
+                            env=fr_env,
                             timeout=rescue_limit,
-                            max_mem_kb=(self.max_worker_mem_kb * 2) if self.max_worker_mem_kb > 0 else 0,
+                            max_mem_kb=solo_mem_kb,
                         )
                         if fr.returncode == 0 and olean.exists():
                             ranges_p = Path(f"{olean}.ranges.json")
@@ -562,6 +590,36 @@ class Builder:
                                 ranges_p.unlink(missing_ok=True)
                                 nerr += 1
                                 lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue failed to emit .olean.ranges.json sidecar")
+                        elif os.environ.get("EMISSARY_FAKE_FRUGAL") != "1" and solo_mem_kb > 0:
+                            # `frugal` is strict and exits non-zero when `mod` contains even 1 broken proof; run `TolerantBuild.lean`
+                            # solo (with 0 sibling workers and 2x memory cap) so partial-error heavy modules emit `.olean` and do not block importers!
+                            solo_left = self.time_left()
+                            if solo_left <= 0:
+                                self.stopped(mod, olean, kf)
+                                return
+                            for f in self.outputs(olean):
+                                f.unlink(missing_ok=True)
+                            sr = _run_pgroup(
+                                ["lean", "--run", str(DRIVER), rel, mod, str(olean)],
+                                cwd=self.lib,
+                                env=self.env,
+                                timeout=min(float(self.timeout), solo_left),
+                                max_mem_kb=solo_mem_kb,
+                            )
+                            code, out = sr.returncode, sr.stdout + sr.stderr
+                            lines, nerr, nwarn = [], 0, 0
+                            for ln in out.splitlines():
+                                m = MSG.match(ln)
+                                if m:
+                                    kind = m.group(4)
+                                    nerr += kind == "error"
+                                    nwarn += kind == "warning"
+                                    lines.append(f"{kind}: {m.group(1)}:{m.group(2)}:{m.group(3)}: {m.group(5)}")
+                                else:
+                                    lines.append(ln)
+                            state = "clean" if code == 0 and olean.exists() else "errors" if code == 2 and olean.exists() else "crashed"
+                            if state in ("clean", "errors"):
+                                lines.append(f"info: {rel}:1:0: tolerant_build: rescued heavy module via solo {solo_mem_kb // 1024}MB TolerantBuild")
                     except subprocess.TimeoutExpired:
                         if rescue_limit < float(self.timeout) or self.time_left() <= 0:
                             self.stopped(mod, olean, kf)
@@ -572,6 +630,8 @@ class Builder:
                         nerr += 1
                         lines.append(f"error: {rel}:1:0: tolerant_build: frugal rescue timed out")
                     finally:
+                        with self.mem_lock:
+                            self.solo_active = False
                         job_file.unlink(missing_ok=True)
             st = {"state": state, "errors": nerr, "warnings": nwarn, "seconds": round(time.time() - t0, 1), "exit": code}
             if state == "crashed":

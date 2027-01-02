@@ -1831,6 +1831,7 @@
     "inf_nhds_atTop": "nhds_inf_atTop",
     "integrable_finset_sum": "integrable_finsetSum",
     "integrable_finset_sum'": "integrable_finsetSum'",
+    "integralClosure.AlgebraIsIntegral": "integralClosure.algebraIsIntegral",
     "intervalIntegrable_log_norm_meromorphicOn": "MeromorphicOn.intervalIntegrable_log_norm",
     "intervalIntegral.integral_comp_smul_deriv": "intervalIntegral.integral_deriv_smul_comp",
     "intervalIntegral.integral_comp_smul_deriv'": "intervalIntegral.integral_deriv_smul_comp'",

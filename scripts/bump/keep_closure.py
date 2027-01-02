@@ -73,6 +73,49 @@ def code_lines(module) -> list[str]:
     return "".join(c if k or c == "\n" else " " for c, k in zip(text, code_mask(text))).split("\n")
 
 
+def code_token_lines(module) -> list[str]:
+    """Lines of `module` with nested `/- ... -/` block comments/docstrings, `--` line comments, and `"..."` string literals blanked to spaces,
+    while preserving `«...»` escaped identifiers so prose docstrings never register as code references to pruned declarations."""
+    text = "\n".join(module.lines)
+    n = len(text)
+    out = list(text)
+    i = 0
+    while i < n:
+        if text.startswith("/-", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/-", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("-/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            for k in range(i, min(j, n)):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+        elif text.startswith("--", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            for k in range(i, min(j + 1, n)):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j + 1
+        elif text.startswith("«", i):
+            j = text.find("»", i + 1)
+            i = n if j < 0 else j + 1
+        else:
+            i += 1
+    return "".join(out).split("\n")
+
+
 def walk_code(code: list[str]):
     """Yields (line number, the code of that line, the namespace in force before it, the namespaces opened before it) for every line. Only commands in column 0 change the context:
     `namespace`, `section`, `end`, `open`."""
@@ -326,14 +369,21 @@ def close(
         return context
 
     usable_memo: dict[tuple[str, tuple[int, int]], bool] = {}
+    token_lines_memo: dict[str, list[str]] = {}
+
+    def block_code(mm: str, bb: tuple[int, int]) -> str:
+        if mm not in token_lines_memo:
+            token_lines_memo[mm] = code_token_lines(modules[mm])
+        return "\n".join(token_lines_memo[mm][bb[0] - 1 : bb[1]])
 
     def usable(m2: str, b2: tuple[int, int]) -> bool:
         key = (m2, b2)
         if key not in usable_memo:
-            usable_memo[key] = b2 not in failed.get(m2, ()) and not (drop_tainted and key in tainted_blocks) and not SORRY.search("\n".join(modules[m2].lines[b2[0] - 1 : b2[1]]))
+            usable_memo[key] = b2 not in failed.get(m2, ()) and not (drop_tainted and key in tainted_blocks) and not SORRY.search(block_code(m2, b2))
         return usable_memo[key]
 
     bad_last_memo: dict[str, set[str]] = {}
+    usable_last_memo: dict[str, set[str]] = {}
 
     def bad_last(m2: str) -> set[str]:
         """The last components of the declarations of `m2` that cannot be kept (failed in the build, or sorry)."""
@@ -341,8 +391,14 @@ def close(
             bad_last_memo[m2] = {name.rsplit(".", 1)[-1] for name, (s, _) in sidecars.get(m2, {}).items() if (blk := modules[m2].block_of(s)) and not usable(m2, blk)}
         return bad_last_memo[m2]
 
+    def usable_last(m2: str) -> set[str]:
+        """The last components of the declarations of `m2` that CAN be kept (so shared field names like `IsAcyclic.not_liesOnCycle` vs failed `IsBridge.not_liesOnCycle` do not assume failure)."""
+        if m2 not in usable_last_memo:
+            usable_last_memo[m2] = {name.rsplit(".", 1)[-1] for name, (s, _) in sidecars.get(m2, {}).items() if (blk := modules[m2].block_of(s)) and usable(m2, blk)}
+        return usable_last_memo[m2]
+
     def block_tokens(mm: str, bb: tuple[int, int]) -> set[str]:
-        return {t.rstrip(".") for t in TOKEN.findall("\n".join(modules[mm].lines[bb[0] - 1 : bb[1]]))}
+        return {t.rstrip(".") for t in TOKEN.findall(block_code(mm, bb))}
 
     def clean_to_drag(m2: str, ib: tuple[int, int]) -> bool:
         """Whether keeping the optional block `ib` can only pull in declarations that are safe to keep: everything its text names, by the closure's own resolution, transitively, is usable,
@@ -409,7 +465,7 @@ def close(
         nonlocal added
         for tok in set(TOKEN.findall(text)):
             tok = tok.rstrip(".")
-            if field_notation(tok) and tok.rsplit(".", 1)[-1] in bad_last(mod):
+            if field_notation(tok) and (last_c := tok.rsplit(".", 1)[-1]) in bad_last(mod) and last_c not in usable_last(mod):
                 # field notation on a local naming a declaration of THIS file that failed or has sorry: the tree stops at the same name (lean-pool `GeneratedConvergence`), however many
                 # declarations elsewhere end in it (the capped last-component guess below would find none)
                 unresolved[mod].add(tok)
@@ -424,7 +480,7 @@ def close(
                     if exact:
                         unresolved[mod].add(tok)
                     continue
-                if (drop_tainted and (m2, b2) in tainted_blocks) or SORRY.search("\n".join(modules[m2].lines[b2[0] - 1 : b2[1]])):
+                if (drop_tainted and (m2, b2) in tainted_blocks) or SORRY.search(block_code(m2, b2)):
                     unresolved[mod].add(tok)  # sorry in the text, or (drop_tainted) a declaration that stands on one
                     continue
                 kept.add((m2, b2))
@@ -470,7 +526,7 @@ def close(
                 else:
                     visit(mod, without_binders(line), ctx)
 
-        visit(mod, "\n".join(modules[mod].lines[blk[0] - 1 : blk[1]]), block_context_of(mod, blk))
+        visit(mod, block_code(mod, blk), block_context_of(mod, blk))
         follow(mod, blk)
     if stats is not None:
         stats.update(

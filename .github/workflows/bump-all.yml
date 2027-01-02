@@ -1,12 +1,21 @@
 # The whole bump, unattended: every library with exports, big ones sharded, as fast as 20 runners allow (scripts/bump/orchestrate.py).
-# Each run uploads its attested intake bundle as an artifact `bump-<key>`; nothing is committed or sent anywhere.
+# Each run uploads its attested intake bundle as an artifact `bump-<key>`; when `target_branch` is set (e.g. `evolution`),
+# completed runs auto-open attested PRs onto that branch via `intake-open.yml`.
 name: bump-all
+run-name: bump-all${{ inputs.target_branch && inputs.target_branch != 'main' && format(' [{0}/{1}]', inputs.target_branch, inputs.mathlib) || '' }}
 on:
   workflow_dispatch:
     inputs:
-      keys: { description: "space-separated keys, or `all` (every library with exports)", default: "all" }
+      keys: { description: "space-separated keys, or `all` (every library with exports; for evolution, every library on main not yet on target_branch)", default: "all" }
       capacity: { description: "jobs to keep running at once (the repository has 20 runners and tengoku CI waits for them too)", default: "14" }
       skip: { description: "keys to leave out", default: "" }
+      mathlib: { description: "Mathlib tag to bump to (default v4.34.0-rc2)", default: "v4.34.0-rc2" }
+      toolchain: { description: "Lean toolchain to bump to (default leanprover/lean4:v4.34.0-rc2)", default: "leanprover/lean4:v4.34.0-rc2" }
+      target_branch: { description: "Target branch on tengoku (main, evolution, or evolution/v4.XX.Y)", default: "main" }
+      tengoku_repo: { description: "Target Tengoku repository (competemath/tengoku or competemath/tengoku-sandbox)", default: "competemath/tengoku" }
+      frugal_fallback: { description: "OOM bounded-memory rescue via frugal (off | auto | on)", default: "off" }
+      parts: { description: "Max modules per intake part archive (default 300)", default: "300" }
+      parallel: { description: "Max concurrent shards per sharded library (default 6)", default: "6" }
 permissions: {}
 defaults:
   run:
@@ -21,7 +30,29 @@ jobs:
       KEYS: ${{ inputs.keys }}
       CAPACITY: ${{ inputs.capacity }}
       SKIP: ${{ inputs.skip }}
+      MATHLIB: ${{ inputs.mathlib }}
+      TOOLCHAIN: ${{ inputs.toolchain }}
+      TARGET_BRANCH: ${{ inputs.target_branch || 'main' }}
+      TENGOKU_REPO: ${{ inputs.tengoku_repo || 'competemath/tengoku' }}
+      FRUGAL_FALLBACK: ${{ inputs.frugal_fallback || 'off' }}
+      PARTS: ${{ inputs.parts || '300' }}
+      PARALLEL: ${{ inputs.parallel || '6' }}
     steps:
+      - name: Validate inputs
+        run: |
+          [[ "$CAPACITY" =~ ^[1-9][0-9]?$ ]] || { echo "::error::invalid capacity: $CAPACITY"; exit 1; }
+          [[ "$PARTS" =~ ^[0-9]{1,4}$ ]] || { echo "::error::invalid parts: $PARTS"; exit 1; }
+          [[ "$PARALLEL" =~ ^[1-9][0-9]?$ ]] || { echo "::error::invalid parallel: $PARALLEL"; exit 1; }
+          [[ "$MATHLIB" =~ ^v4\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid mathlib: $MATHLIB"; exit 1; }
+          [[ "$TOOLCHAIN" =~ ^leanprover/lean4:v4\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid toolchain: $TOOLCHAIN"; exit 1; }
+          [[ "$FRUGAL_FALLBACK" =~ ^(off|auto|on)$ ]] || { echo "::error::invalid frugal_fallback: $FRUGAL_FALLBACK"; exit 1; }
+          case "$TENGOKU_REPO" in
+            competemath/tengoku|competemath/tengoku-sandbox) ;;
+            *) echo "::error::invalid tengoku_repo: $TENGOKU_REPO"; exit 1 ;;
+          esac
+          if [ "$TARGET_BRANCH" != "main" ] && [ "$TARGET_BRANCH" != "evolution" ]; then
+            [[ "$TARGET_BRANCH" =~ ^evolution/v4\.(3[3-9]|[4-9][0-9])\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::invalid target_branch: $TARGET_BRANCH"; exit 1; }
+          fi
       - name: Scripts and the libraries' setup files
         run: |
           git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" .
@@ -30,15 +61,38 @@ jobs:
       - name: Dispatch
         run: |
           if [ "$KEYS" = all ]; then
+            if [ "$TARGET_BRANCH" != "main" ]; then
+              git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU_REPO" tengoku-tree
+              git -C tengoku-tree fetch -q origin main "$TARGET_BRANCH"
+            fi
             KEYS=$(python3 - <<'PY'
-          import json, glob
-          keys = []
+          import json, glob, os, subprocess
+          exported = set()
           for f in sorted(glob.glob("data/exports/*/setup.ci.json")):
               d = json.load(open(f))
               if d.get("exported", 0) > 0:
-                  keys.append(d["key"])
+                  exported.add(d["key"])
+          tb = os.environ.get("TARGET_BRANCH", "main")
+          if tb != "main":
+              main_libs = set(subprocess.check_output(["git", "-C", "tengoku-tree", "ls-tree", "--name-only", "origin/main:data/intake"], text=True).splitlines())
+              evo_libs = set(subprocess.check_output(["git", "-C", "tengoku-tree", "ls-tree", "--name-only", f"origin/{tb}:data/intake"], text=True).splitlines())
+              keys = sorted((main_libs - evo_libs) & exported)
+          else:
+              keys = sorted(exported)
           print(" ".join(keys))
           PY
             )
           fi
-          python3 scripts/bump/orchestrate.py --repo "$GITHUB_REPOSITORY" --keys "$KEYS" --capacity "$CAPACITY" --skip "$SKIP" --dispatch-self
+          python3 scripts/bump/orchestrate.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --keys "$KEYS" \
+            --capacity "$CAPACITY" \
+            --skip "$SKIP" \
+            --mathlib "$MATHLIB" \
+            --toolchain "$TOOLCHAIN" \
+            --target-branch "$TARGET_BRANCH" \
+            --tengoku-repo "$TENGOKU_REPO" \
+            --frugal-fallback "$FRUGAL_FALLBACK" \
+            --parts "$PARTS" \
+            --parallel "$PARALLEL" \
+            --dispatch-self

@@ -76,10 +76,17 @@ never rewritten to older v4.24 signatures. -/
 def compatFallbackTable : Std.HashMap Name Name :=
   Std.HashMap.ofList [
     (`AlgEquiv, `Gate2Compat.AlgEquiv),
+    (`AlgEquiv.mk, `Gate2Compat.AlgEquiv_mk),
+    (`AlgEquiv.trans, `Gate2Compat.AlgEquiv_trans),
     (`AlgEquiv.aut, `Gate2Compat.AlgEquiv_aut),
     (`AlgEquiv.symm, `Gate2Compat.AlgEquiv_symm),
+    (`AlgEquiv.refl, `Gate2Compat.AlgEquiv_refl),
     (`AlgEquiv.toRingEquiv, `Gate2Compat.AlgEquiv_toRingEquiv),
+    (`AlgEquiv.toAddEquiv, `Gate2Compat.AlgEquiv_toAddEquiv),
+    (`AlgEquiv.toMulEquiv, `Gate2Compat.AlgEquiv_toMulEquiv),
+    (`AlgEquiv.toLinearEquiv, `Gate2Compat.AlgEquiv_toLinearEquiv),
     (`AlgEquiv.toLinearMap, `Gate2Compat.AlgEquiv_toLinearMap),
+    (`TruncatedWittVector, `Gate2Compat.TruncatedWittVector),
     (`AlgEquiv.instFunLike, `Gate2Compat.AlgEquiv_instFunLike),
     (`AlgEquiv.instEquivLike, `Gate2Compat.AlgEquiv_instEquivLike),
     (`AlgEquiv.instAlgEquivClass, `Gate2Compat.AlgEquiv_instAlgEquivClass),

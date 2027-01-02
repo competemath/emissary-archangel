@@ -345,7 +345,7 @@ def _consume_lean_atom(txt: str, start: int) -> int:
                 if depth == 0:
                     return idx + 1
         return -1
-    m = re.match(r"[A-Za-z_\u03b1-\u03c9\u0391-\u03a9][\w.']*", txt[start:])
+    m = re.match(r"[^\W\d][\w.']*", txt[start:])
     return (start + m.end()) if m else -1
 
 
@@ -655,6 +655,21 @@ def fix_v438_api_migrations(lib: Path, log: str) -> tuple[int, int]:
                                     lines[win_lo:win_hi] = new_chunk.splitlines(keepends=True)
                                     changed = True
                                     total += 1
+                    elif m_srl := re.search(r"\bContinuousLinearMap\.smulRightL[ \t\r\n]+", chunk):
+                        k_s = m_srl.end()
+                        k_e = _consume_lean_atom(chunk, k_s)
+                        if k_e > k_s:
+                            e_s = k_e
+                            while e_s < len(chunk) and chunk[e_s] in " \t\r\n":
+                                e_s += 1
+                            e_e = _consume_lean_atom(chunk, e_s)
+                            k_atom = chunk[k_s:k_e]
+                            e_atom = chunk[e_s:e_e] if e_e > e_s else ""
+                            if e_e > e_s and e_atom != k_atom:
+                                new_chunk = chunk[:k_e] + f" {k_atom} {k_atom}" + chunk[k_e:]
+                                lines[win_lo:win_hi] = new_chunk.splitlines(keepends=True)
+                                changed = True
+                                total += 1
             elif kind == "set_of_pred":
                 if 0 <= col < len(core) and re.search(r":=[ \t]*$", core[:col]):
                     rhs = core[col:]

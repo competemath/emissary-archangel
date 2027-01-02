@@ -641,6 +641,38 @@ class DependencyGraph(unittest.TestCase):
         graph, _ = keep_closure.parse_graph(log)
         self.assertEqual(graph, {("M", "a"): {("M", "very.long.name")}})
 
+    def test_docstring_and_comment_mentions_of_failed_declarations_do_not_drop_the_module(self):
+        a = FakeModule(
+            [
+                "/-- See `Graph.isBridge_iff_not_reaches` for the equivalence. -/",
+                "def Graph.IsBridge : Prop := True",
+                "theorem Graph.IsAcyclic.not_liesOnCycle : True := trivial",
+                "theorem Graph.IsBridge.not_liesOnCycle : True := trivial",
+                "theorem Graph.kept_thm : True := by",
+                "  -- Graph.isBridge_iff_not_reaches",
+                "  exact h.not_liesOnCycle",
+                "theorem Graph.isBridge_iff_not_reaches : True := trivial",
+            ],
+            [(1, 2), (3, 3), (4, 4), (5, 7), (8, 8)],
+        )
+        sidecars = {
+            "A": {
+                "Graph.IsBridge": (1, 2),
+                "Graph.IsAcyclic.not_liesOnCycle": (3, 3),
+                "Graph.IsBridge.not_liesOnCycle": (4, 4),
+                "Graph.kept_thm": (5, 7),
+                "Graph.isBridge_iff_not_reaches": (8, 8),
+            }
+        }
+        keep = {"A": {(1, 2), (3, 3), (5, 7)}}
+        _, unresolved = keep_closure.close(
+            {"A": a},
+            sidecars,
+            keep,
+            failed={"A": {(4, 4), (8, 8)}},
+        )
+        self.assertEqual(unresolved, {})
+
 
 if __name__ == "__main__":
     unittest.main()

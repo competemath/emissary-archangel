@@ -52,5 +52,49 @@ class Gh(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
 
 
+class EvolutionOrchestration(unittest.TestCase):
+    def test_parse_run_title_handles_plain_and_evolution_tags(self):
+        self.assertEqual(orchestrate.parse_run_title("bump add-combi"), ("add-combi", None))
+        self.assertEqual(
+            orchestrate.parse_run_title("bump add-combi [evolution/v4.38.0-rc2]"),
+            ("add-combi", "evolution/v4.38.0-rc2"),
+        )
+        self.assertEqual(
+            orchestrate.parse_run_title("bump-sharded tauceti (from tree) [evolution/v4.38.0-rc2]"),
+            ("tauceti", "evolution/v4.38.0-rc2"),
+        )
+        self.assertIsNone(orchestrate.parse_run_title("unrelated workflow"))
+
+    def test_build_dispatch_args_for_small_and_sharded_evolution(self):
+        orchestrate.REPO = "competemath/emissary-archangel"
+        small = orchestrate.build_dispatch_args(
+            orchestrate.SMALL,
+            "add-combi",
+            mathlib="v4.38.0-rc2",
+            toolchain="leanprover/lean4:v4.38.0-rc2",
+            target_branch="evolution",
+            frugal_fallback="auto",
+            parts="300",
+        )
+        self.assertIn("target_branch=evolution", small)
+        self.assertIn("tengoku_ref=evolution", small)
+        self.assertIn("frugal_fallback=auto", small)
+        self.assertIn("mathlib=v4.38.0-rc2", small)
+
+        big = orchestrate.build_dispatch_args(
+            orchestrate.BIG,
+            "tauceti",
+            mathlib="v4.38.0-rc2",
+            toolchain="leanprover/lean4:v4.38.0-rc2",
+            target_branch="evolution",
+            frugal_fallback="auto",
+            parts="300",
+            parallel=4,
+        )
+        self.assertIn("tengoku_ref=evolution", big)
+        self.assertIn("parallel=4", big)
+        self.assertTrue(any(a.startswith("heavy=") and "target_branch=evolution" in a and "frugal_fallback=auto" in a for a in big))
+
+
 if __name__ == "__main__":
     unittest.main()

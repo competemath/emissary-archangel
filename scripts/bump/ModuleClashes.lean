@@ -21,14 +21,52 @@ import Lean
 
 open Lean
 
-/-- Lean's own rule for a constant that two modules declare (`subsumesInfo` in Lean/Environment.lean, v4.34): the same name, type and universe parameters, and theorem/theorem, or
-theorem/axiom. Two axioms are NOT tolerated here: the real rule accepts them only when their type is a proposition (`isPropCheap`, which needs the type of the head constant: the theorems that
-the module system realizes as axioms), and the tree's modules are not module-system builds, so a pair of axioms is a pair of `axiom` declarations, which Lean refuses (CodeRabbit, emissary#41). -/
-def subsumes (a b : ConstantInfo) : Bool :=
+/-- Arities of core `Init.Prelude` `Prop`-forming constants so `isPropCheap` works without loading external oleans. -/
+private def builtinPropArity : Name → Option Nat
+  | ``Eq => some 3
+  | ``HEq => some 4
+  | ``Iff => some 2
+  | ``And => some 2
+  | ``Or => some 2
+  | ``Not => some 1
+  | ``Ne => some 3
+  | ``Exists => some 2
+  | ``True => some 0
+  | ``False => some 0
+  | `LE.le => some 4
+  | `LT.lt => some 4
+  | `Membership.mem => some 4
+  | `HasSubset.Subset => some 4
+  | _ => none
+
+/-- Rough, pure proposition check mirroring `Lean.Environment.subsumesInfo.isPropCheap` (Lean v4.38):
+checks if `ty = ∀ ..., p xs...` where `p : ∀ args..., Prop` with `xs.length == args.length`. -/
+def isPropCheap (find? : Name → Option ConstantInfo) (ty : Expr) : Bool := Id.run do
+  let mut ty := ty
+  while ty.isForall do
+    let .forallE (body := body) .. := ty | return false
+    ty := body
+  let .const n .. := ty.getAppFn | return false
+  let nargs := ty.getAppNumArgs
+  if let some req := builtinPropArity n then
+    return nargs == req
+  let some decl := find? n | return false
+  let mut p := decl.type
+  for _ in [0:nargs] do
+    let .forallE (body := body) .. := p | return false
+    p := body
+  p.isProp
+
+/-- Lean's own rule for a constant that two modules declare (`subsumesInfo` in Lean/Environment.lean, v4.38):
+the same name, type and universe parameters, and theorem/theorem, theorem/axiom, or (when BOTH modules are
+`module`-system builds where theorems are exported as `.axiomInfo` in the public `.olean`) safe axiom/axiom
+whose type passes `isPropCheap`. Non-`module` literal `axiom` pairs remain rejected (CodeRabbit, emissary#41). -/
+def subsumes (find? : Name → Option ConstantInfo) (a : ConstantInfo) (aIsMod : Bool) (b : ConstantInfo) (bIsMod : Bool) : Bool :=
   a.name == b.name && a.type == b.type && a.levelParams == b.levelParams &&
     match a, b with
     | .thmInfo x, .thmInfo y => x.all == y.all
     | .thmInfo x, .axiomInfo y => x.all == [y.name] && !y.isUnsafe
+    | .axiomInfo x, .axiomInfo y => aIsMod && bIsMod && !x.isUnsafe && !y.isUnsafe && isPropCheap find? x.type
     | _, _ => false
 
 partial def oleans (rootLen : Nat) (dir : System.FilePath) (acc : Array (Name × System.FilePath)) : IO (Array (Name × System.FilePath)) := do
@@ -67,22 +105,32 @@ private def trimWs (s : String) : String :=
 
 def main (argv : List String) : IO UInt32 := do
   let [root, file, pre] := argv | IO.eprintln "usage: ModuleClashes.lean OLEAN_ROOT modules.txt PREFIX"; return 2
+  let initEnv ← try
+    initSearchPath (← findSysroot)
+    importModules #[{ module := `Init.Prelude }] {} (loadExts := false)
+  catch _ =>
+    mkEmptyEnvironment
   let newMods : NameSet := ((← IO.FS.lines file).toList.map trimWs).filter (· != "") |>.foldl (fun s m => s.insert (listModuleName m)) {}
   let prefixName := pre.toName
   let rootPath := System.FilePath.mk root
   let all ← oleans rootPath.components.length rootPath #[]
   let files := all.filter fun (m, _) => prefixName.isPrefixOf m
-  let mut owner : Std.HashMap Name (Nat × ConstantInfo) := {}
+  let mut owner : Std.HashMap Name (Nat × ConstantInfo × Bool) := {}
   -- (earlier module, later module) -> (how many names, the first)
   let mut pairs : Std.HashMap (Nat × Nat) (Nat × Name) := {}
   for i in [0:files.size] do
     let (data, _) ← readModuleData files[i]!.2
+    let iIsMod := data.isModule
     for n in data.constNames, ci in data.constants do
       match owner[n]? with
-      | some (j, prev) =>
-        if i != j && !(subsumes ci prev || subsumes prev ci) && (newMods.contains files[i]!.1 || newMods.contains files[j]!.1) then
+      | some (j, prev, jIsMod) =>
+        let find? (k : Name) : Option ConstantInfo :=
+          match initEnv.find? k with
+          | some c => some c
+          | none => (owner[k]?).map fun (_, c, _) => c
+        if i != j && !(subsumes find? ci iIsMod prev jIsMod || subsumes find? prev jIsMod ci iIsMod) && (newMods.contains files[i]!.1 || newMods.contains files[j]!.1) then
           pairs := pairs.insert (j, i) (match pairs[(j, i)]? with | some (c, f) => (c + 1, f) | none => (1, n))
-      | none => owner := owner.insert n (i, ci)
+      | none => owner := owner.insert n (i, ci, iIsMod)
   let mut names := 0
   for ((j, i), (c, f)) in pairs.toList do
     names := names + c
