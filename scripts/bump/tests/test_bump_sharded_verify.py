@@ -160,11 +160,12 @@ class TheUnionCheck(unittest.TestCase):
     def test_the_program_applies_leans_own_duplicate_rule(self):
         """The first run (lean-pool, 2026-10-13) flagged 155 modules, most of them over `foo.eq_1` / `foo.congr_simp`, which Lean's import allows (Lean.Environment `subsumesInfo`)."""
         lean = (PATH.parents[2] / "scripts" / "bump" / "ModuleClashes.lean").read_text()
-        self.assertIn("def subsumes (a b : ConstantInfo) : Bool", lean)
+        self.assertIn("def subsumes (find? : Name → Option ConstantInfo)", lean)
         self.assertIn("a.name == b.name && a.type == b.type && a.levelParams == b.levelParams", lean)
         self.assertIn(".thmInfo x, .thmInfo y => x.all == y.all", lean)
-        self.assertNotIn(".axiomInfo x, .axiomInfo y", lean)  # two axioms are a clash (the real rule needs a propositional type that this program cannot look up)
-        self.assertIn("!(subsumes ci prev || subsumes prev ci)", lean)  # either direction, as `importModules` tries both
+        # Non-module literal `axiom` pairs remain rejected; `module`-system realized Prop theorems match Lean's `subsumesInfo` (`isPropCheap`).
+        self.assertIn(".axiomInfo x, .axiomInfo y => aIsMod && bIsMod && !x.isUnsafe && !y.isUnsafe && isPropCheap find? x.type", lean)
+        self.assertIn("!(subsumes find? ci iIsMod prev jIsMod || subsumes find? prev jIsMod ci iIsMod)", lean)
         self.assertIn("for n in data.constNames, ci in data.constants do", lean)
 
     def test_the_budgets_still_fit_the_job(self):
